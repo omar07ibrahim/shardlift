@@ -36,6 +36,9 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+ml = [
+  "torch==2.13.0",
+]
 dev = [
   "build>=1.2",
   "mypy>=1.15",

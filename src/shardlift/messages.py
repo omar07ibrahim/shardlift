@@ -17,7 +17,14 @@ from shardlift.canonical import (
     decode_canonical_json,
     encode_canonical_json,
 )
-from shardlift.ledger import GLOBAL_BATCH_SIZE, LOGICAL_SLOT_COUNT
+from shardlift.ledger import (
+    GLOBAL_BATCH_SIZE,
+    LOGICAL_SLOT_COUNT,
+    LedgerValidationError,
+)
+from shardlift.ledger import (
+    step_cursor_sha256 as _ledger_step_cursor_sha256,
+)
 from shardlift.placement import DEFAULT_CHUNK_ELEMENTS, F32LE_DTYPE
 
 _LENGTH = struct.Struct(">I")
@@ -25,7 +32,6 @@ _HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
 _MAX_U64 = (1 << 64) - 1
 _TENSOR_SCHEMA = "shardlift.tensor-chunk.v1"
 _CONTROL_SCHEMA = "shardlift.control.v1"
-_STEP_CURSOR_SCHEMA = "shardlift.step-cursor.v1"
 _STEP_SAMPLE_IDS_SCHEMA = "shardlift.step-sample-ids.v1"
 
 
@@ -160,16 +166,11 @@ def _cursor(value: JSONValue, *, name: str) -> tuple[int, int]:
 
 
 def step_cursor_sha256(*, epoch: int, batch: int) -> str:
-    """Bind one exact next-work cursor to a canonical step-protocol digest."""
-    validated_epoch = _integer(epoch, name="cursor.epoch")
-    validated_batch = _integer(batch, name="cursor.batch")
-    return canonical_sha256(
-        {
-            "batch": validated_batch,
-            "epoch": validated_epoch,
-            "schema": _STEP_CURSOR_SCHEMA,
-        }
-    )
+    """Expose the ledger-owned cursor digest with message-layer errors."""
+    try:
+        return _ledger_step_cursor_sha256(epoch=epoch, batch=batch)
+    except LedgerValidationError as error:
+        raise MessagePayloadError(str(error)) from error
 
 
 def _sample_ids(value: JSONValue) -> tuple[int, ...]:

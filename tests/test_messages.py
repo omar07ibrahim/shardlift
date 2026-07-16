@@ -6,6 +6,7 @@ import struct
 import pytest
 
 from shardlift.canonical import JSONValue, canonical_sha256, encode_canonical_json
+from shardlift.ledger import step_cursor_sha256 as ledger_step_cursor_sha256
 from shardlift.messages import (
     ControlKind,
     ControlMessage,
@@ -180,6 +181,10 @@ def test_step_plan_digests_bind_exact_cursor_and_ordered_batch() -> None:
     assert step_cursor_sha256(epoch=1, batch=2) == canonical_sha256(
         {"batch": 2, "epoch": 1, "schema": "shardlift.step-cursor.v1"}
     )
+    assert step_cursor_sha256(epoch=1, batch=2) == ledger_step_cursor_sha256(
+        epoch=1,
+        batch=2,
+    )
     assert step_sample_ids_sha256(sample_ids) == canonical_sha256(
         {
             "sample_ids": sample_id_values,
@@ -250,8 +255,13 @@ def test_step_plan_rejects_sample_digest_and_slot_order_mismatches() -> None:
 
 
 def test_step_digest_helpers_reject_ambiguous_inputs() -> None:
+    class IntSubclass(int):
+        pass
+
     with pytest.raises(MessagePayloadError, match=r"cursor\.epoch"):
         step_cursor_sha256(epoch=True, batch=0)
+    with pytest.raises(MessagePayloadError, match=r"cursor\.epoch"):
+        step_cursor_sha256(epoch=IntSubclass(1), batch=0)
     with pytest.raises(MessagePayloadError, match="must be a sequence"):
         step_sample_ids_sha256("0" * 96)  # type: ignore[arg-type]
     with pytest.raises(MessagePayloadError, match="must be unique"):

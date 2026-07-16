@@ -39,7 +39,7 @@ from shardlift.ledger import (
     PERMUTATION_ALGORITHM,
     SLOT_SIZE,
 )
-from shardlift.tensor_runtime import INPUT_FEATURES, OUTPUT_FEATURES, ModelSpec
+from shardlift.model_spec import INPUT_FEATURES, OUTPUT_FEATURES, ModelSpec
 
 NORMALIZATION_RULE: Final = "uint8-to-owning-cpu-float32-div-255-no-mean-no-std-v1"
 SUBSET_RULE: Final = "explicit-ordered-unique-sample-ids-v1"

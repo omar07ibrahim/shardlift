@@ -14,7 +14,10 @@ from torch.nn import functional
 
 import shardlift.tensor_runtime as tensor_runtime_module
 from shardlift.adamw import AdamWChunkState, AdamWHyperparameters, adamw_update
+from shardlift.errors import TensorRuntimeError as PureTensorRuntimeError
+from shardlift.model_spec import ModelSpec as PureModelSpec
 from shardlift.placement import ChunkSpec, balanced_ownership
+from shardlift.runtime_policy import FROZEN_RUNTIME_POLICY
 from shardlift.tensor_runtime import (
     INPUT_FEATURES,
     LOGICAL_SLOT_COUNT,
@@ -100,14 +103,18 @@ def _arrival_order(slots: tuple[SlotGradients, ...], world_size: int) -> list[Sl
 
 def test_runtime_configuration_and_model_are_exact_and_deterministic() -> None:
     configure_deterministic_torch(1729)
-    assert torch.get_num_threads() == 1
-    assert torch.get_num_interop_threads() == 1
-    assert torch.are_deterministic_algorithms_enabled()
-    assert torch.backends.mkldnn.deterministic
+    policy = FROZEN_RUNTIME_POLICY
+    assert torch.get_num_threads() == policy.intra_op_threads
+    assert torch.get_num_interop_threads() == policy.inter_op_threads
+    assert torch.are_deterministic_algorithms_enabled() is policy.deterministic_algorithms
+    assert torch.is_deterministic_algorithms_warn_only_enabled() is policy.deterministic_warn_only
+    assert bool(torch.backends.mkldnn.deterministic) is policy.mkldnn_deterministic
 
     first = FashionMLP(seed=7)
     second = FashionMLP(seed=7)
     spec = ModelSpec()
+    assert ModelSpec is PureModelSpec
+    assert TensorRuntimeError is PureTensorRuntimeError
     registry = TensorRegistry.from_model(first)
     assert spec.parameter_schema == (
         ("fc1.weight", (128, 784)),
@@ -115,7 +122,7 @@ def test_runtime_configuration_and_model_are_exact_and_deterministic() -> None:
         ("fc2.weight", (10, 128)),
         ("fc2.bias", (10,)),
     )
-    assert len(spec.sha256) == 64
+    assert spec.sha256 == "7570d90329094cd8030186e76e11755a7dda9a3abecfc51f525b958565467815"
     assert registry.model_schema_sha256 == spec.sha256
     assert model_state_root(first, registry) == model_state_root(second, registry)
     assert not any(isinstance(module, nn.Dropout) for module in first.modules())

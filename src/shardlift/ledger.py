@@ -28,6 +28,7 @@ PERMUTATION_ALGORITHM: Final = "sha256-counter-fisher-yates-v1"
 
 _LEDGER_SCHEMA: Final = "shardlift.data-ledger.v1"
 _CURSOR_SCHEMA: Final = "shardlift.data-ledger.cursor.v1"
+_STEP_CURSOR_SCHEMA: Final = "shardlift.step-cursor.v1"
 _PERMUTATION_DOMAIN: Final = b"shardlift.data-ledger.permutation.v1\x00"
 _LOWER_HEX: Final = frozenset("0123456789abcdef")
 _MAX_UINT64: Final = (1 << 64) - 1
@@ -59,7 +60,7 @@ def _plain_int(
     maximum: int = _MAX_UINT64,
     error_type: type[LedgerError] = LedgerValidationError,
 ) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
+    if type(value) is not int:
         raise error_type(f"{name} must be an integer")
     if value < minimum or value > maximum:
         raise error_type(f"{name} must be in [{minimum}, {maximum}]")
@@ -84,6 +85,19 @@ def _mapping(value: object, *, name: str) -> dict[str, object]:
             raise LedgerSerializationError(f"{name} keys must be strings")
         result[key] = item
     return result
+
+
+def step_cursor_sha256(*, epoch: int, batch: int) -> str:
+    """Bind one exact next-work cursor to its topology-independent digest."""
+    validated_epoch = _plain_int(epoch, name="cursor.epoch")
+    validated_batch = _plain_int(batch, name="cursor.batch")
+    return canonical_sha256(
+        {
+            "batch": validated_batch,
+            "epoch": validated_epoch,
+            "schema": _STEP_CURSOR_SCHEMA,
+        }
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -543,4 +557,5 @@ __all__ = [
     "LedgerSlot",
     "LedgerValidationError",
     "WorkerPlacement",
+    "step_cursor_sha256",
 ]

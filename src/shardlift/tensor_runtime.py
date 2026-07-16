@@ -22,6 +22,15 @@ from torch.nn import functional as functional
 
 from shardlift.adamw import AdamWHyperparameters
 from shardlift.canonical import JSONValue, encode_canonical_json
+from shardlift.errors import TensorRuntimeError
+from shardlift.ledger import LOGICAL_SLOT_COUNT, SLOT_SIZE
+from shardlift.model_spec import (
+    HIDDEN_FEATURES,
+    INPUT_FEATURES,
+    MODEL_SCHEMA_VERSION,
+    OUTPUT_FEATURES,
+    ModelSpec,
+)
 from shardlift.placement import (
     DEFAULT_CHUNK_ELEMENTS,
     ChunkSpec,
@@ -29,28 +38,13 @@ from shardlift.placement import (
     build_chunk_registry,
     validate_chunk_registry,
 )
+from shardlift.runtime_policy import FROZEN_RUNTIME_POLICY, RuntimePolicy
 
-MODEL_SCHEMA_VERSION: Final = 1
-INPUT_FEATURES: Final = 784
-HIDDEN_FEATURES: Final = 128
-OUTPUT_FEATURES: Final = 10
-SLOT_SIZE: Final = 8
-LOGICAL_SLOT_COUNT: Final = 12
 MAX_TENSOR_ELEMENTS: Final = 1 << 28
 MAX_STEP: Final = (1 << 63) - 1
 
 _U64: Final = struct.Struct(">Q")
 _HEX_DIGITS: Final = frozenset("0123456789abcdef")
-_PARAMETER_SCHEMA: Final = (
-    ("fc1.weight", (HIDDEN_FEATURES, INPUT_FEATURES)),
-    ("fc1.bias", (HIDDEN_FEATURES,)),
-    ("fc2.weight", (OUTPUT_FEATURES, HIDDEN_FEATURES)),
-    ("fc2.bias", (OUTPUT_FEATURES,)),
-)
-
-
-class TensorRuntimeError(ValueError):
-    """Raised when an ML-lane tensor or logical binding is unsafe."""
 
 
 def _require_integer(name: str, value: int, *, minimum: int, maximum: int) -> int:
@@ -167,77 +161,21 @@ def _storage_identity(tensor: torch.Tensor) -> tuple[int, int]:
 def configure_deterministic_torch(seed: int = 0) -> None:
     """Configure the declared one-thread deterministic CPU execution lane."""
     validated_seed = _require_integer("seed", seed, minimum=0, maximum=(1 << 63) - 1)
-    torch.set_num_threads(1)
-    if torch.get_num_interop_threads() != 1:
+    policy = FROZEN_RUNTIME_POLICY
+    torch.set_num_threads(policy.intra_op_threads)
+    if torch.get_num_interop_threads() != policy.inter_op_threads:
         try:
-            torch.set_num_interop_threads(1)
+            torch.set_num_interop_threads(policy.inter_op_threads)
         except RuntimeError as error:
             raise TensorRuntimeError(
                 "PyTorch inter-op threads were initialized before deterministic configuration"
             ) from error
-    torch.use_deterministic_algorithms(True, warn_only=False)
-    _set_backend_flag(torch.backends.mkldnn, "deterministic", True)
+    torch.use_deterministic_algorithms(
+        policy.deterministic_algorithms,
+        warn_only=policy.deterministic_warn_only,
+    )
+    _set_backend_flag(torch.backends.mkldnn, "deterministic", policy.mkldnn_deterministic)
     torch.manual_seed(validated_seed)
-
-
-@dataclass(frozen=True, slots=True)
-class ModelSpec:
-    """The complete architecture identity for the v0.1 deterministic MLP."""
-
-    schema_version: int = MODEL_SCHEMA_VERSION
-    input_features: int = INPUT_FEATURES
-    hidden_features: int = HIDDEN_FEATURES
-    output_features: int = OUTPUT_FEATURES
-    activation: str = "relu"
-    dtype: str = "f32le"
-
-    def __post_init__(self) -> None:
-        expected = (
-            MODEL_SCHEMA_VERSION,
-            INPUT_FEATURES,
-            HIDDEN_FEATURES,
-            OUTPUT_FEATURES,
-            "relu",
-            "f32le",
-        )
-        actual = (
-            self.schema_version,
-            self.input_features,
-            self.hidden_features,
-            self.output_features,
-            self.activation,
-            self.dtype,
-        )
-        if actual != expected:
-            raise TensorRuntimeError("ModelSpec must exactly match the frozen v0.1 architecture")
-
-    @property
-    def parameter_schema(self) -> tuple[tuple[str, tuple[int, ...]], ...]:
-        """Return the explicit framework-independent parameter order and shapes."""
-        return _PARAMETER_SCHEMA
-
-    def canonical_digest_input(self) -> dict[str, JSONValue]:
-        """Return the complete canonical model-schema identity."""
-        parameters: list[JSONValue] = [
-            {"name": name, "shape": list(shape)} for name, shape in self.parameter_schema
-        ]
-        return {
-            "domain": "shardlift.model-spec",
-            "schema_version": self.schema_version,
-            "architecture": {
-                "activation": self.activation,
-                "hidden_features": self.hidden_features,
-                "input_features": self.input_features,
-                "output_features": self.output_features,
-            },
-            "dtype": self.dtype,
-            "parameters": parameters,
-        }
-
-    @property
-    def sha256(self) -> str:
-        """Return the canonical SHA-256 model-schema digest."""
-        return hashlib.sha256(encode_canonical_json(self.canonical_digest_input())).hexdigest()
 
 
 class FashionMLP(nn.Module):
@@ -1093,6 +1031,7 @@ def logical_run_state_root(
 
 
 __all__ = [
+    "FROZEN_RUNTIME_POLICY",
     "HIDDEN_FEATURES",
     "INPUT_FEATURES",
     "LOGICAL_SLOT_COUNT",
@@ -1103,6 +1042,7 @@ __all__ = [
     "ChunkPayload",
     "FashionMLP",
     "ModelSpec",
+    "RuntimePolicy",
     "SlotGradients",
     "TensorAdamWChunkState",
     "TensorRegistry",

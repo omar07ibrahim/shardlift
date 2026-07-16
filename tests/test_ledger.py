@@ -6,7 +6,12 @@ from typing import Final, cast
 import pytest
 
 import shardlift.ledger as ledger_module
-from shardlift.canonical import JSONValue, decode_canonical_json, encode_canonical_json
+from shardlift.canonical import (
+    JSONValue,
+    canonical_sha256,
+    decode_canonical_json,
+    encode_canonical_json,
+)
 from shardlift.ledger import (
     GLOBAL_BATCH_SIZE,
     LOGICAL_SLOT_COUNT,
@@ -19,6 +24,7 @@ from shardlift.ledger import (
     LedgerSlot,
     LedgerValidationError,
     WorkerPlacement,
+    step_cursor_sha256,
 )
 
 DATASET_SHA256: Final = "1" * 64
@@ -62,6 +68,21 @@ def decode_cursor_record(encoded: bytes) -> dict[str, JSONValue]:
     value = decode_canonical_json(encoded)
     assert isinstance(value, dict)
     return value
+
+
+def test_step_cursor_digest_is_canonical_and_rejects_ambiguous_integers() -> None:
+    class IntSubclass(int):
+        pass
+
+    assert step_cursor_sha256(epoch=1, batch=2) == canonical_sha256(
+        {"batch": 2, "epoch": 1, "schema": "shardlift.step-cursor.v1"}
+    )
+    with pytest.raises(LedgerValidationError, match=r"cursor\.epoch"):
+        step_cursor_sha256(epoch=True, batch=0)
+    with pytest.raises(LedgerValidationError, match=r"cursor\.batch"):
+        step_cursor_sha256(epoch=0, batch=-1)
+    with pytest.raises(LedgerValidationError, match=r"cursor\.epoch"):
+        step_cursor_sha256(epoch=IntSubclass(1), batch=0)
 
 
 def test_epoch_permutation_is_owned_stable_and_seeded() -> None:

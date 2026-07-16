@@ -31,12 +31,17 @@ from shardlift.tensor_runtime import (
     configure_deterministic_torch,
     extract_slot_gradients,
     load_model_chunks,
+    logical_run_state_root,
     model_state_root,
+    model_state_root_from_chunks,
     optimizer_state_root,
+    owner_state_root,
+    reduce_chunk_slot_gradients,
     reduce_slot_gradients,
     tensor_from_f32le,
     tensor_to_f32le,
     training_state_root,
+    training_state_root_from_payloads,
 )
 
 
@@ -810,3 +815,237 @@ def test_optimizer_and_training_roots_reject_incomplete_misordered_and_bad_state
         training_state_root(model, states[:-1], registry, hyperparameters)
     with pytest.raises(TensorRuntimeError, match="chunk order"):
         training_state_root(model, misordered, registry, hyperparameters)
+
+
+def test_single_chunk_reducer_matches_full_reducer_and_fp64_oracle(
+    model_and_registry: tuple[FashionMLP, TensorRegistry],
+) -> None:
+    model, registry = model_and_registry
+    slots = _extract_all_slots(model, registry)
+    chunk = registry.chunks[0]
+    contributions = tuple((slot.slot_index, slot.chunks[0]) for slot in reversed(slots))
+
+    reduced = reduce_chunk_slot_gradients(contributions, chunk.chunk_id, registry)
+    assert reduced == reduce_slot_gradients(slots, registry)[0]
+
+    element_count = chunk.element_end - chunk.element_start
+    accumulator = torch.zeros(element_count, dtype=torch.float64)
+    for slot in slots:
+        accumulator.add_(
+            tensor_from_f32le(slot.chunks[0].payload, (element_count,)).to(torch.float64)
+        )
+    expected = (accumulator / 12.0).to(torch.float32)
+    assert reduced.payload == tensor_to_f32le(expected)
+
+
+def test_single_chunk_reducer_rejects_malformed_slot_sets_and_payloads(
+    model_and_registry: tuple[FashionMLP, TensorRegistry],
+) -> None:
+    model, registry = model_and_registry
+    slots = _extract_all_slots(model, registry)
+    chunk = registry.chunks[0]
+    contributions = [(slot.slot_index, slot.chunks[0]) for slot in slots]
+
+    with pytest.raises(TensorRuntimeError, match="exactly 12"):
+        reduce_chunk_slot_gradients(contributions[:-1], chunk.chunk_id, registry)
+    duplicate = contributions.copy()
+    duplicate[-1] = (0, duplicate[-1][1])
+    with pytest.raises(TensorRuntimeError, match="uniquely cover"):
+        reduce_chunk_slot_gradients(duplicate, chunk.chunk_id, registry)
+    malformed = contributions.copy()
+    malformed[0] = cast(tuple[int, ChunkPayload], [0, malformed[0][1]])
+    with pytest.raises(TensorRuntimeError, match=r"exact.*tuple"):
+        reduce_chunk_slot_gradients(malformed, chunk.chunk_id, registry)
+    wrong_chunk = contributions.copy()
+    wrong_chunk[0] = (0, slots[0].chunks[1])
+    with pytest.raises(TensorRuntimeError, match="different chunk_id"):
+        reduce_chunk_slot_gradients(wrong_chunk, chunk.chunk_id, registry)
+    short = contributions.copy()
+    short[0] = (0, replace(short[0][1], payload=b""))
+    with pytest.raises(TensorRuntimeError, match="wrong byte length"):
+        reduce_chunk_slot_gradients(short, chunk.chunk_id, registry)
+    nonfinite = contributions.copy()
+    nonfinite_payload = struct.pack("<f", math.inf) + nonfinite[0][1].payload[4:]
+    nonfinite[0] = (0, replace(nonfinite[0][1], payload=nonfinite_payload))
+    with pytest.raises(TensorRuntimeError, match="non-finite"):
+        reduce_chunk_slot_gradients(nonfinite, chunk.chunk_id, registry)
+    with pytest.raises(TensorRuntimeError, match="registry"):
+        reduce_chunk_slot_gradients(
+            contributions,
+            chunk.chunk_id,
+            cast(TensorRegistry, object()),
+        )
+
+
+def test_model_and_training_payload_roots_equal_live_roots(
+    model_and_registry: tuple[FashionMLP, TensorRegistry],
+) -> None:
+    model, registry = model_and_registry
+    states = registry.initialize_owned_state(model, world_size=1, rank=0)
+    chunks = tuple(ChunkPayload(state.chunk_id, state.parameter) for state in states)
+    hyperparameters = AdamWHyperparameters()
+
+    assert model_state_root_from_chunks(chunks, registry) == model_state_root(model, registry)
+    assert training_state_root_from_payloads(chunks, states, registry, hyperparameters) == (
+        training_state_root(model, states, registry, hyperparameters)
+    )
+
+    changed_bytes = bytearray(chunks[0].payload)
+    changed_bytes[0] ^= 1
+    changed = (replace(chunks[0], payload=bytes(changed_bytes)), *chunks[1:])
+    assert model_state_root_from_chunks(changed, registry) != model_state_root_from_chunks(
+        chunks, registry
+    )
+    with pytest.raises(TensorRuntimeError, match="do not match"):
+        training_state_root_from_payloads(changed, states, registry, hyperparameters)
+    with pytest.raises(TensorRuntimeError, match="complete registry"):
+        model_state_root_from_chunks(chunks[:-1], registry)
+    with pytest.raises(TensorRuntimeError, match="complete optimizer state"):
+        training_state_root_from_payloads(chunks, states[:-1], registry, hyperparameters)
+
+
+def test_owner_state_root_binds_canonical_topology_step_and_configuration(
+    model_and_registry: tuple[FashionMLP, TensorRegistry],
+) -> None:
+    model, registry = model_and_registry
+    hyperparameters = AdamWHyperparameters()
+    roots: list[str] = []
+    for rank in range(4):
+        states = registry.initialize_owned_state(model, world_size=4, rank=rank)
+        root = owner_state_root(
+            states,
+            registry,
+            hyperparameters,
+            world_size=4,
+            rank=rank,
+            expected_step=0,
+        )
+        assert root == owner_state_root(
+            states,
+            registry,
+            hyperparameters,
+            world_size=4,
+            rank=rank,
+            expected_step=0,
+        )
+        roots.append(root)
+    assert len(set(roots)) == 4
+
+    states = registry.initialize_owned_state(model, world_size=4, rank=0)
+    assert (
+        owner_state_root(
+            states,
+            registry,
+            AdamWHyperparameters(weight_decay=0.0),
+            world_size=4,
+            rank=0,
+            expected_step=0,
+        )
+        != roots[0]
+    )
+    empty = registry.initialize_owned_state(model, world_size=32, rank=31)
+    assert empty == ()
+    assert (
+        len(
+            owner_state_root(
+                empty,
+                registry,
+                hyperparameters,
+                world_size=32,
+                rank=31,
+                expected_step=17,
+            )
+        )
+        == 64
+    )
+
+
+def test_owner_state_root_rejects_noncanonical_coverage_order_step_and_payload(
+    model_and_registry: tuple[FashionMLP, TensorRegistry],
+) -> None:
+    model, registry = model_and_registry
+    hyperparameters = AdamWHyperparameters()
+    states = registry.initialize_owned_state(model, world_size=2, rank=0)
+
+    def root(candidate: Sequence[TensorAdamWChunkState]) -> str:
+        return owner_state_root(
+            candidate,
+            registry,
+            hyperparameters,
+            world_size=2,
+            rank=0,
+            expected_step=0,
+        )
+
+    with pytest.raises(TensorRuntimeError, match="ownership range"):
+        root(states[:-1])
+    with pytest.raises(TensorRuntimeError, match="ownership order"):
+        root(tuple(reversed(states)))
+    with pytest.raises(TensorRuntimeError, match="expected_step"):
+        root((replace(states[0], step=1), *states[1:]))
+    with pytest.raises(TensorRuntimeError, match="wrong byte length"):
+        root((replace(states[0], first_moment=b""), *states[1:]))
+    with pytest.raises(TensorRuntimeError, match="owner topology"):
+        owner_state_root(
+            (),
+            registry,
+            hyperparameters,
+            world_size=0,
+            rank=0,
+            expected_step=0,
+        )
+    with pytest.raises(TensorRuntimeError, match="rank"):
+        owner_state_root(
+            (),
+            registry,
+            hyperparameters,
+            world_size=2,
+            rank=2,
+            expected_step=0,
+        )
+
+
+def _logical_root(
+    *,
+    run_id: str = "run-001",
+    config: str = "1" * 64,
+    dataset: str = "2" * 64,
+    model_schema: str = "3" * 64,
+    step: int = 17,
+    cursor: str = "4" * 64,
+    model: str = "5" * 64,
+    optimizer: str = "6" * 64,
+) -> str:
+    return logical_run_state_root(
+        run_id=run_id,
+        config_sha256=config,
+        dataset_sha256=dataset,
+        model_schema_sha256=model_schema,
+        global_step=step,
+        next_cursor_sha256=cursor,
+        model_root=model,
+        optimizer_root=optimizer,
+    )
+
+
+def test_logical_run_state_root_binds_every_identity_field() -> None:
+    baseline = _logical_root()
+    assert len(baseline) == 64
+    assert baseline == _logical_root()
+    variants = (
+        _logical_root(run_id="run-002"),
+        _logical_root(config="7" * 64),
+        _logical_root(dataset="7" * 64),
+        _logical_root(model_schema="7" * 64),
+        _logical_root(step=18),
+        _logical_root(cursor="7" * 64),
+        _logical_root(model="7" * 64),
+        _logical_root(optimizer="7" * 64),
+    )
+    assert all(root != baseline for root in variants)
+    with pytest.raises(TensorRuntimeError, match="run_id"):
+        _logical_root(run_id="")
+    with pytest.raises(TensorRuntimeError, match="config_sha256"):
+        _logical_root(config="invalid")
+    with pytest.raises(TensorRuntimeError, match="global_step"):
+        _logical_root(step=-1)

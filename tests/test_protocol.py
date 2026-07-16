@@ -53,6 +53,42 @@ def frame(*, sequence: int = 0, payload: bytes = b"gradient") -> Frame:
     )
 
 
+def test_new_runtime_message_ids_append_without_renumbering_v1() -> None:
+    assert {message.name: message.value for message in MessageType} == {
+        "HELLO": 1,
+        "WELCOME": 2,
+        "STEP_PLAN": 3,
+        "GRADIENT_READY": 4,
+        "GRADIENT_CHUNK": 5,
+        "OWNER_UPDATE": 6,
+        "INSTALL_CHUNK": 7,
+        "STEP_COMMIT": 8,
+        "CHECKPOINT_PREPARE": 9,
+        "CHECKPOINT_COMMIT": 10,
+        "SHUTDOWN": 11,
+        "ERROR": 12,
+        "GRADIENT_PULL": 13,
+        "INSTALL_ACK": 14,
+        "STEP_READY": 15,
+        "STEP_COMMIT_ACK": 16,
+    }
+
+
+@pytest.mark.parametrize(
+    "message_type",
+    [
+        MessageType.GRADIENT_PULL,
+        MessageType.INSTALL_ACK,
+        MessageType.STEP_READY,
+        MessageType.STEP_COMMIT_ACK,
+    ],
+)
+def test_appended_runtime_message_types_round_trip(message_type: MessageType) -> None:
+    value = Frame(message_type=message_type, sequence=0, envelope=envelope())
+
+    assert FrameDecoder().feed(encode_frame(value)) == (value,)
+
+
 def test_crc32c_matches_castagnoli_check_vector() -> None:
     assert crc32c(b"123456789") == 0xE3069283
 

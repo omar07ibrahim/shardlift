@@ -57,6 +57,10 @@ class MessageType(IntEnum):
     CHECKPOINT_COMMIT = 10
     SHUTDOWN = 11
     ERROR = 12
+    GRADIENT_PULL = 13
+    INSTALL_ACK = 14
+    STEP_READY = 15
+    STEP_COMMIT_ACK = 16
 
 
 @dataclass(frozen=True, slots=True)

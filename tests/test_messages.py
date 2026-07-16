@@ -5,7 +5,7 @@ import struct
 
 import pytest
 
-from shardlift.canonical import JSONValue, encode_canonical_json
+from shardlift.canonical import JSONValue, canonical_sha256, encode_canonical_json
 from shardlift.messages import (
     ControlKind,
     ControlMessage,
@@ -17,9 +17,27 @@ from shardlift.messages import (
     decode_tensor_message,
     encode_control_message,
     encode_tensor_message,
+    step_cursor_sha256,
+    step_sample_ids_sha256,
 )
 
 DIGEST = "a" * 64
+
+
+def step_plan_body() -> dict[str, JSONValue]:
+    sample_ids = tuple(range(96))
+    sample_id_values: list[JSONValue] = [sample_id for sample_id in sample_ids]
+    return {
+        "cursor": {"batch": 2, "epoch": 1},
+        "cursor_sha256": step_cursor_sha256(epoch=1, batch=2),
+        "ledger_sha256": DIGEST,
+        "model_root": "b" * 64,
+        "next_cursor": {"batch": 3, "epoch": 1},
+        "next_cursor_sha256": step_cursor_sha256(epoch=1, batch=3),
+        "sample_ids": sample_id_values,
+        "sample_ids_sha256": step_sample_ids_sha256(sample_ids),
+        "slot_indices": [1, 5, 9],
+    }
 
 
 def control_message(kind: ControlKind = ControlKind.HELLO) -> ControlMessage:
@@ -31,23 +49,24 @@ def control_message(kind: ControlKind = ControlKind.HELLO) -> ControlMessage:
             "state_root": "b" * 64,
             "world_size": 4,
         },
-        ControlKind.STEP_PLAN: {
-            "cursor_sha256": DIGEST,
-            "model_root": "b" * 64,
-            "sample_ids_sha256": "c" * 64,
-            "slot_indices": [1, 5, 9],
-        },
+        ControlKind.STEP_PLAN: step_plan_body(),
         ControlKind.GRADIENT_READY: {
             "model_root": DIGEST,
             "sample_ids_sha256": "b" * 64,
             "slot_indices": [1, 5, 9],
         },
+        ControlKind.GRADIENT_PULL: {
+            "chunk_id": DIGEST,
+            "chunk_ordinal": 7,
+            "slot_index": 5,
+        },
         ControlKind.INSTALL_ACK: {"chunk_id": DIGEST, "parameter_sha256": "b" * 64},
-        ControlKind.STEP_READY: {"model_root": DIGEST, "optimizer_root": "b" * 64},
+        ControlKind.STEP_READY: {"model_root": DIGEST, "owner_state_root": "b" * 64},
         ControlKind.STEP_COMMIT: {
             "next_cursor_sha256": DIGEST,
             "state_root": "b" * 64,
         },
+        ControlKind.STEP_COMMIT_ACK: {"state_root": "b" * 64},
         ControlKind.ERROR: {"code": "invalid_gradient", "message": "gradient is not finite"},
         ControlKind.SHUTDOWN: {"reason": "step complete"},
     }
@@ -73,12 +92,7 @@ def test_control_encoding_is_canonical_and_stable() -> None:
 
 
 def test_control_body_is_detached_and_mutation_fails_closed() -> None:
-    original: dict[str, JSONValue] = {
-        "cursor_sha256": DIGEST,
-        "model_root": "b" * 64,
-        "sample_ids_sha256": "c" * 64,
-        "slot_indices": [1, 5, 9],
-    }
+    original = step_plan_body()
     message = ControlMessage(kind=ControlKind.STEP_PLAN, body=original)
     original["slot_indices"] = [0]
 
@@ -137,6 +151,109 @@ def test_control_message_rejects_unknown_missing_and_bad_fields() -> None:
                 "slot_indices": "1,5,9",
             },
         )
+
+
+def test_step_plan_digests_bind_exact_cursor_and_ordered_batch() -> None:
+    sample_ids = tuple(range(96))
+    sample_id_values: list[JSONValue] = [sample_id for sample_id in sample_ids]
+
+    assert step_cursor_sha256(epoch=1, batch=2) == canonical_sha256(
+        {"batch": 2, "epoch": 1, "schema": "shardlift.step-cursor.v1"}
+    )
+    assert step_sample_ids_sha256(sample_ids) == canonical_sha256(
+        {
+            "sample_ids": sample_id_values,
+            "schema": "shardlift.step-sample-ids.v1",
+        }
+    )
+    assert step_sample_ids_sha256(tuple(reversed(sample_ids))) != step_sample_ids_sha256(sample_ids)
+
+
+@pytest.mark.parametrize(
+    ("cursor", "message"),
+    [
+        ([], "must be an object"),
+        ({"epoch": 1}, "schema mismatch"),
+        ({"batch": 2, "epoch": 1, "extra": 0}, "schema mismatch"),
+        ({"batch": True, "epoch": 1}, "cursor.batch"),
+        ({"batch": 2, "epoch": -1}, "cursor.epoch"),
+    ],
+)
+def test_step_plan_rejects_malformed_cursor(cursor: JSONValue, message: str) -> None:
+    body = step_plan_body()
+    body["cursor"] = cursor
+
+    with pytest.raises(MessagePayloadError, match=message):
+        ControlMessage(ControlKind.STEP_PLAN, body)
+
+
+def test_step_plan_rejects_cursor_digest_mismatch() -> None:
+    body = step_plan_body()
+    body["cursor_sha256"] = "f" * 64
+    with pytest.raises(MessagePayloadError, match="does not bind cursor"):
+        ControlMessage(ControlKind.STEP_PLAN, body)
+
+    body = step_plan_body()
+    body["next_cursor_sha256"] = "f" * 64
+    with pytest.raises(MessagePayloadError, match="does not bind next_cursor"):
+        ControlMessage(ControlKind.STEP_PLAN, body)
+
+
+@pytest.mark.parametrize(
+    ("sample_ids", "message"),
+    [
+        ("0,1,2", "must be an array"),
+        (list(range(95)), "exactly 96"),
+        ([0] * 96, "must be unique"),
+        ([*list(range(95)), -1], r"sample_ids\[95\]"),
+        ([*list(range(95)), True], r"sample_ids\[95\]"),
+    ],
+)
+def test_step_plan_rejects_malformed_sample_ids(sample_ids: JSONValue, message: str) -> None:
+    body = step_plan_body()
+    body["sample_ids"] = sample_ids
+
+    with pytest.raises(MessagePayloadError, match=message):
+        ControlMessage(ControlKind.STEP_PLAN, body)
+
+
+def test_step_plan_rejects_sample_digest_and_slot_order_mismatches() -> None:
+    body = step_plan_body()
+    body["sample_ids_sha256"] = "f" * 64
+    with pytest.raises(MessagePayloadError, match="does not bind sample_ids"):
+        ControlMessage(ControlKind.STEP_PLAN, body)
+
+    body = step_plan_body()
+    body["slot_indices"] = [5, 1, 9]
+    with pytest.raises(MessagePayloadError, match="unique and increasing"):
+        ControlMessage(ControlKind.STEP_PLAN, body)
+
+
+def test_step_digest_helpers_reject_ambiguous_inputs() -> None:
+    with pytest.raises(MessagePayloadError, match=r"cursor\.epoch"):
+        step_cursor_sha256(epoch=True, batch=0)
+    with pytest.raises(MessagePayloadError, match="must be a sequence"):
+        step_sample_ids_sha256("0" * 96)  # type: ignore[arg-type]
+    with pytest.raises(MessagePayloadError, match="must be unique"):
+        step_sample_ids_sha256([0] * 96)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("chunk_id", "A" * 64, "chunk_id"),
+        ("chunk_ordinal", -1, "chunk_ordinal"),
+        ("chunk_ordinal", 1 << 31, "chunk_ordinal"),
+        ("slot_index", 12, "slot_index"),
+        ("slot_index", True, "slot_index"),
+    ],
+)
+def test_gradient_pull_rejects_invalid_identity(field: str, value: JSONValue, message: str) -> None:
+    body = control_message(ControlKind.GRADIENT_PULL).body.copy()
+    body[field] = value
+
+    with pytest.raises(MessagePayloadError, match=message):
+        ControlMessage(ControlKind.GRADIENT_PULL, body)
 
 
 def test_control_constructor_rejects_invalid_runtime_types_and_strings() -> None:

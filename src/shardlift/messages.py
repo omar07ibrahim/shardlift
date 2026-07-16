@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import re
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -16,7 +17,7 @@ from shardlift.canonical import (
     decode_canonical_json,
     encode_canonical_json,
 )
-from shardlift.ledger import LOGICAL_SLOT_COUNT
+from shardlift.ledger import GLOBAL_BATCH_SIZE, LOGICAL_SLOT_COUNT
 from shardlift.placement import DEFAULT_CHUNK_ELEMENTS, F32LE_DTYPE
 
 _LENGTH = struct.Struct(">I")
@@ -24,6 +25,8 @@ _HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
 _MAX_U64 = (1 << 64) - 1
 _TENSOR_SCHEMA = "shardlift.tensor-chunk.v1"
 _CONTROL_SCHEMA = "shardlift.control.v1"
+_STEP_CURSOR_SCHEMA = "shardlift.step-cursor.v1"
+_STEP_SAMPLE_IDS_SCHEMA = "shardlift.step-sample-ids.v1"
 
 
 class MessagePayloadError(ValueError):
@@ -37,9 +40,11 @@ class ControlKind(StrEnum):
     WELCOME = "welcome"
     STEP_PLAN = "step_plan"
     GRADIENT_READY = "gradient_ready"
+    GRADIENT_PULL = "gradient_pull"
     INSTALL_ACK = "install_ack"
     STEP_READY = "step_ready"
     STEP_COMMIT = "step_commit"
+    STEP_COMMIT_ACK = "step_commit_ack"
     ERROR = "error"
     SHUTDOWN = "shutdown"
 
@@ -146,16 +151,75 @@ def _closed(
         raise MessagePayloadError(f"{name} schema mismatch: missing={missing}, extra={extra}")
 
 
+def _cursor(value: JSONValue, *, name: str) -> tuple[int, int]:
+    cursor = _mapping(value, name=name)
+    _closed(cursor, {"batch", "epoch"}, name=name)
+    epoch = _integer(cursor["epoch"], name=f"{name}.epoch")
+    batch = _integer(cursor["batch"], name=f"{name}.batch")
+    return epoch, batch
+
+
+def step_cursor_sha256(*, epoch: int, batch: int) -> str:
+    """Bind one exact next-work cursor to a canonical step-protocol digest."""
+    validated_epoch = _integer(epoch, name="cursor.epoch")
+    validated_batch = _integer(batch, name="cursor.batch")
+    return canonical_sha256(
+        {
+            "batch": validated_batch,
+            "epoch": validated_epoch,
+            "schema": _STEP_CURSOR_SCHEMA,
+        }
+    )
+
+
+def _sample_ids(value: JSONValue) -> tuple[int, ...]:
+    if type(value) is not list:
+        raise MessagePayloadError("sample_ids must be an array")
+    if len(value) != GLOBAL_BATCH_SIZE:
+        raise MessagePayloadError(f"sample_ids must contain exactly {GLOBAL_BATCH_SIZE} entries")
+    sample_ids = tuple(
+        _integer(item, name=f"sample_ids[{index}]") for index, item in enumerate(value)
+    )
+    if len(set(sample_ids)) != len(sample_ids):
+        raise MessagePayloadError("sample_ids must be unique")
+    return sample_ids
+
+
+def step_sample_ids_sha256(sample_ids: Sequence[int]) -> str:
+    """Bind the exact ordered 96-sample global batch to a canonical digest."""
+    if isinstance(sample_ids, (str, bytes, bytearray)) or not isinstance(sample_ids, Sequence):
+        raise MessagePayloadError("sample_ids must be a sequence")
+    validated = _sample_ids(list(sample_ids))
+    return canonical_sha256(
+        {
+            "sample_ids": list(validated),
+            "schema": _STEP_SAMPLE_IDS_SCHEMA,
+        }
+    )
+
+
 _CONTROL_FIELDS: dict[ControlKind, frozenset[str]] = {
     ControlKind.HELLO: frozenset({"model_schema_sha256", "pid", "uid"}),
     ControlKind.WELCOME: frozenset({"model_schema_sha256", "rank", "state_root", "world_size"}),
     ControlKind.STEP_PLAN: frozenset(
-        {"cursor_sha256", "model_root", "sample_ids_sha256", "slot_indices"}
+        {
+            "cursor",
+            "cursor_sha256",
+            "ledger_sha256",
+            "model_root",
+            "next_cursor",
+            "next_cursor_sha256",
+            "sample_ids",
+            "sample_ids_sha256",
+            "slot_indices",
+        }
     ),
     ControlKind.GRADIENT_READY: frozenset({"model_root", "sample_ids_sha256", "slot_indices"}),
+    ControlKind.GRADIENT_PULL: frozenset({"chunk_id", "chunk_ordinal", "slot_index"}),
     ControlKind.INSTALL_ACK: frozenset({"chunk_id", "parameter_sha256"}),
-    ControlKind.STEP_READY: frozenset({"model_root", "optimizer_root"}),
+    ControlKind.STEP_READY: frozenset({"model_root", "owner_state_root"}),
     ControlKind.STEP_COMMIT: frozenset({"next_cursor_sha256", "state_root"}),
+    ControlKind.STEP_COMMIT_ACK: frozenset({"state_root"}),
     ControlKind.ERROR: frozenset({"code", "message"}),
     ControlKind.SHUTDOWN: frozenset({"reason"}),
 }
@@ -206,22 +270,48 @@ def _validate_control_body(kind: ControlKind, body: dict[str, JSONValue]) -> Non
         if rank >= world_size:
             raise MessagePayloadError("rank must identify a member of world_size")
     elif kind is ControlKind.STEP_PLAN:
-        _digest(body["cursor_sha256"], name="cursor_sha256")
+        _digest(body["ledger_sha256"], name="ledger_sha256")
         _digest(body["model_root"], name="model_root")
-        _digest(body["sample_ids_sha256"], name="sample_ids_sha256")
+        cursor_epoch, cursor_batch = _cursor(body["cursor"], name="cursor")
+        next_epoch, next_batch = _cursor(body["next_cursor"], name="next_cursor")
+        cursor_digest = _digest(body["cursor_sha256"], name="cursor_sha256")
+        next_cursor_digest = _digest(body["next_cursor_sha256"], name="next_cursor_sha256")
+        if not hmac.compare_digest(
+            cursor_digest,
+            step_cursor_sha256(epoch=cursor_epoch, batch=cursor_batch),
+        ):
+            raise MessagePayloadError("cursor_sha256 does not bind cursor")
+        if not hmac.compare_digest(
+            next_cursor_digest,
+            step_cursor_sha256(epoch=next_epoch, batch=next_batch),
+        ):
+            raise MessagePayloadError("next_cursor_sha256 does not bind next_cursor")
+        sample_ids = _sample_ids(body["sample_ids"])
+        sample_ids_digest = _digest(body["sample_ids_sha256"], name="sample_ids_sha256")
+        if not hmac.compare_digest(
+            sample_ids_digest,
+            step_sample_ids_sha256(sample_ids),
+        ):
+            raise MessagePayloadError("sample_ids_sha256 does not bind sample_ids")
         _slots(body["slot_indices"])
     elif kind is ControlKind.GRADIENT_READY:
         _digest(body["model_root"], name="model_root")
         _digest(body["sample_ids_sha256"], name="sample_ids_sha256")
         _slots(body["slot_indices"])
+    elif kind is ControlKind.GRADIENT_PULL:
+        _digest(body["chunk_id"], name="chunk_id")
+        _integer(body["chunk_ordinal"], name="chunk_ordinal", maximum=(1 << 31) - 1)
+        _integer(body["slot_index"], name="slot_index", maximum=LOGICAL_SLOT_COUNT - 1)
     elif kind is ControlKind.INSTALL_ACK:
         _digest(body["chunk_id"], name="chunk_id")
         _digest(body["parameter_sha256"], name="parameter_sha256")
     elif kind is ControlKind.STEP_READY:
         _digest(body["model_root"], name="model_root")
-        _digest(body["optimizer_root"], name="optimizer_root")
+        _digest(body["owner_state_root"], name="owner_state_root")
     elif kind is ControlKind.STEP_COMMIT:
         _digest(body["next_cursor_sha256"], name="next_cursor_sha256")
+        _digest(body["state_root"], name="state_root")
+    elif kind is ControlKind.STEP_COMMIT_ACK:
         _digest(body["state_root"], name="state_root")
     elif kind is ControlKind.ERROR:
         _string(body["code"], name="code", maximum_length=64)
@@ -436,4 +526,6 @@ __all__ = [
     "decode_tensor_message",
     "encode_control_message",
     "encode_tensor_message",
+    "step_cursor_sha256",
+    "step_sample_ids_sha256",
 ]

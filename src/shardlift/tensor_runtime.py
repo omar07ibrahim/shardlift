@@ -7,13 +7,11 @@ remain owned by the torch-free core modules.
 
 from __future__ import annotations
 
-import hashlib
 import math
-import struct
 import sys
 from array import array
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final, cast
 
 import torch
@@ -21,8 +19,6 @@ from torch import nn
 from torch.nn import functional as functional
 
 from shardlift.adamw import AdamWHyperparameters
-from shardlift.canonical import JSONValue, encode_canonical_json
-from shardlift.errors import TensorRuntimeError
 from shardlift.ledger import LOGICAL_SLOT_COUNT, SLOT_SIZE
 from shardlift.model_spec import (
     HIDDEN_FEATURES,
@@ -39,11 +35,33 @@ from shardlift.placement import (
     validate_chunk_registry,
 )
 from shardlift.runtime_policy import FROZEN_RUNTIME_POLICY, RuntimePolicy
+from shardlift.state_roots import (
+    MAX_STEP,
+    ChunkPayload,
+    StateRootRegistry,
+    TensorAdamWChunkState,
+    TensorRuntimeError,
+    logical_run_state_root,
+    validate_f32le_payload,
+)
+from shardlift.state_roots import (
+    _validate_chunk_payloads as _validate_state_chunk_payloads,
+)
+from shardlift.state_roots import (
+    model_state_root_from_chunks as _pure_model_state_root_from_chunks,
+)
+from shardlift.state_roots import (
+    optimizer_state_root as _pure_optimizer_state_root,
+)
+from shardlift.state_roots import (
+    owner_state_root as _pure_owner_state_root,
+)
+from shardlift.state_roots import (
+    training_state_root_from_payloads as _pure_training_state_root_from_payloads,
+)
 
 MAX_TENSOR_ELEMENTS: Final = 1 << 28
-MAX_STEP: Final = (1 << 63) - 1
 
-_U64: Final = struct.Struct(">Q")
 _HEX_DIGITS: Final = frozenset("0123456789abcdef")
 
 
@@ -61,16 +79,20 @@ def _require_digest(name: str, value: str) -> str:
     return value
 
 
-def _require_run_id(run_id: str) -> str:
-    if not isinstance(run_id, str) or not run_id:
-        raise TensorRuntimeError("run_id must be a non-empty string")
-    try:
-        encoded = run_id.encode("utf-8", errors="strict")
-    except UnicodeEncodeError as error:
-        raise TensorRuntimeError("run_id must contain valid Unicode scalars") from error
-    if len(encoded) > 256:
-        raise TensorRuntimeError("run_id exceeds the 256-byte UTF-8 limit")
-    return run_id
+def _is_exact_chunk_spec(value: object) -> bool:
+    if type(value) is not ChunkSpec:
+        return False
+    chunk = value
+    return (
+        type(chunk.ordinal) is int
+        and type(chunk.parameter_name) is str
+        and type(chunk.parameter_shape) is tuple
+        and all(type(dimension) is int for dimension in chunk.parameter_shape)
+        and type(chunk.element_start) is int
+        and type(chunk.element_end) is int
+        and type(chunk.chunk_id) is str
+        and type(chunk.dtype) is str
+    )
 
 
 def _validated_shape(shape: Sequence[int]) -> tuple[int, ...]:
@@ -198,19 +220,6 @@ class FashionMLP(nn.Module):
 
 
 @dataclass(frozen=True, slots=True)
-class ChunkPayload:
-    """One immutable logical chunk encoded as exact little-endian FP32 bytes."""
-
-    chunk_id: str
-    payload: bytes
-
-    def __post_init__(self) -> None:
-        _require_digest("chunk_id", self.chunk_id)
-        if type(self.payload) is not bytes:
-            raise TensorRuntimeError("chunk payload must be exact bytes")
-
-
-@dataclass(frozen=True, slots=True)
 class SlotGradients:
     """All stable logical gradient chunks produced by one eight-sample slot."""
 
@@ -236,39 +245,18 @@ class SlotGradients:
 
 
 @dataclass(frozen=True, slots=True)
-class TensorAdamWChunkState:
-    """Immutable serialized p/m/v state for one logical owner chunk."""
-
-    chunk_id: str
-    parameter: bytes
-    first_moment: bytes
-    second_moment: bytes
-    step: int
-
-    def __post_init__(self) -> None:
-        _require_digest("chunk_id", self.chunk_id)
-        for name, payload in (
-            ("parameter", self.parameter),
-            ("first_moment", self.first_moment),
-            ("second_moment", self.second_moment),
-        ):
-            if type(payload) is not bytes:
-                raise TensorRuntimeError(f"{name} payload must be exact bytes")
-        _require_integer("step", self.step, minimum=0, maximum=MAX_STEP)
-
-
-@dataclass(frozen=True, slots=True)
 class TensorRegistry:
     """Validated mapping from named model tensors to stable logical chunks."""
 
     model_spec: ModelSpec
     chunks: tuple[ChunkSpec, ...]
     chunk_elements: int
+    _state_root_registry: StateRootRegistry = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.model_spec, ModelSpec):
+        if type(self.model_spec) is not ModelSpec:
             raise TensorRuntimeError("model_spec must be ModelSpec")
-        if not isinstance(self.chunks, tuple):
+        if type(self.chunks) is not tuple:
             raise TensorRuntimeError("chunks must be an immutable tuple")
         _require_integer(
             "chunk_elements",
@@ -277,13 +265,22 @@ class TensorRegistry:
             maximum=MAX_TENSOR_ELEMENTS,
         )
         try:
+            state_root_registry = StateRootRegistry(
+                model_spec=self.model_spec,
+                chunk_elements=self.chunk_elements,
+            )
+            if not all(_is_exact_chunk_spec(chunk) for chunk in self.chunks):
+                raise ValueError("chunk registry contains non-canonical field types")
             validate_chunk_registry(
                 self.chunks,
                 model_schema_sha256=self.model_spec.sha256,
                 chunk_elements=self.chunk_elements,
             )
+            if self.chunks != state_root_registry.chunks:
+                raise ValueError("chunk registry differs from the frozen ModelSpec")
         except ValueError as error:
             raise TensorRuntimeError("invalid placement chunk registry") from error
+        object.__setattr__(self, "_state_root_registry", state_root_registry)
 
     @classmethod
     def from_model(
@@ -295,7 +292,7 @@ class TensorRegistry:
     ) -> TensorRegistry:
         """Validate a model and build its rank-independent logical registry."""
         spec = ModelSpec() if model_spec is None else model_spec
-        if not isinstance(spec, ModelSpec):
+        if type(spec) is not ModelSpec:
             raise TensorRuntimeError("model_spec must be ModelSpec")
         try:
             chunks = build_chunk_registry(
@@ -313,6 +310,11 @@ class TensorRegistry:
     def model_schema_sha256(self) -> str:
         """Return the ModelSpec digest bound into every ChunkSpec."""
         return self.model_spec.sha256
+
+    @property
+    def state_root_registry(self) -> StateRootRegistry:
+        """Return the cached torch-free view used by authoritative roots."""
+        return self._state_root_registry
 
     def _parameter_map(self, model: nn.Module) -> dict[str, nn.Parameter]:
         if not isinstance(model, nn.Module):
@@ -429,12 +431,11 @@ def tensor_from_f32le(payload: bytes, shape: Sequence[int]) -> torch.Tensor:
     element_count = _shape_element_count(validated_shape)
     if len(payload) != element_count * 4:
         raise TensorRuntimeError("tensor payload length does not match shape")
+    validate_f32le_payload(payload, element_count, name="tensor payload")
     values = array("f")
     values.frombytes(payload)
     if sys.byteorder != "little":
         values.byteswap()
-    if not all(math.isfinite(value) for value in values):
-        raise TensorRuntimeError("tensor payload contains a non-finite float32 value")
     tensor = (
         torch.tensor(values, dtype=torch.float32, device="cpu").reshape(validated_shape).clone()
     )
@@ -454,27 +455,13 @@ def _validate_chunk_payloads(
     *,
     complete: bool,
 ) -> tuple[ChunkPayload, ...]:
-    raw_chunks = _runtime_sequence(chunks, name="chunks")
-    if not all(isinstance(chunk, ChunkPayload) for chunk in raw_chunks):
-        raise TensorRuntimeError("chunks must contain only ChunkPayload values")
-    validated = cast(tuple[ChunkPayload, ...], raw_chunks)
-    ordinal_by_id = {chunk.chunk_id: chunk.ordinal for chunk in registry.chunks}
-    ordinals: list[int] = []
-    for payload in validated:
-        ordinal = ordinal_by_id.get(payload.chunk_id)
-        if ordinal is None:
-            raise TensorRuntimeError("payload chunk_id is not in the registry")
-        expected_bytes = (
-            registry.chunks[ordinal].element_end - registry.chunks[ordinal].element_start
-        ) * 4
-        if len(payload.payload) != expected_bytes:
-            raise TensorRuntimeError("chunk payload has the wrong byte length")
-        ordinals.append(ordinal)
-    if ordinals != sorted(set(ordinals)):
-        raise TensorRuntimeError("chunk payloads must be unique and in registry order")
-    if complete and ordinals != list(range(len(registry.chunks))):
-        raise TensorRuntimeError("chunk payloads do not cover the complete registry")
-    return validated
+    if type(registry) is not TensorRegistry:
+        raise TensorRuntimeError("registry must be TensorRegistry")
+    return _validate_state_chunk_payloads(
+        chunks,
+        registry.state_root_registry,
+        complete=complete,
+    )
 
 
 def extract_slot_gradients(
@@ -821,15 +808,6 @@ def load_model_chunks(
     registry.validate_model(model)
 
 
-def _root_prefix(domain: bytes, registry: TensorRegistry) -> hashlib._Hash:
-    digest = hashlib.sha256()
-    digest.update(domain)
-    digest.update(b"\x00")
-    digest.update(bytes.fromhex(registry.model_schema_sha256))
-    digest.update(_U64.pack(len(registry.chunks)))
-    return digest
-
-
 def _model_chunk_payloads(model: nn.Module, registry: TensorRegistry) -> tuple[ChunkPayload, ...]:
     parameters = registry._parameter_map(model)
     payloads: list[ChunkPayload] = []
@@ -844,19 +822,10 @@ def model_state_root_from_chunks(
     chunks: Sequence[ChunkPayload],
     registry: TensorRegistry,
 ) -> str:
-    """Hash a complete ordered model payload without requiring a live module."""
-    if not isinstance(registry, TensorRegistry):
+    """Compatibility adapter for the torch-free authoritative model root."""
+    if type(registry) is not TensorRegistry:
         raise TensorRuntimeError("registry must be TensorRegistry")
-    validated = _validate_chunk_payloads(chunks, registry, complete=True)
-    digest = _root_prefix(b"shardlift-model-state-v1", registry)
-    for chunk, payload in zip(registry.chunks, validated, strict=True):
-        element_count = chunk.element_end - chunk.element_start
-        tensor_from_f32le(payload.payload, (element_count,))
-        digest.update(_U64.pack(chunk.ordinal))
-        digest.update(bytes.fromhex(chunk.chunk_id))
-        digest.update(_U64.pack(len(payload.payload)))
-        digest.update(payload.payload)
-    return digest.hexdigest()
+    return _pure_model_state_root_from_chunks(chunks, registry.state_root_registry)
 
 
 def model_state_root(model: nn.Module, registry: TensorRegistry) -> str:
@@ -864,47 +833,19 @@ def model_state_root(model: nn.Module, registry: TensorRegistry) -> str:
     return model_state_root_from_chunks(_model_chunk_payloads(model, registry), registry)
 
 
-def _update_optimizer_chunk_digest(
-    digest: hashlib._Hash,
-    chunk: ChunkSpec,
-    state: TensorAdamWChunkState,
-) -> None:
-    expected_bytes = (chunk.element_end - chunk.element_start) * 4
-    payloads = (state.parameter, state.first_moment, state.second_moment)
-    if any(len(payload) != expected_bytes for payload in payloads):
-        raise TensorRuntimeError("optimizer state payload has the wrong byte length")
-    for payload in payloads:
-        tensor_from_f32le(payload, (expected_bytes // 4,))
-    digest.update(_U64.pack(chunk.ordinal))
-    digest.update(bytes.fromhex(state.chunk_id))
-    digest.update(_U64.pack(state.step))
-    for tag, payload in zip((b"p", b"m", b"v"), payloads, strict=True):
-        digest.update(tag)
-        digest.update(_U64.pack(len(payload)))
-        digest.update(payload)
-
-
 def optimizer_state_root(
     states: Sequence[TensorAdamWChunkState],
     registry: TensorRegistry,
     hyperparameters: AdamWHyperparameters,
 ) -> str:
-    """Hash the complete ordered p/m/v logical state and optimizer configuration."""
-    if not isinstance(hyperparameters, AdamWHyperparameters):
-        raise TensorRuntimeError("hyperparameters must be AdamWHyperparameters")
-    if len(states) != len(registry.chunks) or not all(
-        isinstance(state, TensorAdamWChunkState) for state in states
-    ):
-        raise TensorRuntimeError("optimizer root requires the complete chunk state")
-    digest = _root_prefix(b"shardlift-optimizer-state-v1", registry)
-    configuration = encode_canonical_json(hyperparameters.canonical_digest_input())
-    digest.update(_U64.pack(len(configuration)))
-    digest.update(configuration)
-    for chunk, state in zip(registry.chunks, states, strict=True):
-        if state.chunk_id != chunk.chunk_id:
-            raise TensorRuntimeError("optimizer states must follow complete registry order")
-        _update_optimizer_chunk_digest(digest, chunk, state)
-    return digest.hexdigest()
+    """Compatibility adapter for the torch-free authoritative optimizer root."""
+    if type(registry) is not TensorRegistry:
+        raise TensorRuntimeError("registry must be TensorRegistry")
+    return _pure_optimizer_state_root(
+        states,
+        registry.state_root_registry,
+        hyperparameters,
+    )
 
 
 def owner_state_root(
@@ -916,54 +857,17 @@ def owner_state_root(
     rank: int,
     expected_step: int,
 ) -> str:
-    """Hash one canonical owner's exact p/m/v state and ownership identity."""
-    if not isinstance(registry, TensorRegistry):
+    """Compatibility adapter for the torch-free authoritative owner root."""
+    if type(registry) is not TensorRegistry:
         raise TensorRuntimeError("registry must be TensorRegistry")
-    if not isinstance(hyperparameters, AdamWHyperparameters):
-        raise TensorRuntimeError("hyperparameters must be AdamWHyperparameters")
-    step = _require_integer("expected_step", expected_step, minimum=0, maximum=MAX_STEP)
-    try:
-        ownership = balanced_ownership(len(registry.chunks), world_size)
-    except ValueError as error:
-        raise TensorRuntimeError("invalid owner topology") from error
-    validated_rank = _require_integer("rank", rank, minimum=0, maximum=world_size - 1)
-    owner_range = ownership[validated_rank]
-    raw_states = _runtime_sequence(states, name="states")
-    if not all(isinstance(state, TensorAdamWChunkState) for state in raw_states):
-        raise TensorRuntimeError("states must contain only TensorAdamWChunkState values")
-    validated_states = cast(tuple[TensorAdamWChunkState, ...], raw_states)
-    expected_chunks = registry.chunks[owner_range.start : owner_range.end]
-    if len(validated_states) != len(expected_chunks):
-        raise TensorRuntimeError("owner states do not cover the canonical ownership range")
-
-    digest = _root_prefix(b"shardlift-owner-state-v1", registry)
-    digest.update(_U64.pack(world_size))
-    digest.update(_U64.pack(validated_rank))
-    digest.update(_U64.pack(owner_range.start))
-    digest.update(_U64.pack(owner_range.end))
-    digest.update(_U64.pack(step))
-    configuration = encode_canonical_json(hyperparameters.canonical_digest_input())
-    digest.update(_U64.pack(len(configuration)))
-    digest.update(configuration)
-    for chunk, state in zip(expected_chunks, validated_states, strict=True):
-        if state.chunk_id != chunk.chunk_id:
-            raise TensorRuntimeError("owner states do not follow canonical ownership order")
-        if state.step != step:
-            raise TensorRuntimeError("owner state step does not match expected_step")
-        _update_optimizer_chunk_digest(digest, chunk, state)
-    return digest.hexdigest()
-
-
-def _combine_training_roots(
-    model_root: str,
-    optimizer_root: str,
-    registry: TensorRegistry,
-) -> str:
-    digest = hashlib.sha256(b"shardlift-training-state-v1\x00")
-    digest.update(bytes.fromhex(registry.model_schema_sha256))
-    digest.update(bytes.fromhex(model_root))
-    digest.update(bytes.fromhex(optimizer_root))
-    return digest.hexdigest()
+    return _pure_owner_state_root(
+        states,
+        registry.state_root_registry,
+        hyperparameters,
+        world_size=world_size,
+        rank=rank,
+        expected_step=expected_step,
+    )
 
 
 def training_state_root_from_payloads(
@@ -972,20 +876,15 @@ def training_state_root_from_payloads(
     registry: TensorRegistry,
     hyperparameters: AdamWHyperparameters,
 ) -> str:
-    """Bind complete matching model payloads and optimizer p/m/v state."""
-    validated_chunks = _validate_chunk_payloads(model_chunks, registry, complete=True)
-    if len(states) != len(registry.chunks) or not all(
-        isinstance(state, TensorAdamWChunkState) for state in states
-    ):
-        raise TensorRuntimeError("training state requires complete optimizer state")
-    for chunk, payload, state in zip(registry.chunks, validated_chunks, states, strict=True):
-        if state.chunk_id != chunk.chunk_id:
-            raise TensorRuntimeError("training state chunk order does not match registry")
-        if payload.payload != state.parameter:
-            raise TensorRuntimeError("model parameter bytes do not match optimizer state")
-    model_root = model_state_root_from_chunks(validated_chunks, registry)
-    optimizer_root = optimizer_state_root(states, registry, hyperparameters)
-    return _combine_training_roots(model_root, optimizer_root, registry)
+    """Compatibility adapter for the torch-free authoritative training root."""
+    if type(registry) is not TensorRegistry:
+        raise TensorRuntimeError("registry must be TensorRegistry")
+    return _pure_training_state_root_from_payloads(
+        model_chunks,
+        states,
+        registry.state_root_registry,
+        hyperparameters,
+    )
 
 
 def training_state_root(
@@ -1003,38 +902,12 @@ def training_state_root(
     )
 
 
-def logical_run_state_root(
-    *,
-    run_id: str,
-    config_sha256: str,
-    dataset_sha256: str,
-    model_schema_sha256: str,
-    global_step: int,
-    next_cursor_sha256: str,
-    model_root: str,
-    optimizer_root: str,
-) -> str:
-    """Hash the complete topology-independent logical run-state identity."""
-    identity: dict[str, JSONValue] = {
-        "domain": "shardlift.logical-run-state",
-        "schema_version": 1,
-        "run_id": _require_run_id(run_id),
-        "config_sha256": _require_digest("config_sha256", config_sha256),
-        "dataset_sha256": _require_digest("dataset_sha256", dataset_sha256),
-        "model_schema_sha256": _require_digest("model_schema_sha256", model_schema_sha256),
-        "global_step": _require_integer("global_step", global_step, minimum=0, maximum=MAX_STEP),
-        "next_cursor_sha256": _require_digest("next_cursor_sha256", next_cursor_sha256),
-        "model_root": _require_digest("model_root", model_root),
-        "optimizer_root": _require_digest("optimizer_root", optimizer_root),
-    }
-    return hashlib.sha256(encode_canonical_json(identity)).hexdigest()
-
-
 __all__ = [
     "FROZEN_RUNTIME_POLICY",
     "HIDDEN_FEATURES",
     "INPUT_FEATURES",
     "LOGICAL_SLOT_COUNT",
+    "MAX_STEP",
     "MAX_TENSOR_ELEMENTS",
     "MODEL_SCHEMA_VERSION",
     "OUTPUT_FEATURES",

@@ -425,6 +425,10 @@ def test_shape_validation_handles_zero_dimensions_overflow_and_foreign_values() 
             b"",
             (tensor_runtime_module.MAX_TENSOR_ELEMENTS, 2),
         )
+    with pytest.raises(TensorRuntimeError, match="must be exact bytes"):
+        tensor_from_f32le(cast(bytes, bytearray(4)), (1,))
+    with pytest.raises(TensorRuntimeError, match="length does not match shape"):
+        tensor_from_f32le(b"\x00" * 3, (1,))
 
 
 def test_tensor_validation_rejects_foreign_layout_and_honors_nonowning_mode() -> None:

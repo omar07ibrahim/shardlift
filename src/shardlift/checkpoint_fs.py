@@ -577,25 +577,34 @@ def _ensure_lock_file(
     return lock_fd
 
 
+def _list_entries(
+    directory_fd: int,
+    *,
+    allowed: frozenset[str],
+    label: str,
+) -> frozenset[str]:
+    """Stream one fixed namespace without materializing attacker-sized listings."""
+    seen: set[str] = set()
+    try:
+        with os.scandir(directory_fd) as iterator:
+            for entry in iterator:
+                name = entry.name
+                if type(name) is not str:
+                    raise CheckpointLayoutError(f"{label} returned invalid directory entries")
+                if name not in allowed:
+                    raise CheckpointLayoutError(f"{label} contains an unmanaged entry")
+                seen.add(name)
+    except CheckpointLayoutError:
+        raise
+    except (AttributeError, OSError, TypeError) as error:
+        raise CheckpointLayoutError(f"cannot enumerate {label}") from error
+    return frozenset(seen)
+
+
 def _validate_exact_entries(directory_fd: int, expected: frozenset[str], *, label: str) -> None:
-    try:
-        entries = os.listdir(directory_fd)
-    except OSError as error:
-        raise CheckpointLayoutError(f"cannot enumerate {label}") from error
-    if type(entries) is not list or not all(type(entry) is str for entry in entries):
-        raise CheckpointLayoutError(f"{label} returned invalid directory entries")
-    if set(entries) != expected:
+    entries = _list_entries(directory_fd, allowed=expected, label=label)
+    if entries != expected:
         raise CheckpointLayoutError(f"{label} entries do not match the managed layout")
-
-
-def _list_entries(directory_fd: int, *, label: str) -> frozenset[str]:
-    try:
-        entries = os.listdir(directory_fd)
-    except OSError as error:
-        raise CheckpointLayoutError(f"cannot enumerate {label}") from error
-    if type(entries) is not list or not all(type(entry) is str for entry in entries):
-        raise CheckpointLayoutError(f"{label} returned invalid directory entries")
-    return frozenset(entries)
 
 
 def _preflight_initialization(
@@ -605,9 +614,11 @@ def _preflight_initialization(
     root_device: int,
 ) -> None:
     """Reject every malformed existing fixed entry before creating anything."""
-    root_entries = _list_entries(root_fd, label="checkpoint root")
-    if not root_entries <= _TOP_LEVEL_ENTRIES:
-        raise CheckpointLayoutError("checkpoint root contains an unmanaged entry")
+    root_entries = _list_entries(
+        root_fd,
+        allowed=_TOP_LEVEL_ENTRIES,
+        label="checkpoint root",
+    )
 
     opened: dict[str, int] = {}
     sha256_fd = -1
@@ -624,9 +635,11 @@ def _preflight_initialization(
 
         objects_fd = opened.get("objects")
         if objects_fd is not None:
-            object_entries = _list_entries(objects_fd, label="objects")
-            if not object_entries <= _OBJECTS_ENTRIES:
-                raise CheckpointLayoutError("objects contains an unmanaged entry")
+            object_entries = _list_entries(
+                objects_fd,
+                allowed=_OBJECTS_ENTRIES,
+                label="objects",
+            )
             if "sha256" in object_entries:
                 sha256_fd = _open_directory_at(
                     objects_fd,
@@ -637,9 +650,11 @@ def _preflight_initialization(
 
         locks_fd = opened.get("locks")
         if locks_fd is not None:
-            lock_entries = _list_entries(locks_fd, label="locks")
-            if not lock_entries <= _LOCK_ENTRIES:
-                raise CheckpointLayoutError("locks contains an unmanaged entry")
+            lock_entries = _list_entries(
+                locks_fd,
+                allowed=_LOCK_ENTRIES,
+                label="locks",
+            )
             if "writer.lock" in lock_entries:
                 lock_fd = _open_lock_file(
                     locks_fd,

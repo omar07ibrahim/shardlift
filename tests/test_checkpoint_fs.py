@@ -12,7 +12,7 @@ import stat
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -61,6 +61,20 @@ class _StringSubclass(str):
 
 class _IntegerSubclass(int):
     pass
+
+
+class _ScandirStub:
+    def __init__(self, entries: Iterable[object]) -> None:
+        self._entries = entries
+
+    def __enter__(self) -> _ScandirStub:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+    def __iter__(self) -> Iterator[object]:
+        return iter(self._entries)
 
 
 class _CloseFault:
@@ -1055,19 +1069,24 @@ def test_directory_enumeration_normalizes_os_errors(tmp_path: Path, helper: str)
                     label="test",
                 )
             else:
-                checkpoint_fs._list_entries(file_fd, label="test")
+                checkpoint_fs._list_entries(
+                    file_fd,
+                    allowed=frozenset(),
+                    label="test",
+                )
     finally:
         os.close(file_fd)
 
 
-@pytest.mark.parametrize("entries", [("entry",), [b"entry"]])
+@pytest.mark.parametrize("entry_name", [b"entry", _StringSubclass("entry")])
 @pytest.mark.parametrize("helper", ["exact", "list"])
-def test_directory_enumeration_rejects_non_exact_string_lists(
+def test_directory_enumeration_rejects_non_exact_entry_names(
     monkeypatch: pytest.MonkeyPatch,
-    entries: object,
+    entry_name: object,
     helper: str,
 ) -> None:
-    monkeypatch.setattr(os, "listdir", lambda _fd: cast(Any, entries))
+    entry = SimpleNamespace(name=entry_name)
+    monkeypatch.setattr(os, "scandir", lambda _fd: cast(Any, _ScandirStub((entry,))))
     with pytest.raises(CheckpointLayoutError, match="invalid directory entries"):
         if helper == "exact":
             checkpoint_fs._validate_exact_entries(
@@ -1076,7 +1095,47 @@ def test_directory_enumeration_rejects_non_exact_string_lists(
                 label="test",
             )
         else:
-            checkpoint_fs._list_entries(1, label="test")
+            checkpoint_fs._list_entries(
+                1,
+                allowed=frozenset(("entry",)),
+                label="test",
+            )
+
+
+def test_fixed_namespace_scan_stops_at_the_first_unmanaged_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    consumed = 0
+
+    def entries() -> Iterator[object]:
+        nonlocal consumed
+        consumed += 1
+        yield SimpleNamespace(name="unexpected")
+        raise AssertionError("streaming validation consumed past the decisive entry")
+
+    iterator = _ScandirStub(entries())
+    monkeypatch.setattr(os, "scandir", lambda _fd: cast(Any, iterator))
+
+    with pytest.raises(CheckpointLayoutError, match="unmanaged entry"):
+        checkpoint_fs._list_entries(
+            1,
+            allowed=frozenset(("expected",)),
+            label="test",
+        )
+    assert consumed == 1
+
+
+def test_fixed_namespace_exact_validation_rejects_a_missing_entry(tmp_path: Path) -> None:
+    directory_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(CheckpointLayoutError, match="do not match"):
+            checkpoint_fs._validate_exact_entries(
+                directory_fd,
+                frozenset(("missing",)),
+                label="test",
+            )
+    finally:
+        os.close(directory_fd)
 
 
 def test_root_detects_metadata_changes_after_open(tmp_path: Path) -> None:
@@ -1505,7 +1564,7 @@ def test_preflight_rejects_unmanaged_objects_content_without_mutation(tmp_path: 
     before = _tree_signature(path)
 
     with PinnedCheckpointRoot(path) as root:
-        with pytest.raises(CheckpointLayoutError, match="objects contains"):
+        with pytest.raises(CheckpointLayoutError, match="unmanaged entry"):
             root.initialize()
 
     assert _tree_signature(path) == before
@@ -1552,7 +1611,7 @@ def test_preflight_rejects_unmanaged_locks_content_without_mutation(tmp_path: Pa
     before = _tree_signature(path)
 
     with PinnedCheckpointRoot(path) as root:
-        with pytest.raises(CheckpointLayoutError, match="locks contains"):
+        with pytest.raises(CheckpointLayoutError, match="unmanaged entry"):
             root.initialize()
 
     assert _tree_signature(path) == before
@@ -1587,7 +1646,7 @@ def test_read_only_validation_rejects_unmanaged_authority_entries(
     extra = path / relative / name
     extra.write_bytes(b"")
 
-    with pytest.raises(CheckpointLayoutError, match="entries"):
+    with pytest.raises(CheckpointLayoutError, match="unmanaged entry"):
         root.validate_initialized()
 
     assert extra.exists()
@@ -1615,11 +1674,16 @@ def test_preflight_multi_close_continues_and_preserves_primary_error(
         opened_fds.append(result)
         return result
 
-    def fail_after_multiple_opens(directory_fd: int, *, label: str) -> frozenset[str]:
+    def fail_after_multiple_opens(
+        directory_fd: int,
+        *,
+        allowed: frozenset[str],
+        label: str,
+    ) -> frozenset[str]:
         if label == "locks":
             close_fault.enabled = True
             raise CheckpointLayoutError("primary preflight failure")
-        return real_list_entries(directory_fd, label=label)
+        return real_list_entries(directory_fd, allowed=allowed, label=label)
 
     monkeypatch.setattr(os, "open", record_open)
     monkeypatch.setattr(os, "close", close_fault)

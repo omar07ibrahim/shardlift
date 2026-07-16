@@ -1,0 +1,90 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "shardlift"
+version = "0.1.0.dev0"
+description = "Crash-consistent optimizer-state sharding and offline resharding for local distributed training"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [
+  { name = "Omar Ibrahim", email = "31526072+omar07ibrahim@users.noreply.github.com" },
+]
+keywords = [
+  "distributed-training",
+  "checkpointing",
+  "fault-tolerance",
+  "adamw",
+  "resharding",
+]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+  "build>=1.2",
+  "mypy>=1.15",
+  "pytest>=8.3",
+  "pytest-cov>=6.0",
+  "ruff>=0.11",
+]
+
+[project.scripts]
+shardlift = "shardlift.cli:main"
+
+[project.urls]
+Repository = "https://github.com/omar07ibrahim/shardlift"
+Issues = "https://github.com/omar07ibrahim/shardlift/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/shardlift"]
+
+[tool.pytest.ini_options]
+addopts = [
+  "--strict-config",
+  "--strict-markers",
+  "-ra",
+]
+markers = [
+  "ml: requires the pinned PyTorch CPU environment",
+  "process: launches real local worker processes",
+  "slow: excluded from the default fast verification lane",
+]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+source = ["shardlift"]
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
+skip_covered = true
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+files = ["src", "tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["B", "E4", "E7", "E9", "F", "I", "RUF", "UP"]

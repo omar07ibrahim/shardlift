@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.coverage
+coverage.xml
+htmlcov/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Reproducible commands create these locally. Release evidence is copied into
+# reports/ explicitly after verification; raw caches never enter Git.
+.shardlift/
+artifacts/
+checkpoints/
+data/

@@ -46,6 +46,7 @@ SUBSET_RULE: Final = "explicit-ordered-unique-sample-ids-v1"
 SLOT_ASSIGNMENT_RULE: Final = "slot-index-mod-world-size-v1"
 WORKLOAD_SCHEMA_VERSION: Final = 1
 MAX_RUN_SEED: Final = (1 << 63) - 1
+MAX_MODEL_SEED: Final = (1 << 63) - 1
 
 _DEFAULT_ADAMW: Final = AdamWHyperparameters()
 _EXPECTED_FEATURES: Final = IMAGE_ROWS * IMAGE_COLUMNS
@@ -175,6 +176,7 @@ class FashionMNISTWorkload:
     split: FashionMNISTSplit
     sample_ids: tuple[int, ...]
     run_seed: int
+    model_seed: int
     source_commit: str
     model_spec: ModelSpec
     adamw: AdamWHyperparameters
@@ -192,6 +194,7 @@ class FashionMNISTWorkload:
         sample_ids: Sequence[int],
         *,
         run_seed: int,
+        model_seed: int,
         source_commit: str = FASHION_MNIST_COMMIT,
         model_spec: ModelSpec | None = None,
         adamw: AdamWHyperparameters | None = None,
@@ -232,6 +235,12 @@ class FashionMNISTWorkload:
             minimum=0,
             maximum=MAX_RUN_SEED,
         )
+        validated_model_seed = _plain_int(
+            model_seed,
+            name="model_seed",
+            minimum=0,
+            maximum=MAX_MODEL_SEED,
+        )
         spec = ModelSpec() if model_spec is None else model_spec
         if not isinstance(spec, ModelSpec):
             raise WorkloadError("model_spec must be ModelSpec")
@@ -244,6 +253,7 @@ class FashionMNISTWorkload:
         object.__setattr__(self, "split", split)
         object.__setattr__(self, "sample_ids", ids)
         object.__setattr__(self, "run_seed", validated_seed)
+        object.__setattr__(self, "model_seed", validated_model_seed)
         object.__setattr__(self, "source_commit", source_commit)
         object.__setattr__(self, "model_spec", spec)
         object.__setattr__(self, "adamw", optimizer)
@@ -333,6 +343,8 @@ class FashionMNISTWorkload:
             "dataset_sha256": self.dataset_sha256,
             "domain": "shardlift.fashion-mnist.config",
             "model": {
+                "initialization_seed": self.model_seed,
+                "initialization_seed_hex": f"{self.model_seed:016x}",
                 "schema": self.model_spec.canonical_digest_input(),
                 "sha256": self.model_spec.sha256,
             },
@@ -414,6 +426,7 @@ class FashionMNISTWorkload:
 
 
 __all__ = [
+    "MAX_MODEL_SEED",
     "MAX_RUN_SEED",
     "NORMALIZATION_RULE",
     "SLOT_ASSIGNMENT_RULE",

@@ -218,7 +218,9 @@ _CONTROL_FIELDS: dict[ControlKind, frozenset[str]] = {
     ControlKind.GRADIENT_PULL: frozenset({"chunk_id", "chunk_ordinal", "slot_index"}),
     ControlKind.INSTALL_ACK: frozenset({"chunk_id", "parameter_sha256"}),
     ControlKind.STEP_READY: frozenset({"model_root", "owner_state_root"}),
-    ControlKind.STEP_COMMIT: frozenset({"next_cursor_sha256", "state_root"}),
+    ControlKind.STEP_COMMIT: frozenset(
+        {"model_root", "next_cursor_sha256", "optimizer_root", "state_root"}
+    ),
     ControlKind.STEP_COMMIT_ACK: frozenset({"state_root"}),
     ControlKind.ERROR: frozenset({"code", "message"}),
     ControlKind.SHUTDOWN: frozenset({"reason"}),
@@ -309,7 +311,9 @@ def _validate_control_body(kind: ControlKind, body: dict[str, JSONValue]) -> Non
         _digest(body["model_root"], name="model_root")
         _digest(body["owner_state_root"], name="owner_state_root")
     elif kind is ControlKind.STEP_COMMIT:
+        _digest(body["model_root"], name="model_root")
         _digest(body["next_cursor_sha256"], name="next_cursor_sha256")
+        _digest(body["optimizer_root"], name="optimizer_root")
         _digest(body["state_root"], name="state_root")
     elif kind is ControlKind.STEP_COMMIT_ACK:
         _digest(body["state_root"], name="state_root")

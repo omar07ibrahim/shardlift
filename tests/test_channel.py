@@ -144,7 +144,9 @@ def control_message(kind: ControlKind) -> ControlMessage:
             "owner_state_root": DIGEST,
         },
         ControlKind.STEP_COMMIT: {
+            "model_root": DIGEST,
             "next_cursor_sha256": DIGEST,
+            "optimizer_root": DIGEST,
             "state_root": DIGEST,
         },
         ControlKind.STEP_COMMIT_ACK: {"state_root": DIGEST},

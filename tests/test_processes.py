@@ -1,0 +1,940 @@
+from __future__ import annotations
+
+import os
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Sequence
+from dataclasses import FrozenInstanceError
+from typing import IO, Any, NoReturn, cast
+
+import pytest
+
+import shardlift.processes as processes_module
+from shardlift.processes import (
+    MAX_ARG_BYTES,
+    MAX_ARG_COUNT,
+    MAX_RANK,
+    MAX_STDERR_LIMIT_BYTES,
+    MAX_TERMINATE_GRACE_SECONDS,
+    WorkerProcessSet,
+    WorkerSpawnError,
+    WorkerSpec,
+    WorkerStatus,
+    WorkerTimeoutError,
+    WorkerValidationError,
+)
+
+pytestmark = pytest.mark.process
+
+
+def _python(code: str, *arguments: str) -> tuple[str, ...]:
+    return (sys.executable, "-I", "-c", code, *arguments)
+
+
+def _wait_for_stderr(
+    workers: WorkerProcessSet,
+    rank: int,
+    expected: bytes,
+    *,
+    timeout_seconds: float = 2.0,
+) -> None:
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        status = workers.status(rank)
+        if expected in status.stderr:
+            return
+        if not status.running:
+            pytest.fail(f"worker {rank} exited before emitting readiness evidence")
+        time.sleep(0.005)
+    pytest.fail(f"worker {rank} did not emit readiness evidence")
+
+
+def _assert_reaped(pid: int) -> None:
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)
+
+
+def _open_fd_count() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+def _stderr_drain_thread_names() -> set[str]:
+    return {
+        thread.name
+        for thread in threading.enumerate()
+        if thread.name.startswith("shardlift-stderr-")
+    }
+
+
+def test_worker_spec_copies_argv_and_is_frozen() -> None:
+    mutable = [sys.executable, "-I", "-c", "pass"]
+    spec = WorkerSpec(3, mutable)
+    mutable[-1] = "raise SystemExit(9)"
+
+    assert spec.rank == 3
+    assert spec.argv == (sys.executable, "-I", "-c", "pass")
+    with pytest.raises(FrozenInstanceError):
+        spec.rank = 4  # type: ignore[misc]
+
+
+@pytest.mark.parametrize("rank", [True, -1, MAX_RANK + 1])
+def test_worker_spec_rejects_invalid_rank(rank: object) -> None:
+    with pytest.raises(WorkerValidationError, match="rank"):
+        WorkerSpec(cast(int, rank), (sys.executable,))
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        ("python", "sequence"),
+        ((), "must not be empty"),
+        (("",), r"argv\[0\]"),
+        ((sys.executable, 7), r"argv\[1\]"),
+        ((sys.executable, "bad\0argument"), "NUL"),
+        ((sys.executable, *("x" for _ in range(MAX_ARG_COUNT))), "more than"),
+        ((sys.executable, "x" * MAX_ARG_BYTES), "encoded size"),
+    ],
+)
+def test_worker_spec_rejects_invalid_or_unbounded_argv(argv: object, message: str) -> None:
+    with pytest.raises(WorkerValidationError, match=message):
+        WorkerSpec(0, cast(Sequence[str], argv))
+
+
+def test_worker_spec_wraps_filesystem_encoding_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_encoding(value: str) -> bytes:
+        raise UnicodeEncodeError("utf-8", value, 0, 1, "injected encoding failure")
+
+    monkeypatch.setattr(os, "fsencode", fail_encoding)
+    with pytest.raises(WorkerValidationError, match="filesystem-encodable"):
+        WorkerSpec(0, (sys.executable,))
+
+
+@pytest.mark.parametrize("limit", [True, 0, MAX_STDERR_LIMIT_BYTES + 1])
+def test_process_set_rejects_invalid_stderr_limit(limit: object) -> None:
+    with pytest.raises(WorkerValidationError, match="stderr_limit_bytes"):
+        WorkerProcessSet(stderr_limit_bytes=cast(int, limit))
+
+
+@pytest.mark.parametrize(
+    "grace", [True, -0.1, float("nan"), float("inf"), MAX_TERMINATE_GRACE_SECONDS + 1]
+)
+def test_process_set_rejects_invalid_termination_grace(grace: object) -> None:
+    with pytest.raises(WorkerValidationError, match="terminate_grace_seconds"):
+        WorkerProcessSet(terminate_grace_seconds=cast(float, grace))
+
+
+def test_launch_uses_isolated_standard_streams_and_closes_unlisted_descriptors() -> None:
+    read_fd, write_fd = os.pipe()
+    os.set_inheritable(read_fd, True)
+    code = """
+import os
+import sys
+fd = int(sys.argv[1])
+try:
+    os.fstat(fd)
+except OSError:
+    pass
+else:
+    raise SystemExit(31)
+if sys.stdin.buffer.read() != b'':
+    raise SystemExit(32)
+print('discarded stdout')
+"""
+    try:
+        with WorkerProcessSet() as workers:
+            launched = workers.launch(0, _python(code, str(read_fd)))
+            assert launched.rank == 0
+            assert launched.argv == _python(code, str(read_fd))
+            assert launched.pid > 0
+            status = workers.wait(0, timeout_seconds=2.0)
+            assert status.returncode == 0
+            assert not status.running
+            assert status.stderr == b""
+            assert status.stderr_complete
+            pid = status.pid
+        _assert_reaped(pid)
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+
+def test_multiple_ranks_have_distinct_exact_pids_and_sorted_evidence() -> None:
+    code = "import os,time; os.write(2,b'ready\\n'); time.sleep(10)"
+    workers = WorkerProcessSet(terminate_grace_seconds=0.05)
+    second = workers.launch(2, _python(code))
+    first = workers.launch(0, _python(code))
+    _wait_for_stderr(workers, 2, b"ready")
+    _wait_for_stderr(workers, 0, b"ready")
+
+    assert second.pid != first.pid
+    assert workers.pids == (first.pid, second.pid)
+    assert tuple(status.rank for status in workers.statuses) == (0, 2)
+    assert all(status.running for status in workers.statuses)
+
+    statuses = workers.close()
+    assert tuple(status.rank for status in statuses) == (0, 2)
+    assert all(status.returncode is not None for status in statuses)
+    _assert_reaped(first.pid)
+    _assert_reaped(second.pid)
+
+
+def test_async_stderr_drain_is_exactly_bounded_without_deadlock() -> None:
+    total_bytes = 512 * 1024
+    retained_bytes = 1024
+    code = """
+import os
+import sys
+remaining = b'x' * int(sys.argv[1])
+while remaining:
+    remaining = remaining[os.write(2, remaining):]
+"""
+    with WorkerProcessSet(stderr_limit_bytes=retained_bytes) as workers:
+        workers.launch(0, _python(code, str(total_bytes)))
+        status = workers.wait(0, timeout_seconds=3.0)
+
+    assert status.returncode == 0
+    assert status.stderr == b"x" * retained_bytes
+    assert len(status.stderr) == retained_bytes
+    assert status.stderr_bytes_seen == total_bytes
+    assert status.stderr_truncated
+    assert status.stderr_complete
+    assert status.stderr_drain_error is None
+    _assert_reaped(status.pid)
+
+
+def test_stderr_drain_records_read_error_without_losing_completion_evidence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    pipe = cast(IO[bytes], os.fdopen(read_fd, "rb", buffering=0))
+    real_read = os.read
+
+    def fail_data_read(descriptor: int, size: int) -> bytes:
+        assert size > 0
+        if descriptor == read_fd:
+            raise OSError("injected drain failure")
+        return real_read(descriptor, size)
+
+    monkeypatch.setattr(os, "read", fail_data_read)
+    drain = processes_module._BoundedStderrDrain(
+        pipe,
+        limit=32,
+        thread_name="test-failing-stderr-drain",
+    )
+    try:
+        os.write(write_fd, b"trigger")
+        assert drain.join(1.0)
+        retained, seen, truncated, complete, error = drain.snapshot()
+        assert (retained, seen, truncated, complete, error) == (
+            b"",
+            0,
+            True,
+            True,
+            "OSError",
+        )
+        assert drain.complete
+        assert drain.stop_until(time.monotonic() + 1.0)
+        assert drain.lifecycle_complete
+        assert pipe.closed
+    finally:
+        os.close(write_fd)
+
+
+def test_stderr_drain_setup_and_thread_start_failures_close_every_fd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial_fds = _open_fd_count()
+    read_fd, write_fd = os.pipe()
+    pipe = cast(IO[bytes], os.fdopen(read_fd, "rb", buffering=0))
+
+    def fail_wakeup_setup(descriptor: int, inheritable: bool) -> NoReturn:
+        del descriptor, inheritable
+        raise RuntimeError("injected wakeup setup failure")
+
+    monkeypatch.setattr(os, "set_inheritable", fail_wakeup_setup)
+    with pytest.raises(RuntimeError, match="wakeup setup failure"):
+        processes_module._BoundedStderrDrain(pipe, limit=32, thread_name="unused")
+    os.close(write_fd)
+    assert pipe.closed
+    assert _open_fd_count() == initial_fds
+
+    read_fd, write_fd = os.pipe()
+    pipe = cast(IO[bytes], os.fdopen(read_fd, "rb", buffering=0))
+    monkeypatch.undo()
+
+    def fail_thread_start(thread: threading.Thread) -> NoReturn:
+        del thread
+        raise KeyboardInterrupt("injected thread start failure")
+
+    monkeypatch.setattr(threading.Thread, "start", fail_thread_start)
+    with pytest.raises(KeyboardInterrupt, match="thread start failure"):
+        processes_module._BoundedStderrDrain(pipe, limit=32, thread_name="never-started")
+    os.close(write_fd)
+    assert pipe.closed
+    assert _open_fd_count() == initial_fds
+
+
+def test_stderr_drain_retries_interruptions_and_records_close_faults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CloseFailingPipe:
+        def __init__(self, descriptor: int) -> None:
+            self.descriptor = descriptor
+            self.close_calls = 0
+
+        def fileno(self) -> int:
+            return self.descriptor
+
+        def close(self) -> None:
+            self.close_calls += 1
+            raise OSError("injected data close failure")
+
+    initial_fds = _open_fd_count()
+    read_fd, write_fd = os.pipe()
+    pipe = CloseFailingPipe(read_fd)
+    real_select = select.select
+    select_interrupted = False
+
+    def interrupt_select_once(*args: Any, **kwargs: Any) -> Any:
+        nonlocal select_interrupted
+        if not select_interrupted:
+            select_interrupted = True
+            raise InterruptedError
+        return real_select(*args, **kwargs)
+
+    monkeypatch.setattr(select, "select", interrupt_select_once)
+    drain = processes_module._BoundedStderrDrain(
+        cast(IO[bytes], pipe),
+        limit=32,
+        thread_name="test-interrupted-stderr-drain",
+    )
+    stop_read_fd = drain._stop_read_fd
+    real_read = os.read
+    read_interrupted = False
+
+    def interrupt_data_read_once(descriptor: int, size: int) -> bytes:
+        nonlocal read_interrupted
+        if descriptor == read_fd and not read_interrupted:
+            read_interrupted = True
+            raise InterruptedError
+        return real_read(descriptor, size)
+
+    real_close = os.close
+
+    def fail_stop_read_close(descriptor: int) -> None:
+        if descriptor == stop_read_fd:
+            raise OSError("injected stop-read close failure")
+        real_close(descriptor)
+
+    monkeypatch.setattr(os, "read", interrupt_data_read_once)
+    monkeypatch.setattr(os, "close", fail_stop_read_close)
+    os.write(write_fd, b"evidence")
+    os.close(write_fd)
+    assert drain.join(1.0)
+    assert drain.complete
+    assert drain.stop_until(time.monotonic() + 1.0)
+    retained, seen, truncated, complete, error = drain.snapshot()
+    assert (retained, seen, truncated, complete, error) == (
+        b"evidence",
+        8,
+        True,
+        True,
+        "OSError",
+    )
+    assert pipe.close_calls == 1
+    monkeypatch.setattr(os, "close", real_close)
+    os.close(read_fd)
+    os.close(stop_read_fd)
+    assert _open_fd_count() == initial_fds
+
+
+def test_stderr_drain_stop_is_bounded_and_tolerates_control_syscall_faults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_read = os.read
+    real_write = os.write
+    real_close = os.close
+
+    read_fd, write_fd = os.pipe()
+    pipe = cast(IO[bytes], os.fdopen(read_fd, "rb", buffering=0))
+    drain = processes_module._BoundedStderrDrain(
+        pipe,
+        limit=32,
+        thread_name="test-control-read-fault",
+    )
+    stop_read_fd = drain._stop_read_fd
+
+    def fail_control_read(descriptor: int, size: int) -> bytes:
+        if descriptor == stop_read_fd:
+            raise BlockingIOError
+        return real_read(descriptor, size)
+
+    monkeypatch.setattr(os, "read", fail_control_read)
+    assert not drain.close()
+    assert drain.stop_until(time.monotonic() + 1.0)
+    assert drain.snapshot()[2]
+    os.close(write_fd)
+    monkeypatch.setattr(os, "read", real_read)
+
+    read_fd, write_fd = os.pipe()
+    pipe = cast(IO[bytes], os.fdopen(read_fd, "rb", buffering=0))
+    drain = processes_module._BoundedStderrDrain(
+        pipe,
+        limit=32,
+        thread_name="test-control-write-interruption",
+    )
+    stop_write_fd = drain._stop_write_fd
+    write_interrupted = False
+
+    def interrupt_control_write_once(descriptor: int, data: bytes) -> int:
+        nonlocal write_interrupted
+        if descriptor == stop_write_fd and not write_interrupted:
+            write_interrupted = True
+            raise InterruptedError
+        return real_write(descriptor, data)
+
+    monkeypatch.setattr(os, "write", interrupt_control_write_once)
+    assert drain.stop_until(time.monotonic() + 1.0)
+    os.close(write_fd)
+    monkeypatch.setattr(os, "write", real_write)
+
+    read_fd, write_fd = os.pipe()
+    pipe = cast(IO[bytes], os.fdopen(read_fd, "rb", buffering=0))
+    drain = processes_module._BoundedStderrDrain(
+        pipe,
+        limit=32,
+        thread_name="test-control-write-full",
+    )
+    stop_write_fd = drain._stop_write_fd
+
+    def block_control_write(descriptor: int, data: bytes) -> int:
+        if descriptor == stop_write_fd:
+            raise BlockingIOError
+        return real_write(descriptor, data)
+
+    monkeypatch.setattr(os, "write", block_control_write)
+    drain.stop()
+    monkeypatch.setattr(os, "write", real_write)
+    os.close(write_fd)
+    assert drain.join(1.0)
+
+    def fail_stop_write_close(descriptor: int) -> None:
+        if descriptor == stop_write_fd:
+            raise OSError("injected stop-write close failure")
+        real_close(descriptor)
+
+    monkeypatch.setattr(os, "close", fail_stop_write_close)
+    assert drain.close()
+    assert drain.snapshot()[4] == "OSError"
+    monkeypatch.setattr(os, "close", real_close)
+    os.close(stop_write_fd)
+
+    read_fd, write_fd = os.pipe()
+    pipe = cast(IO[bytes], os.fdopen(read_fd, "rb", buffering=0))
+    drain = processes_module._BoundedStderrDrain(
+        pipe,
+        limit=32,
+        thread_name="test-control-write-error",
+    )
+    stop_write_fd = drain._stop_write_fd
+
+    def fail_control_write(descriptor: int, data: bytes) -> int:
+        if descriptor == stop_write_fd:
+            raise OSError("injected stop-write failure")
+        return real_write(descriptor, data)
+
+    monkeypatch.setattr(os, "write", fail_control_write)
+    drain.stop()
+    assert drain.snapshot()[4] == "OSError"
+    monkeypatch.setattr(os, "write", real_write)
+    assert drain.stop_until(time.monotonic() + 1.0)
+    os.close(write_fd)
+
+
+def test_close_cuts_off_inherited_stderr_without_thread_or_fd_leak() -> None:
+    code = """
+import os
+import time
+if os.fork() == 0:
+    time.sleep(0.75)
+    os._exit(0)
+os.write(2, b'direct-ready\\n')
+time.sleep(0.03)
+"""
+    initial_fds = _open_fd_count()
+    initial_drain_threads = _stderr_drain_thread_names()
+    workers = WorkerProcessSet(terminate_grace_seconds=0.02)
+    launched = workers.launch(0, _python(code))
+    _wait_for_stderr(workers, 0, b"direct-ready")
+    exit_deadline = time.monotonic() + 0.3
+    while workers.status(0).running and time.monotonic() < exit_deadline:
+        time.sleep(0.005)
+    assert not workers.status(0).running
+
+    started = time.monotonic()
+    closed_statuses = workers.close()
+    elapsed = time.monotonic() - started
+    status = closed_statuses[0]
+
+    assert elapsed < 0.3
+    assert status.returncode == 0
+    assert status.stderr == b"direct-ready\n"
+    assert status.stderr_truncated
+    assert status.stderr_complete
+    assert status.stderr_drain_error is None
+    _assert_reaped(launched.pid)
+    assert _stderr_drain_thread_names() == initial_drain_threads
+    assert _open_fd_count() == initial_fds
+
+
+def test_nonzero_exit_and_complete_stderr_are_retained_as_evidence() -> None:
+    code = "import os; os.write(2,b'worker failed\\n'); raise SystemExit(7)"
+    with WorkerProcessSet() as workers:
+        workers.launch(4, _python(code))
+        status = workers.wait(4, timeout_seconds=2.0)
+
+    assert status.returncode == 7
+    assert not status.running
+    assert status.stderr == b"worker failed\n"
+    assert status.stderr_bytes_seen == len(status.stderr)
+    assert not status.stderr_truncated
+    assert status.stderr_complete
+    _assert_reaped(status.pid)
+
+
+def test_worker_internal_error_paths_preserve_exact_process_state() -> None:
+    class MissingStderrProcess:
+        stderr = None
+
+    with pytest.raises(processes_module.WorkerProcessError, match="stderr pipe"):
+        processes_module._WorkerProcess(
+            cast(subprocess.Popen[bytes], MissingStderrProcess()),
+            WorkerSpec(0, _python("pass")),
+            stderr_limit_bytes=32,
+        )
+
+    class LookupRaceProcess:
+        def __init__(self) -> None:
+            self.poll_calls = 0
+
+        def poll(self) -> int | None:
+            self.poll_calls += 1
+            return None if self.poll_calls == 1 else 0
+
+        def terminate(self) -> NoReturn:
+            raise ProcessLookupError
+
+        def kill(self) -> NoReturn:
+            raise ProcessLookupError
+
+    worker = object.__new__(processes_module._WorkerProcess)
+    terminate_race = LookupRaceProcess()
+    cast(Any, worker)._process = terminate_race
+    worker.terminate_if_running()
+    assert terminate_race.poll_calls == 2
+
+    kill_race = LookupRaceProcess()
+    cast(Any, worker)._process = kill_race
+    worker.kill_if_running()
+    assert kill_race.poll_calls == 2
+
+
+def test_wait_reports_a_bounded_drain_stop_timeout_and_close_retries_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workers = WorkerProcessSet()
+    launched = workers.launch(0, _python("pass"))
+    real_stop_drain = processes_module._WorkerProcess.stop_drain_until
+
+    def time_out_drain_stop(worker: processes_module._WorkerProcess, deadline: float) -> bool:
+        del worker, deadline
+        return False
+
+    monkeypatch.setattr(processes_module._WorkerProcess, "stop_drain_until", time_out_drain_stop)
+    with pytest.raises(WorkerTimeoutError, match="stderr drain timed out"):
+        workers.wait(0, timeout_seconds=1.0)
+    monkeypatch.setattr(processes_module._WorkerProcess, "stop_drain_until", real_stop_drain)
+    status = workers.close()[0]
+    assert status.pid == launched.pid
+    assert status.returncode == 0
+    assert status.stderr_complete
+    _assert_reaped(launched.pid)
+
+
+def test_graceful_abort_uses_sigterm_and_reaps_child() -> None:
+    code = """
+import os
+import signal
+import sys
+import time
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+os.write(2, b'ready\\n')
+while True:
+    time.sleep(1)
+"""
+    workers = WorkerProcessSet(terminate_grace_seconds=0.5)
+    launched = workers.launch(0, _python(code))
+    _wait_for_stderr(workers, 0, b"ready")
+    statuses = workers.abort()
+
+    assert workers.closed
+    assert len(statuses) == 1
+    assert statuses[0].pid == launched.pid
+    assert statuses[0].returncode == 0
+    assert statuses[0].stderr_complete
+    _assert_reaped(launched.pid)
+
+
+def test_abort_uses_one_grace_deadline_then_kills_only_exact_survivors() -> None:
+    code = """
+import os
+import signal
+import time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.write(2, b'ready\\n')
+while True:
+    time.sleep(1)
+"""
+    grace = 0.08
+    workers = WorkerProcessSet(terminate_grace_seconds=grace)
+    first = workers.launch(0, _python(code))
+    second = workers.launch(1, _python(code))
+    _wait_for_stderr(workers, 0, b"ready")
+    _wait_for_stderr(workers, 1, b"ready")
+
+    started = time.monotonic()
+    statuses = workers.close()
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.6
+    assert {status.pid for status in statuses} == {first.pid, second.pid}
+    assert all(status.returncode == -signal.SIGKILL for status in statuses)
+    assert all(status.stderr_complete for status in statuses)
+    _assert_reaped(first.pid)
+    _assert_reaped(second.pid)
+
+
+def test_abort_reraises_first_base_exception_after_complete_best_effort_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code = """
+import os
+import signal
+import time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.write(2, b'ready\\n')
+while True:
+    time.sleep(1)
+"""
+    initial_drain_threads = _stderr_drain_thread_names()
+    workers = WorkerProcessSet(terminate_grace_seconds=0.03)
+    first = workers.launch(0, _python(code))
+    second = workers.launch(1, _python(code))
+    _wait_for_stderr(workers, 0, b"ready")
+    _wait_for_stderr(workers, 1, b"ready")
+    real_terminate = processes_module._WorkerProcess.terminate_if_running
+    real_kill = processes_module._WorkerProcess.kill_if_running
+    real_wait = processes_module._WorkerProcess.wait_process_until
+    real_stop_drain = processes_module._WorkerProcess.stop_drain_until
+    real_status = processes_module._WorkerProcess.status
+    terminate_interrupted = False
+    kill_faulted = False
+    rank_zero_wait_calls = 0
+    stop_faulted = False
+    status_faulted = False
+
+    def interrupt_first_terminate(worker: processes_module._WorkerProcess) -> None:
+        nonlocal terminate_interrupted
+        if worker.spec.rank == 0 and not terminate_interrupted:
+            terminate_interrupted = True
+            raise KeyboardInterrupt("injected terminate interruption")
+        real_terminate(worker)
+
+    def fail_first_kill(worker: processes_module._WorkerProcess) -> None:
+        nonlocal kill_faulted
+        if worker.spec.rank == 0 and not kill_faulted:
+            kill_faulted = True
+            raise RuntimeError("injected later kill fault")
+        real_kill(worker)
+
+    def fault_waits(worker: processes_module._WorkerProcess, deadline: float) -> None:
+        nonlocal rank_zero_wait_calls
+        if worker.spec.rank == 0:
+            rank_zero_wait_calls += 1
+            if rank_zero_wait_calls == 1:
+                raise SystemExit("injected terminate-wait fault")
+            if rank_zero_wait_calls == 2:
+                raise RuntimeError("injected reap-wait fault")
+        real_wait(worker, deadline)
+
+    def fail_first_drain_stop(worker: processes_module._WorkerProcess, deadline: float) -> bool:
+        nonlocal stop_faulted
+        if worker.spec.rank == 0 and not stop_faulted:
+            stop_faulted = True
+            return False
+        return real_stop_drain(worker, deadline)
+
+    def fail_first_status(worker: processes_module._WorkerProcess) -> WorkerStatus:
+        nonlocal status_faulted
+        if not status_faulted:
+            status_faulted = True
+            raise LookupError("injected status fault")
+        return real_status(worker)
+
+    monkeypatch.setattr(
+        processes_module._WorkerProcess,
+        "terminate_if_running",
+        interrupt_first_terminate,
+    )
+    monkeypatch.setattr(processes_module._WorkerProcess, "kill_if_running", fail_first_kill)
+    monkeypatch.setattr(processes_module._WorkerProcess, "wait_process_until", fault_waits)
+    monkeypatch.setattr(processes_module._WorkerProcess, "stop_drain_until", fail_first_drain_stop)
+    monkeypatch.setattr(processes_module._WorkerProcess, "status", fail_first_status)
+
+    with pytest.raises(KeyboardInterrupt, match="injected terminate interruption"):
+        workers.close()
+
+    assert workers.closed
+    statuses = workers.statuses
+    assert {status.pid for status in statuses} == {first.pid, second.pid}
+    assert all(status.returncode == -signal.SIGKILL for status in statuses)
+    assert all(status.stderr_complete for status in statuses)
+    assert workers.close() == statuses
+    _assert_reaped(first.pid)
+    _assert_reaped(second.pid)
+    assert _stderr_drain_thread_names() == initial_drain_threads
+
+
+def test_incomplete_faulted_abort_can_be_retried_to_reap_and_stop_drainer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code = """
+import os
+import signal
+import time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.write(2, b'ready\\n')
+while True:
+    time.sleep(1)
+"""
+    initial_drain_threads = _stderr_drain_thread_names()
+    workers = WorkerProcessSet(terminate_grace_seconds=0.0)
+    launched = workers.launch(0, _python(code))
+    _wait_for_stderr(workers, 0, b"ready")
+    real_kill = processes_module._WorkerProcess.kill_if_running
+
+    def fail_kill(worker: processes_module._WorkerProcess) -> NoReturn:
+        del worker
+        raise RuntimeError("injected persistent kill fault")
+
+    monkeypatch.setattr(processes_module, "_KILL_REAP_SECONDS", 0.03)
+    monkeypatch.setattr(processes_module._WorkerProcess, "kill_if_running", fail_kill)
+    retried_statuses: tuple[WorkerStatus, ...] | None = None
+    try:
+        with pytest.raises(RuntimeError, match="injected persistent kill fault"):
+            workers.close()
+        assert not workers.closed
+        assert workers.status(0).running
+        with pytest.raises(WorkerValidationError, match="closed"):
+            workers.launch(1, _python("pass"))
+
+        monkeypatch.setattr(processes_module._WorkerProcess, "kill_if_running", real_kill)
+        retried_statuses = workers.close()
+    finally:
+        monkeypatch.setattr(processes_module._WorkerProcess, "kill_if_running", real_kill)
+        if not workers.closed:
+            workers.close()
+
+    assert retried_statuses is not None
+    assert retried_statuses[0].pid == launched.pid
+    assert retried_statuses[0].returncode == -signal.SIGKILL
+    assert retried_statuses[0].stderr_complete
+    _assert_reaped(launched.pid)
+    assert _stderr_drain_thread_names() == initial_drain_threads
+
+
+def test_wait_timeout_does_not_signal_child_and_close_remains_idempotent() -> None:
+    code = "import os,time; os.write(2,b'ready\\n'); time.sleep(10)"
+    workers = WorkerProcessSet(terminate_grace_seconds=0.02)
+    launched = workers.launch(0, _python(code))
+    _wait_for_stderr(workers, 0, b"ready")
+
+    with pytest.raises(WorkerTimeoutError, match="wait timed out"):
+        workers.wait(0, timeout_seconds=0.01)
+    assert workers.status(0).running
+
+    first_close = workers.close()
+    second_close = workers.close()
+    assert first_close == second_close
+    assert first_close[0].pid == launched.pid
+    assert first_close[0].returncode is not None
+    _assert_reaped(launched.pid)
+    with pytest.raises(WorkerValidationError, match="closed"):
+        workers.__enter__()
+
+
+def test_duplicate_unknown_and_closed_rank_operations_are_rejected_without_leaking() -> None:
+    code = "import os,time; os.write(2,b'ready\\n'); time.sleep(10)"
+    workers = WorkerProcessSet(terminate_grace_seconds=0.02)
+    launched = workers.launch(0, _python(code))
+    _wait_for_stderr(workers, 0, b"ready")
+
+    with pytest.raises(WorkerValidationError, match="already launched"):
+        workers.launch(0, _python("pass"))
+    assert workers.status(0).running
+    with pytest.raises(WorkerValidationError, match="was not launched"):
+        workers.status(1)
+    with pytest.raises(WorkerValidationError, match="was not launched"):
+        workers.wait(1, timeout_seconds=0.1)
+
+    workers.close()
+    with pytest.raises(WorkerValidationError, match="closed"):
+        workers.launch(1, _python("pass"))
+    _assert_reaped(launched.pid)
+
+
+def test_later_spawn_failure_rolls_back_and_reaps_every_prior_child() -> None:
+    code = """
+import os
+import signal
+import time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.write(2, b'ready\\n')
+while True:
+    time.sleep(1)
+"""
+    workers = WorkerProcessSet(terminate_grace_seconds=0.03)
+    launched = workers.launch(0, _python(code))
+    _wait_for_stderr(workers, 0, b"ready")
+
+    with pytest.raises(WorkerSpawnError, match="rank 1") as captured:
+        workers.launch(1, ("/definitely/not/a/shardlift-executable",))
+
+    assert isinstance(captured.value.__cause__, FileNotFoundError)
+    assert workers.closed
+    assert workers.pids == (launched.pid,)
+    status = workers.status(0)
+    assert status.returncode == -signal.SIGKILL
+    assert status.stderr_complete
+    _assert_reaped(launched.pid)
+
+
+def test_launch_preserves_spawn_or_cancellation_when_rollback_also_faults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_regular_spawn(spec: WorkerSpec, *, stderr_limit_bytes: int) -> NoReturn:
+        del spec, stderr_limit_bytes
+        raise OSError("injected spawn failure")
+
+    def interrupt_cleanup(workers: WorkerProcessSet) -> NoReturn:
+        del workers
+        raise KeyboardInterrupt("injected rollback interruption")
+
+    monkeypatch.setattr(processes_module, "_spawn", fail_regular_spawn)
+    monkeypatch.setattr(WorkerProcessSet, "_abort_locked", interrupt_cleanup)
+    with pytest.raises(WorkerSpawnError) as regular_failure:
+        WorkerProcessSet().launch(0, _python("pass"))
+    cause = regular_failure.value.__cause__
+    assert isinstance(cause, OSError)
+    assert "KeyboardInterrupt" in " ".join(getattr(cause, "__notes__", ()))
+
+    def interrupt_spawn(spec: WorkerSpec, *, stderr_limit_bytes: int) -> NoReturn:
+        del spec, stderr_limit_bytes
+        raise KeyboardInterrupt("injected spawn cancellation")
+
+    def fail_cleanup(workers: WorkerProcessSet) -> NoReturn:
+        del workers
+        raise RuntimeError("injected rollback failure")
+
+    monkeypatch.setattr(processes_module, "_spawn", interrupt_spawn)
+    monkeypatch.setattr(WorkerProcessSet, "_abort_locked", fail_cleanup)
+    with pytest.raises(KeyboardInterrupt, match="spawn cancellation") as cancellation:
+        WorkerProcessSet().launch(0, _python("pass"))
+    assert "RuntimeError" in " ".join(getattr(cancellation.value, "__notes__", ()))
+
+
+def test_partial_spawn_initialization_failure_kills_reaps_and_closes_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_popen = subprocess.Popen
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    def recording_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        process: subprocess.Popen[bytes] = cast(Any, real_popen(*args, **kwargs))
+        spawned.append(process)
+        return process
+
+    def fail_worker_initialization(*args: Any, **kwargs: Any) -> NoReturn:
+        del args, kwargs
+        raise RuntimeError("injected worker initialization failure")
+
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    monkeypatch.setattr(processes_module, "_WorkerProcess", fail_worker_initialization)
+    workers = WorkerProcessSet()
+    with pytest.raises(WorkerSpawnError, match="rank 0") as captured:
+        workers.launch(0, _python("import time; time.sleep(10)"))
+
+    assert isinstance(captured.value.__cause__, RuntimeError)
+    assert workers.closed
+    assert len(spawned) == 1
+    process = spawned[0]
+    assert process.returncode == -signal.SIGKILL
+    assert process.stderr is not None and process.stderr.closed
+    _assert_reaped(process.pid)
+
+
+def test_cancellation_during_later_spawn_still_cleans_prior_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code = """
+import os
+import signal
+import time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.write(2, b'ready\\n')
+while True:
+    time.sleep(1)
+"""
+    workers = WorkerProcessSet(terminate_grace_seconds=0.0)
+    launched = workers.launch(0, _python(code))
+    _wait_for_stderr(workers, 0, b"ready")
+
+    def interrupt_spawn(spec: WorkerSpec, *, stderr_limit_bytes: int) -> NoReturn:
+        del spec, stderr_limit_bytes
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(processes_module, "_spawn", interrupt_spawn)
+    with pytest.raises(KeyboardInterrupt):
+        workers.launch(1, _python("pass"))
+
+    assert workers.closed
+    assert workers.status(0).returncode == -signal.SIGKILL
+    _assert_reaped(launched.pid)
+
+
+def test_wait_validates_rank_and_timeout_without_changing_process_set() -> None:
+    workers = WorkerProcessSet()
+    for rank in (True, -1):
+        with pytest.raises(WorkerValidationError, match="rank"):
+            workers.status(rank)
+    for timeout in (True, 0.0, -1.0, float("nan")):
+        with pytest.raises(WorkerValidationError, match="timeout_seconds"):
+            workers.wait(0, timeout_seconds=cast(float, timeout))
+    assert not workers.closed
+    assert workers.close() == ()
+
+
+def test_context_manager_reaps_normally_exited_child_and_closes_set() -> None:
+    workers = WorkerProcessSet()
+    with workers:
+        launched = workers.launch(0, _python("pass"))
+        status = workers.wait(0, timeout_seconds=2.0)
+        assert status.returncode == 0
+
+    assert workers.closed
+    assert workers.statuses[0].returncode == 0
+    _assert_reaped(launched.pid)

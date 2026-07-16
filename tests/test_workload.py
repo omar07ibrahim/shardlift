@@ -23,6 +23,7 @@ from shardlift.fashion_mnist import (
 from shardlift.ledger import GLOBAL_BATCH_SIZE, LOGICAL_SLOT_COUNT, SLOT_SIZE
 from shardlift.tensor_runtime import INPUT_FEATURES, ModelSpec
 from shardlift.workload import (
+    MAX_MODEL_SEED,
     MAX_RUN_SEED,
     NORMALIZATION_RULE,
     SLOT_ASSIGNMENT_RULE,
@@ -33,6 +34,7 @@ from shardlift.workload import (
 )
 
 FIXTURE_COUNT: Final = GLOBAL_BATCH_SIZE * 2
+MODEL_SEED: Final = 2718
 
 
 @pytest.fixture(scope="module")
@@ -59,6 +61,7 @@ def workload(deterministic_split: FashionMNISTSplit) -> FashionMNISTWorkload:
         deterministic_split,
         tuple(range(GLOBAL_BATCH_SIZE)),
         run_seed=1729,
+        model_seed=MODEL_SEED,
     )
 
 
@@ -122,6 +125,8 @@ def test_identity_binds_pinned_dataset_subset_model_optimizer_and_batch_contract
     assert config["run_seed_hex"] == "00000000000006c1"
     assert config["dataset_sha256"] == workload.dataset_sha256
     assert model == {
+        "initialization_seed": MODEL_SEED,
+        "initialization_seed_hex": "0000000000000a9e",
         "schema": workload.model_spec.canonical_digest_input(),
         "sha256": workload.model_spec.sha256,
     }
@@ -145,16 +150,25 @@ def test_identities_are_deterministic_and_domain_separate_data_from_configuratio
     deterministic_split: FashionMNISTSplit,
 ) -> None:
     ids = tuple(range(GLOBAL_BATCH_SIZE))
-    first = FashionMNISTWorkload(deterministic_split, ids, run_seed=7)
-    repeated = FashionMNISTWorkload(deterministic_split, ids, run_seed=7)
-    another_seed = FashionMNISTWorkload(deterministic_split, ids, run_seed=8)
-    reversed_subset = FashionMNISTWorkload(deterministic_split, tuple(reversed(ids)), run_seed=7)
+    first = FashionMNISTWorkload(deterministic_split, ids, run_seed=7, model_seed=11)
+    repeated = FashionMNISTWorkload(deterministic_split, ids, run_seed=7, model_seed=11)
+    another_seed = FashionMNISTWorkload(deterministic_split, ids, run_seed=8, model_seed=11)
+    another_model_seed = FashionMNISTWorkload(deterministic_split, ids, run_seed=7, model_seed=12)
+    reversed_subset = FashionMNISTWorkload(
+        deterministic_split,
+        tuple(reversed(ids)),
+        run_seed=7,
+        model_seed=11,
+    )
 
     assert first.dataset_sha256 == repeated.dataset_sha256 == another_seed.dataset_sha256
     assert first.config_sha256 == repeated.config_sha256
     assert first.workload_sha256 == repeated.workload_sha256
     assert first.config_sha256 != another_seed.config_sha256
     assert first.workload_sha256 != another_seed.workload_sha256
+    assert first.dataset_sha256 == another_model_seed.dataset_sha256
+    assert first.config_sha256 != another_model_seed.config_sha256
+    assert first.workload_sha256 != another_model_seed.workload_sha256
     assert first.sample_ids_sha256 != reversed_subset.sample_ids_sha256
     assert first.config_sha256 != reversed_subset.config_sha256
 
@@ -168,7 +182,7 @@ def test_identities_are_deterministic_and_domain_separate_data_from_configuratio
         pixels=bytes(changed_pixels),
         labels=deterministic_split.labels,
     )
-    changed_data = FashionMNISTWorkload(changed_split, ids, run_seed=7)
+    changed_data = FashionMNISTWorkload(changed_split, ids, run_seed=7, model_seed=11)
     assert first.dataset_sha256 != changed_data.dataset_sha256
     assert first.config_sha256 != changed_data.config_sha256
     assert first.workload_sha256 != changed_data.workload_sha256
@@ -176,13 +190,20 @@ def test_identities_are_deterministic_and_domain_separate_data_from_configuratio
 
 def test_workload_is_frozen_and_copies_the_ordered_subset(workload: FashionMNISTWorkload) -> None:
     mutable_ids = list(range(GLOBAL_BATCH_SIZE))
-    copied = FashionMNISTWorkload(workload.split, mutable_ids, run_seed=workload.run_seed)
+    copied = FashionMNISTWorkload(
+        workload.split,
+        mutable_ids,
+        run_seed=workload.run_seed,
+        model_seed=workload.model_seed,
+    )
     mutable_ids.reverse()
 
     assert copied.sample_ids == tuple(range(GLOBAL_BATCH_SIZE))
     assert isinstance(copied.sample_ids, tuple)
     with pytest.raises(FrozenInstanceError):
         copied.run_seed = 9  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        copied.model_seed = 9  # type: ignore[misc]
 
 
 def test_slot_materialization_is_exact_ordered_owning_and_repeatable(
@@ -256,6 +277,7 @@ def test_workload_rejects_invalid_subset_definitions(
             deterministic_split,
             cast(Sequence[int], sample_ids),
             run_seed=0,
+            model_seed=0,
         )
 
 
@@ -268,6 +290,20 @@ def test_workload_rejects_invalid_seed(
             deterministic_split,
             tuple(range(GLOBAL_BATCH_SIZE)),
             run_seed=cast(int, run_seed),
+            model_seed=0,
+        )
+
+
+@pytest.mark.parametrize("model_seed", [True, -1, MAX_MODEL_SEED + 1])
+def test_workload_rejects_invalid_model_seed(
+    deterministic_split: FashionMNISTSplit, model_seed: object
+) -> None:
+    with pytest.raises(WorkloadError, match="model_seed"):
+        FashionMNISTWorkload(
+            deterministic_split,
+            tuple(range(GLOBAL_BATCH_SIZE)),
+            run_seed=0,
+            model_seed=cast(int, model_seed),
         )
 
 
@@ -276,13 +312,14 @@ def test_workload_rejects_foreign_schema_optimizer_source_and_split(
 ) -> None:
     ids = tuple(range(GLOBAL_BATCH_SIZE))
     with pytest.raises(WorkloadError, match="FashionMNISTSplit"):
-        FashionMNISTWorkload(cast(FashionMNISTSplit, object()), ids, run_seed=0)
+        FashionMNISTWorkload(cast(FashionMNISTSplit, object()), ids, run_seed=0, model_seed=0)
     for source_commit in ("0" * 40, cast(str, 7)):
         with pytest.raises(WorkloadError, match="pinned Fashion-MNIST commit"):
             FashionMNISTWorkload(
                 deterministic_split,
                 ids,
                 run_seed=0,
+                model_seed=0,
                 source_commit=source_commit,
             )
     with pytest.raises(WorkloadError, match="model_spec"):
@@ -290,6 +327,7 @@ def test_workload_rejects_foreign_schema_optimizer_source_and_split(
             deterministic_split,
             ids,
             run_seed=0,
+            model_seed=0,
             model_spec=cast(ModelSpec, object()),
         )
     with pytest.raises(WorkloadError, match="adamw must be"):
@@ -297,6 +335,7 @@ def test_workload_rejects_foreign_schema_optimizer_source_and_split(
             deterministic_split,
             ids,
             run_seed=0,
+            model_seed=0,
             adamw=cast(AdamWHyperparameters, object()),
         )
     with pytest.raises(WorkloadError, match=r"frozen v0\.1"):
@@ -304,6 +343,7 @@ def test_workload_rejects_foreign_schema_optimizer_source_and_split(
             deterministic_split,
             ids,
             run_seed=0,
+            model_seed=0,
             adamw=AdamWHyperparameters(weight_decay=0.0),
         )
 
@@ -316,7 +356,7 @@ def test_workload_rejects_foreign_schema_optimizer_source_and_split(
         labels=bytes(GLOBAL_BATCH_SIZE),
     )
     with pytest.raises(WorkloadError, match="28x28"):
-        FashionMNISTWorkload(wrong_shape, ids, run_seed=0)
+        FashionMNISTWorkload(wrong_shape, ids, run_seed=0, model_seed=0)
 
     bad_labels = bytearray(deterministic_split.labels)
     bad_labels[0] = LABEL_CLASSES
@@ -329,7 +369,7 @@ def test_workload_rejects_foreign_schema_optimizer_source_and_split(
         labels=bytes(bad_labels),
     )
     with pytest.raises(WorkloadError, match="outside"):
-        FashionMNISTWorkload(invalid_labels, ids, run_seed=0)
+        FashionMNISTWorkload(invalid_labels, ids, run_seed=0, model_seed=0)
 
 
 def test_contract_drift_and_incomplete_resource_set_fail_closed(
@@ -338,11 +378,11 @@ def test_contract_drift_and_incomplete_resource_set_fail_closed(
     ids = tuple(range(GLOBAL_BATCH_SIZE))
     monkeypatch.setattr(workload_module, "INPUT_FEATURES", 783)
     with pytest.raises(WorkloadError, match="model input"):
-        FashionMNISTWorkload(deterministic_split, ids, run_seed=0)
+        FashionMNISTWorkload(deterministic_split, ids, run_seed=0, model_seed=0)
     monkeypatch.setattr(workload_module, "INPUT_FEATURES", 784)
     monkeypatch.setattr(workload_module, "OUTPUT_FEATURES", 9)
     with pytest.raises(WorkloadError, match="model output"):
-        FashionMNISTWorkload(deterministic_split, ids, run_seed=0)
+        FashionMNISTWorkload(deterministic_split, ids, run_seed=0, model_seed=0)
     monkeypatch.setattr(workload_module, "OUTPUT_FEATURES", 10)
     monkeypatch.setattr(
         workload_module,
@@ -350,7 +390,7 @@ def test_contract_drift_and_incomplete_resource_set_fail_closed(
         (TRAIN_IMAGES_RESOURCE,),
     )
     with pytest.raises(WorkloadError, match="exactly one pinned"):
-        FashionMNISTWorkload(deterministic_split, ids, run_seed=0)
+        FashionMNISTWorkload(deterministic_split, ids, run_seed=0, model_seed=0)
 
 
 @pytest.mark.parametrize(

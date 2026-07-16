@@ -63,7 +63,9 @@ def control_message(kind: ControlKind = ControlKind.HELLO) -> ControlMessage:
         ControlKind.INSTALL_ACK: {"chunk_id": DIGEST, "parameter_sha256": "b" * 64},
         ControlKind.STEP_READY: {"model_root": DIGEST, "owner_state_root": "b" * 64},
         ControlKind.STEP_COMMIT: {
+            "model_root": DIGEST,
             "next_cursor_sha256": DIGEST,
+            "optimizer_root": "c" * 64,
             "state_root": "b" * 64,
         },
         ControlKind.STEP_COMMIT_ACK: {"state_root": "b" * 64},
@@ -151,6 +153,24 @@ def test_control_message_rejects_unknown_missing_and_bad_fields() -> None:
                 "slot_indices": "1,5,9",
             },
         )
+
+
+def test_step_commit_has_closed_model_optimizer_cursor_and_state_root_schema() -> None:
+    body = control_message(ControlKind.STEP_COMMIT).body.copy()
+    del body["model_root"]
+    with pytest.raises(MessagePayloadError, match="schema mismatch"):
+        ControlMessage(ControlKind.STEP_COMMIT, body)
+
+    body = control_message(ControlKind.STEP_COMMIT).body.copy()
+    body["extra"] = DIGEST
+    with pytest.raises(MessagePayloadError, match="schema mismatch"):
+        ControlMessage(ControlKind.STEP_COMMIT, body)
+
+    for field in ("model_root", "optimizer_root", "next_cursor_sha256", "state_root"):
+        body = control_message(ControlKind.STEP_COMMIT).body.copy()
+        body[field] = "invalid"
+        with pytest.raises(MessagePayloadError, match=field):
+            ControlMessage(ControlKind.STEP_COMMIT, body)
 
 
 def test_step_plan_digests_bind_exact_cursor_and_ordered_batch() -> None:

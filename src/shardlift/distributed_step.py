@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -230,7 +230,7 @@ def _close_all(channels: Sequence[CoordinatorChannel]) -> None:
     for channel in channels:
         try:
             channel.close()
-        except Exception:
+        except BaseException:
             pass
 
 
@@ -240,6 +240,50 @@ def _post_commit_counter_delta(current: object, start: int) -> int | None:
         return None
     delta = current - start
     return delta if delta >= 0 else None
+
+
+def _result_with_channel_bytes(
+    result: DistributedStepResult,
+    channel_bytes: tuple[ChannelByteDelta, ...],
+) -> DistributedStepResult:
+    """Copy a prebuilt committed result with best-effort transport telemetry."""
+    return DistributedStepResult(
+        global_step=result.global_step,
+        next_cursor=result.next_cursor,
+        states=result.states,
+        model_chunks=result.model_chunks,
+        model_root=result.model_root,
+        optimizer_root=result.optimizer_root,
+        training_root=result.training_root,
+        logical_root=result.logical_root,
+        events=result.events,
+        channel_bytes=channel_bytes,
+    )
+
+
+def _post_commit_result(
+    result: DistributedStepResult,
+    channels: tuple[CoordinatorChannel, ...],
+    byte_starts: tuple[tuple[int, int], ...],
+) -> DistributedStepResult:
+    """Enrich an authoritative result without allowing telemetry to reverse commit."""
+    try:
+        channel_bytes: list[ChannelByteDelta] = []
+        for rank, (channel, start) in enumerate(zip(channels, byte_starts, strict=True)):
+            try:
+                sent_current: object = channel.sent_frame_bytes
+            except BaseException:
+                sent_current = None
+            try:
+                received_current: object = channel.received_frame_bytes
+            except BaseException:
+                received_current = None
+            sent = _post_commit_counter_delta(sent_current, start[0])
+            received = _post_commit_counter_delta(received_current, start[1])
+            channel_bytes.append(ChannelByteDelta(rank, sent, received))
+        return _result_with_channel_bytes(result, tuple(channel_bytes))
+    except BaseException:
+        return result
 
 
 def _freeze_channels(
@@ -365,8 +409,11 @@ def _run_distributed_step(
     committed_model_chunks: Sequence[ChunkPayload],
     global_step: int,
     timeout_seconds: float | None,
+    on_commit: Callable[[DistributedStepResult], None] | None,
 ) -> DistributedStepResult:
     timeout = _timeout(timeout_seconds)
+    if on_commit is not None and not callable(on_commit):
+        raise DistributedStepError("on_commit must be callable or None")
     plan, _, _, committed_model_root = _validate_committed(
         world_size=world_size,
         ledger=ledger,
@@ -580,6 +627,20 @@ def _run_distributed_step(
             "state_root": logical_root,
         },
     )
+    counts.step_commits = world_size
+    counts.step_commit_acks = world_size
+    committed_result = DistributedStepResult(
+        global_step=target_step,
+        next_cursor=plan.next_cursor,
+        states=states,
+        model_chunks=model_chunks,
+        model_root=model_root,
+        optimizer_root=optimizer_root,
+        training_root=training_root,
+        logical_root=logical_root,
+        events=counts.freeze(),
+        channel_bytes=tuple(ChannelByteDelta(rank, None, None) for rank in range(world_size)),
+    )
     try:
         for channel in channels:
             channel.send_control(
@@ -588,7 +649,6 @@ def _run_distributed_step(
                 step=target_step,
                 timeout_seconds=timeout,
             )
-            counts.step_commits += 1
         for rank, channel in enumerate(channels):
             ack = channel.recv_control(
                 MessageType.STEP_COMMIT_ACK,
@@ -600,38 +660,20 @@ def _run_distributed_step(
                 {"state_root": logical_root},
                 name=f"rank {rank} STEP_COMMIT_ACK",
             )
-            counts.step_commit_acks += 1
-    except Exception as error:
+    except BaseException as error:
         raise DistributedCommitUncertainError(
             "distributed commit outcome is uncertain; caller MUST terminate the entire "
             "worker session and reload all ranks from the authoritative prior state"
         ) from error
-
-    channel_bytes: list[ChannelByteDelta] = []
-    for rank, (channel, start) in enumerate(zip(channels, byte_starts, strict=True)):
-        try:
-            sent_current: object = channel.sent_frame_bytes
-        except Exception:
-            sent_current = None
-        try:
-            received_current: object = channel.received_frame_bytes
-        except Exception:
-            received_current = None
-        sent = _post_commit_counter_delta(sent_current, start[0])
-        received = _post_commit_counter_delta(received_current, start[1])
-        channel_bytes.append(ChannelByteDelta(rank, sent, received))
-    return DistributedStepResult(
-        global_step=target_step,
-        next_cursor=plan.next_cursor,
-        states=states,
-        model_chunks=model_chunks,
-        model_root=model_root,
-        optimizer_root=optimizer_root,
-        training_root=training_root,
-        logical_root=logical_root,
-        events=counts.freeze(),
-        channel_bytes=tuple(channel_bytes),
-    )
+    try:
+        if on_commit is not None:
+            on_commit(committed_result)
+    except BaseException:
+        return committed_result
+    try:
+        return _post_commit_result(committed_result, channels, byte_starts)
+    except BaseException:
+        return committed_result
 
 
 def run_distributed_step(
@@ -649,17 +691,20 @@ def run_distributed_step(
     committed_model_chunks: Sequence[ChunkPayload],
     global_step: int,
     timeout_seconds: float | None = None,
+    on_commit: Callable[[DistributedStepResult], None] | None = None,
 ) -> DistributedStepResult:
     """Run exactly one fail-closed coordinator step over rank-ordered channels."""
     try:
         frozen = _freeze_channels(channels, world_size)
-    except Exception as error:
+    except BaseException as error:
         try:
             candidates = tuple(channels)
-        except Exception:
+        except BaseException:
             candidates = ()
         _close_all(candidates)
         if isinstance(error, DistributedStepError):
+            raise
+        if not isinstance(error, Exception):
             raise
         raise DistributedStepError("could not freeze coordinator channels") from error
     try:
@@ -677,10 +722,13 @@ def run_distributed_step(
             committed_model_chunks=committed_model_chunks,
             global_step=global_step,
             timeout_seconds=timeout_seconds,
+            on_commit=on_commit,
         )
-    except Exception as error:
+    except BaseException as error:
         _close_all(frozen)
         if isinstance(error, DistributedStepError):
+            raise
+        if not isinstance(error, Exception):
             raise
         raise DistributedStepError("distributed step failed before the commit barrier") from error
 

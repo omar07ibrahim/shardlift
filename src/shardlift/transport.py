@@ -267,6 +267,26 @@ def _validate_bound_socket(path: Path, *, expected_uid: int) -> os.stat_result:
     return metadata
 
 
+def _remove_owned_socket_path(path: Path, *, device: int, inode: int) -> bool:
+    """Remove one exact socket inode, or prove that its pathname is already gone."""
+
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_dev != device or metadata.st_ino != inode:
+        return True
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _operation_deadline(timeout_seconds: float) -> float:
     if (
         isinstance(timeout_seconds, bool)
@@ -727,13 +747,22 @@ class UnixFrameListener:
             raise SocketPathError("refusing to replace an existing socket path")
 
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        listener.set_inheritable(False)
         bound = False
+        owned_device: int | None = None
+        owned_inode: int | None = None
         try:
+            listener.set_inheritable(False)
             listener.bind(os.fspath(socket_path))
             bound = True
+            bound_metadata = socket_path.lstat()
+            if not stat.S_ISSOCK(bound_metadata.st_mode):
+                raise SocketPathError("bound Unix socket path is not a socket")
+            owned_device = bound_metadata.st_dev
+            owned_inode = bound_metadata.st_ino
             os.chmod(socket_path, 0o600)
             metadata = _validate_bound_socket(socket_path, expected_uid=owner_uid)
+            if metadata.st_dev != owned_device or metadata.st_ino != owned_inode:
+                raise SocketPathError("bound Unix socket pathname was replaced")
             listener.listen(backlog)
             listener.setblocking(False)
             return cls(
@@ -742,14 +771,29 @@ class UnixFrameListener:
                 device=metadata.st_dev,
                 inode=metadata.st_ino,
             )
-        except Exception:
-            listener.close()
-            if bound:
+        except BaseException:
+            try:
+                listener.close()
+            except BaseException:
+                pass
+            if owned_device is not None and owned_inode is not None:
                 try:
-                    metadata = socket_path.lstat()
-                    if stat.S_ISSOCK(metadata.st_mode) and metadata.st_uid == owner_uid:
+                    _remove_owned_socket_path(
+                        socket_path,
+                        device=owned_device,
+                        inode=owned_inode,
+                    )
+                except BaseException:
+                    pass
+            elif bound:
+                # Cancellation can land after bind() but before the first inode
+                # snapshot.  The mode-0700, current-user-owned runtime directory
+                # makes this owner/type fallback safe for that narrow window.
+                try:
+                    fallback = socket_path.lstat()
+                    if stat.S_ISSOCK(fallback.st_mode) and fallback.st_uid == owner_uid:
                         socket_path.unlink()
-                except OSError:
+                except BaseException:
                     pass
             raise
 
@@ -764,6 +808,18 @@ class UnixFrameListener:
         """Return whether the listening descriptor has been closed."""
 
         return self._closed
+
+    @property
+    def path_cleanup_complete(self) -> bool:
+        """Return whether removal of the owned pathname has been proved complete."""
+
+        return not self._owns_path
+
+    @property
+    def cleanup_complete(self) -> bool:
+        """Return whether both the descriptor and owned pathname are cleaned up."""
+
+        return self._closed and not self._owns_path
 
     def fileno(self) -> int:
         """Return the listener descriptor, or ``-1`` after close."""
@@ -824,33 +880,26 @@ class UnixFrameListener:
                 expected_sequence=expected_sequence,
                 fence=fence,
             )
-        except Exception:
+        except BaseException:
             accepted.close()
             raise
 
     def close(self) -> None:
         """Close and unlink only the exact socket inode created by this listener."""
 
-        if self._closed:
-            return
-        self._closed = True
-        self._socket.close()
+        if not self._closed:
+            try:
+                self._socket.close()
+            except OSError:
+                pass
+            self._closed = self._socket.fileno() == -1
         if not self._owns_path:
             return
-        self._owns_path = False
-        try:
-            metadata = self._path.lstat()
-            is_owned_socket = (
-                stat.S_ISSOCK(metadata.st_mode)
-                and metadata.st_dev == self._device
-                and metadata.st_ino == self._inode
-            )
-            if is_owned_socket:
-                self._path.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
+        self._owns_path = not _remove_owned_socket_path(
+            self._path,
+            device=self._device,
+            inode=self._inode,
+        )
 
     def __enter__(self) -> UnixFrameListener:
         if self._closed:

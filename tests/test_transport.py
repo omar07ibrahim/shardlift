@@ -354,6 +354,8 @@ def test_listener_socket_is_private_and_close_unlinks_only_owned_inode(tmp_path:
     listener.close()
     listener.close()
     assert listener.closed
+    assert listener.path_cleanup_complete
+    assert listener.cleanup_complete
     assert listener.fileno() == -1
     assert not socket_path.exists()
 
@@ -362,6 +364,7 @@ def test_listener_socket_is_private_and_close_unlinks_only_owned_inode(tmp_path:
     replacement_path.unlink()
     replacement_path.write_bytes(b"user replacement")
     replacement_listener.close()
+    assert replacement_listener.cleanup_complete
     assert replacement_path.read_bytes() == b"user replacement"
 
 
@@ -400,6 +403,52 @@ def test_listener_bind_failure_after_socket_creation_removes_owned_path(
     assert not socket_path.exists()
 
 
+def test_listener_bind_base_exception_closes_descriptor_and_removes_owned_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = prepare_runtime_directory(tmp_path / "runtime")
+    socket_path = runtime / "cancelled.sock"
+    original_chmod = os.chmod
+    descriptors_before = _fd_count()
+
+    def interrupt_socket_chmod(path: os.PathLike[str] | str, mode: int) -> None:
+        if Path(path) == socket_path:
+            raise KeyboardInterrupt("injected bind cancellation")
+        original_chmod(path, mode)
+
+    monkeypatch.setattr(os, "chmod", interrupt_socket_chmod)
+    with pytest.raises(KeyboardInterrupt, match="bind cancellation"):
+        UnixFrameListener.bind(runtime, socket_path.name)
+
+    assert _fd_count() == descriptors_before
+    assert not socket_path.exists()
+
+
+def test_listener_bind_cancellation_before_inode_snapshot_removes_bound_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = prepare_runtime_directory(tmp_path / "runtime")
+    socket_path = runtime / "pre-snapshot-cancel.sock"
+    original_lstat = Path.lstat
+    selected_calls = 0
+    descriptors_before = _fd_count()
+
+    def interrupt_first_bound_lstat(path: Path) -> os.stat_result:
+        nonlocal selected_calls
+        if path == socket_path and selected_calls == 0:
+            selected_calls += 1
+            raise KeyboardInterrupt("injected pre-snapshot cancellation")
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", interrupt_first_bound_lstat)
+    with pytest.raises(KeyboardInterrupt, match="pre-snapshot cancellation"):
+        UnixFrameListener.bind(runtime, socket_path.name)
+
+    assert selected_calls == 1
+    assert _fd_count() == descriptors_before
+    assert not socket_path.exists()
+
+
 def test_listener_close_tolerates_path_already_removed(tmp_path: Path) -> None:
     listener = UnixFrameListener.bind(tmp_path / "runtime", "removed.sock")
     socket_path = listener.socket_path
@@ -424,10 +473,48 @@ def test_listener_close_leaves_path_untouched_when_inode_cannot_be_verified(
     monkeypatch.setattr(Path, "lstat", fail_selected_lstat)
     listener.close()
     assert listener.closed
+    first_path_cleanup_complete = listener.path_cleanup_complete
+    assert not first_path_cleanup_complete
+    first_cleanup_complete = listener.cleanup_complete
+    assert not first_cleanup_complete
 
     monkeypatch.undo()
+    listener.close()
+    assert listener.path_cleanup_complete
+    retried_cleanup_complete = listener.cleanup_complete
+    assert retried_cleanup_complete
+    assert not socket_path.exists()
+
+
+def test_listener_close_retries_failed_owned_inode_unlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listener = UnixFrameListener.bind(tmp_path / "runtime", "unlink-retry.sock")
+    socket_path = listener.socket_path
+    original_unlink = Path.unlink
+    unlink_attempts = 0
+
+    def fail_first_selected_unlink(path: Path, missing_ok: bool = False) -> None:
+        nonlocal unlink_attempts
+        if path == socket_path and unlink_attempts == 0:
+            unlink_attempts += 1
+            raise PermissionError("injected unlink denial")
+        original_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", fail_first_selected_unlink)
+    listener.close()
+    assert listener.closed
+    first_path_cleanup_complete = listener.path_cleanup_complete
+    assert not first_path_cleanup_complete
+    first_cleanup_complete = listener.cleanup_complete
+    assert not first_cleanup_complete
     assert stat.S_ISSOCK(socket_path.lstat().st_mode)
-    socket_path.unlink()
+
+    listener.close()
+    assert unlink_attempts == 1
+    retried_cleanup_complete = listener.cleanup_complete
+    assert retried_cleanup_complete
+    assert not socket_path.exists()
 
 
 def test_connect_refusal_closes_temporary_client_without_replacing_socket(
@@ -515,6 +602,36 @@ def test_wrong_pid_is_rejected_before_accept_returns_and_fd_is_closed(tmp_path: 
                     expected_peer_pid=pid + 100_000,
                     expected_peer_uid=uid,
                 )
+            client.settimeout(1.0)
+            assert client.recv(1) == b""
+
+
+def test_accept_base_exception_closes_the_consumed_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid, uid, gid = _identity()
+    with UnixFrameListener.bind(tmp_path / "runtime", "cancel-accept.sock") as listener:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(str(listener.socket_path))
+            descriptors_before = _fd_count()
+
+            def interrupt_peer_credentials(accepted: socket.socket) -> PeerCredentials:
+                del accepted
+                raise KeyboardInterrupt("injected accept cancellation")
+
+            monkeypatch.setattr(
+                transport_module,
+                "peer_credentials",
+                interrupt_peer_credentials,
+            )
+            with pytest.raises(KeyboardInterrupt, match="accept cancellation"):
+                listener.accept(
+                    expected_peer_pid=pid,
+                    expected_peer_uid=uid,
+                    expected_peer_gid=gid,
+                )
+
+            assert _fd_count() == descriptors_before
             client.settimeout(1.0)
             assert client.recv(1) == b""
 

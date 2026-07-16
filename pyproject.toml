@@ -66,7 +66,7 @@ addopts = [
 markers = [
   "ml: requires the pinned PyTorch CPU environment",
   "process: launches real local worker processes",
-  "slow: excluded from the default fast verification lane",
+  "slow: long-running real-process release gate",
 ]
 testpaths = ["tests"]
 

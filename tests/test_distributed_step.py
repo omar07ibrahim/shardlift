@@ -8,6 +8,7 @@ from typing import cast, overload
 
 import pytest
 
+import shardlift.distributed_step as distributed_step_module
 from shardlift.adamw import AdamWHyperparameters
 from shardlift.canonical import JSONValue
 from shardlift.distributed_step import (
@@ -82,6 +83,9 @@ class ScriptedChannel:
         regress_counters: bool = False,
         raise_counter_error: bool = False,
         raise_on_commit_send: bool = False,
+        commit_send_base_exception: BaseException | None = None,
+        commit_ack_base_exception: BaseException | None = None,
+        post_commit_base_exception: BaseException | None = None,
     ) -> None:
         self.rank = rank
         self._controls = controls
@@ -94,22 +98,34 @@ class ScriptedChannel:
         self._regress_counters = regress_counters
         self._raise_counter_error = raise_counter_error
         self._raise_on_commit_send = raise_on_commit_send
+        self._commit_send_base_exception = commit_send_base_exception
+        self._commit_ack_base_exception = commit_ack_base_exception
+        self._post_commit_base_exception = post_commit_base_exception
+        self.post_commit_counter_reads = 0
         self.sent_controls: list[tuple[MessageType, ControlMessage, int]] = []
 
     @property
     def sent_frame_bytes(self) -> int:
-        if self._raise_counter_error and not self._controls and not self._tensors:
-            raise RuntimeError("injected post-commit sent counter failure")
-        if self._regress_counters and not self._controls and not self._tensors:
-            return 0
+        if not self._controls and not self._tensors:
+            self.post_commit_counter_reads += 1
+            if self._post_commit_base_exception is not None:
+                raise self._post_commit_base_exception
+            if self._raise_counter_error:
+                raise RuntimeError("injected post-commit sent counter failure")
+            if self._regress_counters:
+                return 0
         return self._sent_frame_bytes
 
     @property
     def received_frame_bytes(self) -> int:
-        if self._raise_counter_error and not self._controls and not self._tensors:
-            raise RuntimeError("injected post-commit received counter failure")
-        if self._regress_counters and not self._controls and not self._tensors:
-            return 0
+        if not self._controls and not self._tensors:
+            self.post_commit_counter_reads += 1
+            if self._post_commit_base_exception is not None:
+                raise self._post_commit_base_exception
+            if self._raise_counter_error:
+                raise RuntimeError("injected post-commit received counter failure")
+            if self._regress_counters:
+                return 0
         return self._received_frame_bytes
 
     @property
@@ -150,8 +166,11 @@ class ScriptedChannel:
             )
         )
         self.sent_controls.append((message_type, message, step))
-        if self._raise_on_commit_send and message_type is MessageType.STEP_COMMIT:
-            raise OSError("injected uncertain commit send")
+        if message_type is MessageType.STEP_COMMIT:
+            if self._commit_send_base_exception is not None:
+                raise self._commit_send_base_exception
+            if self._raise_on_commit_send:
+                raise OSError("injected uncertain commit send")
         self._sent_frame_bytes += len(encode_control_message(message))
 
     def recv_control(
@@ -164,6 +183,11 @@ class ScriptedChannel:
         del timeout_seconds
         if step != 1:
             raise AssertionError("scripted channel requires target step 1")
+        if (
+            message_type is MessageType.STEP_COMMIT_ACK
+            and self._commit_ack_base_exception is not None
+        ):
+            raise self._commit_ack_base_exception
         if not self._controls:
             raise TimeoutError(f"rank {self.rank} has no scripted control response")
         message = self._controls.popleft()
@@ -264,6 +288,14 @@ def replaced_control(message: ControlMessage, **changes: JSONValue) -> ControlMe
     body = message.body.copy()
     body.update(changes)
     return ControlMessage(message.kind, body)
+
+
+def injected_base_exception(mutation: str | None, phase: str) -> BaseException | None:
+    if mutation == f"{phase}_keyboard_interrupt":
+        return KeyboardInterrupt(f"injected {phase} KeyboardInterrupt")
+    if mutation == f"{phase}_system_exit":
+        return SystemExit(f"injected {phase} SystemExit")
+    return None
 
 
 def build_scenario(mutation: str | None = None) -> Scenario:
@@ -458,6 +490,15 @@ def build_scenario(mutation: str | None = None) -> Scenario:
             regress_counters=mutation == "regress_counters" and rank == 0,
             raise_counter_error=mutation == "counter_error" and rank == 0,
             raise_on_commit_send=mutation == "commit_send_error" and rank == 1,
+            commit_send_base_exception=(
+                injected_base_exception(mutation, "commit_send") if rank == 1 else None
+            ),
+            commit_ack_base_exception=(
+                injected_base_exception(mutation, "commit_ack") if rank == 2 else None
+            ),
+            post_commit_base_exception=(
+                injected_base_exception(mutation, "post_commit") if rank == 0 else None
+            ),
         )
         for rank in range(WORLD_SIZE)
     )
@@ -654,6 +695,32 @@ def test_failure_after_commit_attempt_has_explicit_uncertain_outcome(mutation: s
     assert all(channel.closed for channel in scenario.channels)
 
 
+@pytest.mark.parametrize(
+    ("mutation", "cause_type"),
+    [
+        ("commit_send_keyboard_interrupt", KeyboardInterrupt),
+        ("commit_send_system_exit", SystemExit),
+        ("commit_ack_keyboard_interrupt", KeyboardInterrupt),
+        ("commit_ack_system_exit", SystemExit),
+    ],
+)
+def test_base_exception_during_commit_is_uncertain_and_closes_every_channel(
+    mutation: str,
+    cause_type: type[BaseException],
+) -> None:
+    scenario = build_scenario(mutation)
+
+    with pytest.raises(DistributedCommitUncertainError, match="MUST terminate") as failure:
+        run_scenario(scenario)
+
+    assert isinstance(failure.value.__cause__, cause_type)
+    assert any(
+        event[0] == "send_control" and event[2] is MessageType.STEP_COMMIT
+        for event in scenario.events
+    )
+    assert all(channel.closed for channel in scenario.channels)
+
+
 def test_missing_ack_after_strict_subset_is_commit_uncertain() -> None:
     scenario = build_scenario("missing_commit_ack")
 
@@ -686,6 +753,121 @@ def test_post_commit_telemetry_failure_cannot_reverse_success(mutation: str) -> 
 
 
 @pytest.mark.parametrize(
+    "mutation",
+    ["post_commit_keyboard_interrupt", "post_commit_system_exit"],
+)
+def test_base_exception_immediately_after_last_ack_cannot_reverse_success(
+    mutation: str,
+) -> None:
+    scenario = build_scenario(mutation)
+
+    result = run_scenario(scenario)
+
+    commit_acks = [
+        event
+        for event in scenario.events
+        if event[0] == "recv_control" and event[2] is MessageType.STEP_COMMIT_ACK
+    ]
+    assert [event[1] for event in commit_acks] == list(range(WORLD_SIZE))
+    assert result.logical_root == scenario.expected_logical_root
+    assert result.channel_bytes[0].sent_frame_bytes is None
+    assert result.channel_bytes[0].received_frame_bytes is None
+    assert scenario.channels[0].post_commit_counter_reads == 2
+    assert all(not channel.closed for channel in scenario.channels)
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [RuntimeError, KeyboardInterrupt, SystemExit],
+)
+def test_exception_during_result_enrichment_after_telemetry_returns_prebuilt_result(
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[BaseException],
+) -> None:
+    scenario = build_scenario()
+
+    def fail_result_enrichment(*args: object, **kwargs: object) -> DistributedStepResult:
+        del args, kwargs
+        raise error_type("injected result enrichment failure")
+
+    monkeypatch.setattr(
+        distributed_step_module,
+        "_result_with_channel_bytes",
+        fail_result_enrichment,
+    )
+
+    result = run_scenario(scenario)
+
+    assert result.logical_root == scenario.expected_logical_root
+    assert all(
+        delta.sent_frame_bytes is None and delta.received_frame_bytes is None
+        for delta in result.channel_bytes
+    )
+    assert all(channel.post_commit_counter_reads == 2 for channel in scenario.channels)
+    assert all(not channel.closed for channel in scenario.channels)
+
+
+def test_commit_callback_runs_once_only_after_every_exact_ack() -> None:
+    scenario = build_scenario()
+    observed: list[DistributedStepResult] = []
+
+    def record_commit(result: DistributedStepResult) -> None:
+        commit_acks = [
+            event
+            for event in scenario.events
+            if event[0] == "recv_control" and event[2] is MessageType.STEP_COMMIT_ACK
+        ]
+        assert [event[1] for event in commit_acks] == list(range(WORLD_SIZE))
+        observed.append(result)
+
+    result = run_scenario(scenario, on_commit=record_commit)
+
+    assert len(observed) == 1
+    assert observed[0].logical_root == result.logical_root
+    assert observed[0].states == result.states
+    assert all(
+        delta.sent_frame_bytes is None and delta.received_frame_bytes is None
+        for delta in observed[0].channel_bytes
+    )
+
+    uncertain = build_scenario("wrong_commit_ack")
+    uncertain_observed: list[DistributedStepResult] = []
+    with pytest.raises(DistributedCommitUncertainError):
+        run_scenario(uncertain, on_commit=uncertain_observed.append)
+    assert uncertain_observed == []
+
+
+@pytest.mark.parametrize(
+    "error_type",
+    [RuntimeError, KeyboardInterrupt, SystemExit],
+)
+def test_commit_callback_base_exception_cannot_reverse_committed_result(
+    error_type: type[BaseException],
+) -> None:
+    scenario = build_scenario()
+    callback_calls = 0
+    observed: list[DistributedStepResult] = []
+
+    def fail_after_observing_commit(result: DistributedStepResult) -> None:
+        nonlocal callback_calls
+        callback_calls += 1
+        assert result.logical_root == scenario.expected_logical_root
+        observed.append(result)
+        raise error_type("injected commit callback failure")
+
+    result = run_scenario(scenario, on_commit=fail_after_observing_commit)
+
+    assert callback_calls == 1
+    assert result is observed[0]
+    assert result.logical_root == scenario.expected_logical_root
+    assert all(
+        delta.sent_frame_bytes is None and delta.received_frame_bytes is None
+        for delta in result.channel_bytes
+    )
+    assert all(not channel.closed for channel in scenario.channels)
+
+
+@pytest.mark.parametrize(
     ("overrides", "message"),
     [
         ({"global_step": 1}, "global_step does not match"),
@@ -694,6 +876,7 @@ def test_post_commit_telemetry_failure_cannot_reverse_success(mutation: str) -> 
         ({"run_id": "bad"}, "run_id"),
         ({"timeout_seconds": 0.0}, "timeout_seconds"),
         ({"timeout_seconds": True}, "timeout_seconds"),
+        ({"on_commit": "not-callable"}, "on_commit"),
         ({"global_step": -1}, "global_step"),
         ({"world_size": 0}, "world_size"),
         ({"world_size": 3}, "one entry per rank"),

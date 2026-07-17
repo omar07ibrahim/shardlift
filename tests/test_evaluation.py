@@ -10,6 +10,7 @@ from typing import cast
 
 import pytest
 import torch
+from helpers.checkpoint_fixture import make_candidate, make_latest
 
 import shardlift.evaluation as evaluation_module
 from shardlift.canonical import JSONValue, decode_canonical_json, encode_canonical_json
@@ -58,7 +59,6 @@ from shardlift.state_roots import (
     training_state_root_from_payloads,
 )
 from shardlift.workload import FashionMNISTWorkload
-from tests.helpers.checkpoint_fixture import make_candidate, make_latest
 
 _RUN_ID = "a" * 64
 _TRAIN_COUNT = 60_000

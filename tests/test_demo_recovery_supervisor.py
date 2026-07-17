@@ -310,7 +310,7 @@ def test_observation_rejects_inexact_or_incomplete_process_proof(
     observation = _observation(_bound_evidence(_config(tmp_path)))
 
     with pytest.raises(DemoRecoverySupervisorValidationError, match=message):
-        replace(observation, **{field_name: invalid})
+        replace(observation, **cast(Any, {field_name: invalid}))
 
 
 def test_observation_requires_exact_valid_evidence_and_exact_record_type(

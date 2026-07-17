@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from helpers.checkpoint_fixture import make_candidate, make_expectations
 
 import shardlift.demo_supervisor as supervisor_module
 from shardlift.checkpoint_faults import (
@@ -32,7 +33,6 @@ from shardlift.demo_supervisor import (
 )
 from shardlift.killer_demo import DemoCrashBarrier
 from shardlift.processes import WorkerProcessSet, WorkerStatus
-from tests.helpers.checkpoint_fixture import make_candidate, make_expectations
 
 
 def _publication() -> PreparedCheckpointPublication:

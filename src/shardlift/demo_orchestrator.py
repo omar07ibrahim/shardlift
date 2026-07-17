@@ -1,0 +1,1270 @@
+"""Production orchestration for the public ShardLift fail-stop demonstration.
+
+One invocation owns a fresh private directory and exercises one of the two
+documented commit barriers.  The uninterrupted reference and the crashed path
+share only immutable logical inputs; checkpoint authority is recovered
+independently in two stores.  A failed invocation deliberately leaves its
+private directory in place for inspection and can never be resumed in situ.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import platform as platform_module
+import secrets
+import stat
+import subprocess
+import time
+import warnings
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Final
+
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message=r"Failed to initialize NumPy:.*",
+        category=UserWarning,
+    )
+    import torch
+
+from shardlift.audit import AUDIT_CONTRACT_SHA256, verify_audit_evaluation_binding
+from shardlift.canonical import JSONValue, encode_canonical_json
+from shardlift.checkpoint_authority import (
+    CheckpointExpectations,
+    PointerStatus,
+    RollbackAnchors,
+    VerifiedCheckpointHead,
+)
+from shardlift.checkpoint_fs import DIRECTORY_MODE, PinnedCheckpointRoot
+from shardlift.checkpoint_plans import (
+    PreparedCheckpointPublication,
+    prepare_offline_reshard_publication,
+    prepare_snapshot_publication,
+    prepare_training_publication,
+)
+from shardlift.checkpoint_schema import CheckpointCommit, LatestPointer, manifest_sha256
+from shardlift.checkpoint_store import CheckpointStore
+from shardlift.checkpoint_writer import CheckpointPublishResult, CheckpointWriter
+from shardlift.demo_artifacts import DemoArtifactBundle, publish_bundle, verify_bundle
+from shardlift.demo_audit_builder import (
+    DemoAuditBuilderInputs,
+    DemoCheckpointArtifacts,
+    DemoClusterResults,
+    DemoDatasetFileObservation,
+    DemoEnvironmentObservation,
+    DemoEnvironmentSnapshot,
+    DemoInvocationObservation,
+    DemoLedgerPaths,
+    DemoPhaseTimings,
+    build_killer_demo_audit,
+    invocation_argv_sha256,
+)
+from shardlift.demo_checkpoint_process import DemoPublisherConfig
+from shardlift.demo_recovery_process import DemoRecoveryConfig, DemoRecoveryEvidence
+from shardlift.demo_recovery_supervisor import run_fresh_recovery
+from shardlift.demo_supervisor import PublisherCrashEvidence, kill_checkpoint_publisher
+from shardlift.evaluation import (
+    EvaluationEvidence,
+    evaluate_verified_checkpoint,
+    verify_evaluation_evidence,
+)
+from shardlift.fashion_mnist import (
+    FASHION_MNIST_RESOURCES,
+    FashionMNISTDataset,
+    acquire_resource,
+    load_fashion_mnist,
+)
+from shardlift.killer_demo import (
+    DEMO_RECOVERY_WORLD_SIZE,
+    DEMO_SCAN_LIMITS,
+    DEMO_WORLD_SIZE,
+    DemoCrashBarrier,
+    KillerDemoConfig,
+    ProductionWorkerCommand,
+)
+from shardlift.ledger import BatchPlan, DataLedger
+from shardlift.local_cluster import LocalClusterResult, LocalProcessCluster
+from shardlift.tensor_runtime import configure_deterministic_torch
+from shardlift.workload import FashionMNISTWorkload
+
+DEMO_REFERENCE_CHECKPOINT_DIRECTORY: Final = "reference-checkpoint"
+DEMO_RUN_ID_SCHEMA: Final = "shardlift.killer-demo.run-id.v1"
+
+_GIT_OUTPUT_MAX_BYTES: Final = 1 * 1_024 * 1_024
+_GIT_TIMEOUT_SECONDS: Final = 10.0
+_UNIX_PATH_MAX_BYTES: Final = 107
+_SESSION_ID_BYTES: Final = 16
+_RUN_DIRECTORY_ENTRIES: Final = (
+    "checkpoint",
+    DEMO_REFERENCE_CHECKPOINT_DIRECTORY,
+    "runtime",
+)
+_DIRECTORY_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
+_PATH_DIRECTORY_FLAGS: Final = os.O_PATH | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
+_SESSION_DOMAIN: Final = b"SHARDLIFT-KILLER-DEMO-SESSION-V1\x00"
+
+
+class DemoOrchestratorError(RuntimeError):
+    """A production demo phase could not establish its promised evidence."""
+
+
+class DemoRunDirectoryError(DemoOrchestratorError):
+    """The exclusive private demo directory is unsafe or already exists."""
+
+
+@dataclass(frozen=True, slots=True)
+class _DirectoryIdentity:
+    device: int
+    inode: int
+
+
+@dataclass(frozen=True, slots=True)
+class _RunLayout:
+    root: Path
+    checkpoint: Path
+    reference_checkpoint: Path
+    runtime: Path
+    root_identity: _DirectoryIdentity
+    checkpoint_identity: _DirectoryIdentity
+    reference_checkpoint_identity: _DirectoryIdentity
+    runtime_identity: _DirectoryIdentity
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _duration(started: float) -> float:
+    elapsed = time.monotonic() - started
+    if elapsed < 0.0:
+        raise DemoOrchestratorError("the monotonic clock moved backwards")
+    return float(elapsed)
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    return first == second or first.is_relative_to(second) or second.is_relative_to(first)
+
+
+def _validate_path_separation(config: KillerDemoConfig) -> None:
+    lexical_run = config.run_directory
+    lexical_cache = config.cache_directory
+    resolved_run = lexical_run.parent.resolve(strict=True) / lexical_run.name
+    resolved_cache = lexical_cache.resolve(strict=False)
+    if _paths_overlap(lexical_run, lexical_cache) or _paths_overlap(resolved_run, resolved_cache):
+        raise DemoRunDirectoryError(
+            "run_directory and cache_directory must not contain one another"
+        )
+    socket_path = config.runtime_directory / ("f" * 32 + ".sock")
+    try:
+        socket_bytes = os.fsencode(socket_path)
+    except UnicodeEncodeError as error:
+        raise DemoRunDirectoryError("runtime socket path is not filesystem-encodable") from error
+    if len(socket_bytes) > _UNIX_PATH_MAX_BYTES:
+        raise DemoRunDirectoryError(
+            f"runtime socket path must fit in {_UNIX_PATH_MAX_BYTES} encoded bytes"
+        )
+
+
+def _validate_directory_fd(
+    descriptor: int,
+    *,
+    expected_device: int | None,
+    label: str,
+) -> os.stat_result:
+    try:
+        metadata = os.fstat(descriptor)
+    except OSError as error:
+        raise DemoRunDirectoryError(f"cannot inspect {label}") from error
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or stat.S_IMODE(metadata.st_mode) != DIRECTORY_MODE
+        or metadata.st_uid != os.geteuid()
+        or metadata.st_nlink < 2
+        or (expected_device is not None and metadata.st_dev != expected_device)
+    ):
+        raise DemoRunDirectoryError(
+            f"{label} must be one owned mode-0700 directory on the run filesystem"
+        )
+    return metadata
+
+
+def _require_directory_path_identity(
+    parent_descriptor: int,
+    name: str,
+    expected: os.stat_result,
+    *,
+    label: str,
+) -> None:
+    try:
+        current = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
+    except OSError as error:
+        raise DemoRunDirectoryError(f"cannot revalidate {label} pathname") from error
+    if (
+        not stat.S_ISDIR(current.st_mode)
+        or stat.S_IMODE(current.st_mode) != DIRECTORY_MODE
+        or current.st_uid != os.geteuid()
+        or current.st_dev != expected.st_dev
+        or current.st_ino != expected.st_ino
+    ):
+        raise DemoRunDirectoryError(f"{label} pathname changed during initialization")
+
+
+def _create_private_directory_at(
+    parent_descriptor: int,
+    name: str,
+    *,
+    expected_device: int,
+    label: str,
+) -> int:
+    """Exclusively create and pin a mode-0700 directory under any caller umask."""
+
+    os.mkdir(name, DIRECTORY_MODE, dir_fd=parent_descriptor)
+    path_descriptor = -1
+    directory_descriptor = -1
+    try:
+        path_descriptor = os.open(name, _PATH_DIRECTORY_FLAGS, dir_fd=parent_descriptor)
+        provisional = os.fstat(path_descriptor)
+        if (
+            not stat.S_ISDIR(provisional.st_mode)
+            or provisional.st_uid != os.geteuid()
+            or provisional.st_nlink < 2
+            or provisional.st_dev != expected_device
+            or stat.S_IMODE(provisional.st_mode) & ~DIRECTORY_MODE
+        ):
+            raise DemoRunDirectoryError(f"new {label} has unsafe provisional metadata")
+        try:
+            os.chmod(f"/proc/self/fd/{path_descriptor}", DIRECTORY_MODE)
+        except OSError as error:
+            raise DemoRunDirectoryError(f"cannot establish exact mode for {label}") from error
+        directory_descriptor = os.open(name, _DIRECTORY_FLAGS, dir_fd=parent_descriptor)
+        opened = _validate_directory_fd(
+            directory_descriptor,
+            expected_device=expected_device,
+            label=label,
+        )
+        if (opened.st_dev, opened.st_ino) != (provisional.st_dev, provisional.st_ino):
+            raise DemoRunDirectoryError(f"{label} changed while its mode was established")
+        _require_directory_path_identity(
+            parent_descriptor,
+            name,
+            opened,
+            label=label,
+        )
+    except BaseException:
+        if directory_descriptor >= 0:
+            os.close(directory_descriptor)
+        raise
+    finally:
+        if path_descriptor >= 0:
+            os.close(path_descriptor)
+    return directory_descriptor
+
+
+def _directory_identity(
+    path: Path,
+    *,
+    expected_device: int | None,
+    label: str,
+) -> _DirectoryIdentity:
+    descriptor = -1
+    try:
+        descriptor = os.open(path, _DIRECTORY_FLAGS)
+        metadata = _validate_directory_fd(
+            descriptor,
+            expected_device=expected_device,
+            label=label,
+        )
+        return _DirectoryIdentity(metadata.st_dev, metadata.st_ino)
+    except DemoRunDirectoryError:
+        raise
+    except OSError as error:
+        raise DemoRunDirectoryError(f"cannot safely open {label}") from error
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+
+
+def _validate_layout(layout: _RunLayout) -> None:
+    root = _directory_identity(
+        layout.root,
+        expected_device=layout.root_identity.device,
+        label="run_directory",
+    )
+    observed = (
+        root,
+        _directory_identity(
+            layout.checkpoint,
+            expected_device=root.device,
+            label="checkpoint directory",
+        ),
+        _directory_identity(
+            layout.reference_checkpoint,
+            expected_device=root.device,
+            label="reference checkpoint directory",
+        ),
+        _directory_identity(
+            layout.runtime,
+            expected_device=root.device,
+            label="runtime directory",
+        ),
+    )
+    expected = (
+        layout.root_identity,
+        layout.checkpoint_identity,
+        layout.reference_checkpoint_identity,
+        layout.runtime_identity,
+    )
+    if observed != expected:
+        raise DemoRunDirectoryError("the private run namespace changed between phases")
+
+
+def _create_run_layout(config: KillerDemoConfig) -> _RunLayout:
+    _validate_path_separation(config)
+    parent_descriptor = -1
+    root_descriptor = -1
+    try:
+        parent_descriptor = os.open(config.run_directory.parent, _DIRECTORY_FLAGS)
+        parent_metadata = os.fstat(parent_descriptor)
+        try:
+            root_descriptor = _create_private_directory_at(
+                parent_descriptor,
+                config.run_directory.name,
+                expected_device=parent_metadata.st_dev,
+                label="run_directory",
+            )
+        except FileExistsError as error:
+            raise DemoRunDirectoryError("run_directory already exists; use a fresh path") from error
+        except OSError as error:
+            raise DemoRunDirectoryError("cannot create the exclusive run_directory") from error
+        root_metadata = _validate_directory_fd(
+            root_descriptor,
+            expected_device=None,
+            label="run_directory",
+        )
+        _require_directory_path_identity(
+            parent_descriptor,
+            config.run_directory.name,
+            root_metadata,
+            label="run_directory",
+        )
+        for name in _RUN_DIRECTORY_ENTRIES:
+            try:
+                child_descriptor = _create_private_directory_at(
+                    root_descriptor,
+                    name,
+                    expected_device=root_metadata.st_dev,
+                    label=f"run entry {name}",
+                )
+            except OSError as error:
+                raise DemoRunDirectoryError(f"cannot create private run entry {name}") from error
+            try:
+                child_metadata = _validate_directory_fd(
+                    child_descriptor,
+                    expected_device=root_metadata.st_dev,
+                    label=f"run entry {name}",
+                )
+                _require_directory_path_identity(
+                    root_descriptor,
+                    name,
+                    child_metadata,
+                    label=f"run entry {name}",
+                )
+                os.fsync(child_descriptor)
+            except OSError as error:
+                raise DemoRunDirectoryError(
+                    f"cannot durably initialize run entry {name}"
+                ) from error
+            finally:
+                os.close(child_descriptor)
+        _require_directory_path_identity(
+            parent_descriptor,
+            config.run_directory.name,
+            root_metadata,
+            label="run_directory",
+        )
+        os.fsync(root_descriptor)
+        os.fsync(parent_descriptor)
+    except DemoRunDirectoryError:
+        raise
+    except OSError as error:
+        raise DemoRunDirectoryError("cannot durably initialize run_directory") from error
+    finally:
+        if root_descriptor >= 0:
+            os.close(root_descriptor)
+        if parent_descriptor >= 0:
+            os.close(parent_descriptor)
+
+    checkpoint = config.checkpoint_directory
+    reference_checkpoint = config.run_directory / DEMO_REFERENCE_CHECKPOINT_DIRECTORY
+    runtime = config.runtime_directory
+    for checkpoint_root in (checkpoint, reference_checkpoint):
+        try:
+            with PinnedCheckpointRoot(checkpoint_root) as root:
+                root.initialize()
+        except (OSError, RuntimeError, ValueError) as error:
+            raise DemoRunDirectoryError("cannot initialize a private checkpoint root") from error
+    root_identity = _directory_identity(
+        config.run_directory,
+        expected_device=None,
+        label="run_directory",
+    )
+    layout = _RunLayout(
+        root=config.run_directory,
+        checkpoint=checkpoint,
+        reference_checkpoint=reference_checkpoint,
+        runtime=runtime,
+        root_identity=root_identity,
+        checkpoint_identity=_directory_identity(
+            checkpoint,
+            expected_device=root_identity.device,
+            label="checkpoint directory",
+        ),
+        reference_checkpoint_identity=_directory_identity(
+            reference_checkpoint,
+            expected_device=root_identity.device,
+            label="reference checkpoint directory",
+        ),
+        runtime_identity=_directory_identity(
+            runtime,
+            expected_device=root_identity.device,
+            label="runtime directory",
+        ),
+    )
+    _validate_layout(layout)
+    return layout
+
+
+def _run_git(repository: Path, arguments: tuple[str, ...]) -> bytes:
+    command = ("git", "-C", os.fspath(repository), *arguments)
+    try:
+        completed = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=_GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise DemoOrchestratorError("cannot inspect the Git environment") from error
+    if (
+        completed.returncode != 0
+        or len(completed.stdout) > _GIT_OUTPUT_MAX_BYTES
+        or len(completed.stderr) > _GIT_OUTPUT_MAX_BYTES
+    ):
+        raise DemoOrchestratorError("Git environment inspection failed or exceeded its budget")
+    return completed.stdout
+
+
+def _require_ignored_if_inside_repository(
+    repository: Path,
+    path: Path,
+    *,
+    fresh_leaf: bool,
+    label: str,
+) -> None:
+    try:
+        physical_repository = repository.resolve(strict=True)
+        physical_path = (
+            path.parent.resolve(strict=True) / path.name
+            if fresh_leaf
+            else path.resolve(strict=False)
+        )
+    except OSError as error:
+        raise DemoOrchestratorError("cannot resolve Git provenance paths") from error
+    try:
+        physical_path.relative_to(physical_repository)
+    except ValueError:
+        return
+    command = (
+        "git",
+        "-C",
+        os.fspath(physical_repository),
+        "check-ignore",
+        "--quiet",
+        "--no-index",
+        "--",
+        os.fspath(physical_path),
+    )
+    try:
+        completed = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=_GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise DemoOrchestratorError("cannot inspect Git ignore provenance") from error
+    if (
+        completed.returncode not in (0, 1)
+        or completed.stdout
+        or len(completed.stderr) > _GIT_OUTPUT_MAX_BYTES
+    ):
+        raise DemoOrchestratorError("Git ignore inspection failed or exceeded its budget")
+    if completed.returncode == 1:
+        raise DemoRunDirectoryError(
+            f"{label} inside the source checkout must be covered by .gitignore"
+        )
+
+
+def _repository_root() -> Path:
+    source_root = Path(__file__).resolve().parents[2]
+    encoded = _run_git(source_root, ("rev-parse", "--show-toplevel"))
+    try:
+        text = encoded.decode("utf-8", errors="strict").strip()
+    except UnicodeDecodeError as error:
+        raise DemoOrchestratorError("Git root is not valid UTF-8") from error
+    if not text or "\n" in text or Path(text).resolve(strict=True) != source_root:
+        raise DemoOrchestratorError("package source is not rooted in the inspected Git checkout")
+    return source_root
+
+
+def _environment_snapshot(repository: Path) -> DemoEnvironmentSnapshot:
+    revision_bytes = _run_git(repository, ("rev-parse", "--verify", "HEAD^{commit}"))
+    status = _run_git(
+        repository,
+        (
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ),
+    )
+    try:
+        revision = revision_bytes.decode("ascii", errors="strict").strip()
+    except UnicodeDecodeError as error:
+        raise DemoOrchestratorError("Git revision is not ASCII") from error
+    return DemoEnvironmentSnapshot(
+        git_revision=revision,
+        git_dirty=bool(status),
+        python_version=platform_module.python_version(),
+        torch_version=str(torch.__version__),
+        platform=platform_module.platform(),
+        kernel=platform_module.release(),
+        cpu_count=os.cpu_count() or 1,
+        intra_op_threads=torch.get_num_threads(),
+        inter_op_threads=torch.get_num_interop_threads(),
+    )
+
+
+def _observe_dataset_files(cache_directory: Path) -> tuple[DemoDatasetFileObservation, ...]:
+    observations: list[DemoDatasetFileObservation] = []
+    for resource in FASHION_MNIST_RESOURCES:
+        compressed = acquire_resource(resource, cache_directory)
+        observations.append(
+            DemoDatasetFileObservation(
+                filename=resource.filename,
+                sha256=resource.sha256,
+                compressed_bytes=len(compressed),
+            )
+        )
+    return tuple(observations)
+
+
+def _run_id(workload: FashionMNISTWorkload) -> str:
+    document: dict[str, JSONValue] = {
+        "configuration_sha256": workload.config_sha256,
+        "contract_sha256": AUDIT_CONTRACT_SHA256,
+        "dataset_sha256": workload.dataset_sha256,
+        "model_schema_sha256": workload.model_spec.sha256,
+        "schema": DEMO_RUN_ID_SCHEMA,
+        "workload_sha256": workload.workload_sha256,
+    }
+    try:
+        return hashlib.sha256(encode_canonical_json(document)).hexdigest()
+    except (TypeError, ValueError) as error:
+        raise DemoOrchestratorError("cannot derive the deterministic run identity") from error
+
+
+def _session_id(invocation_id: str, group: str) -> str:
+    try:
+        invocation = bytes.fromhex(invocation_id)
+        group_bytes = group.encode("ascii", errors="strict")
+    except (UnicodeEncodeError, ValueError) as error:
+        raise DemoOrchestratorError("cannot derive a worker session identity") from error
+    digest = hashlib.sha256(_SESSION_DOMAIN + invocation + b"\x00" + group_bytes).hexdigest()
+    return digest[: _SESSION_ID_BYTES * 2]
+
+
+def _expectations(workload: FashionMNISTWorkload, run_id: str) -> CheckpointExpectations:
+    ledger = DataLedger(
+        workload.sample_ids,
+        run_seed=workload.run_seed,
+        dataset_sha256=workload.dataset_sha256,
+        config_sha256=workload.config_sha256,
+    )
+    return CheckpointExpectations(
+        run_id=run_id,
+        config_sha256=workload.config_sha256,
+        dataset_sha256=workload.dataset_sha256,
+        ledger=ledger,
+        model_spec=workload.model_spec,
+        optimizer=workload.adamw,
+    )
+
+
+def _require_empty_runtime(runtime: Path) -> None:
+    try:
+        with os.scandir(runtime) as entries:
+            if next(entries, None) is not None:
+                raise DemoOrchestratorError("runtime directory is not empty after worker cleanup")
+    except DemoOrchestratorError:
+        raise
+    except OSError as error:
+        raise DemoOrchestratorError("cannot inspect worker runtime cleanup") from error
+
+
+def _run_cluster(
+    workload: FashionMNISTWorkload,
+    *,
+    world_size: int,
+    layout: _RunLayout,
+    command: ProductionWorkerCommand,
+    run_id: str,
+    session_id: str,
+    membership_epoch: int,
+    timeout_seconds: float,
+    recovery_head: VerifiedCheckpointHead | None = None,
+) -> LocalClusterResult:
+    _validate_layout(layout)
+    result = LocalProcessCluster(
+        workload,
+        world_size=world_size,
+        runtime_directory=layout.runtime,
+        command_factory=command,
+        run_id=run_id,
+        session_id=session_id,
+        membership_epoch=membership_epoch,
+        timeout_seconds=timeout_seconds,
+        recovery_head=recovery_head,
+    ).run_one_step()
+    _require_empty_runtime(layout.runtime)
+    _validate_layout(layout)
+    return result
+
+
+def _publish(
+    layout: _RunLayout,
+    root: Path,
+    publication: PreparedCheckpointPublication,
+    expectations: CheckpointExpectations,
+    *,
+    timeout_seconds: float,
+    anchors: RollbackAnchors | None = None,
+) -> CheckpointPublishResult:
+    _validate_layout(layout)
+    with CheckpointWriter.open(root) as writer:
+        result = writer.publish(
+            publication.plan,
+            expectations,
+            expected_parent=publication.expected_parent,
+            limits=DEMO_SCAN_LIMITS,
+            anchors=anchors,
+            lock_timeout_seconds=timeout_seconds,
+        )
+    if result.pointer_warning is not None or result.cleanup_warning is not None:
+        raise DemoOrchestratorError("checkpoint publication returned a non-clean diagnostic")
+    _validate_layout(layout)
+    return result
+
+
+def _recover(
+    layout: _RunLayout,
+    root: Path,
+    expectations: CheckpointExpectations,
+    anchors: RollbackAnchors,
+    *,
+    timeout_seconds: float,
+) -> VerifiedCheckpointHead:
+    _validate_layout(layout)
+    with CheckpointStore.open(root) as store:
+        result = store.recover(
+            expectations,
+            limits=DEMO_SCAN_LIMITS,
+            anchors=anchors,
+            lock_timeout_seconds=timeout_seconds,
+        )
+    if type(result) is not VerifiedCheckpointHead:
+        raise DemoOrchestratorError("checkpoint recovery did not select a verified head")
+    _validate_layout(layout)
+    return result
+
+
+def _anchors(head: VerifiedCheckpointHead) -> RollbackAnchors:
+    return RollbackAnchors(
+        minimum_generation=head.manifest.generation,
+        required_ancestor_commit_sha256=head.head.commit_sha256,
+    )
+
+
+def _publication_commit(publication: PreparedCheckpointPublication) -> CheckpointCommit:
+    manifest = publication.plan.manifest
+    return CheckpointCommit(
+        run_id=manifest.run_id,
+        generation=manifest.generation,
+        parent_commit_sha256=publication.expected_parent.commit_sha256,
+        parent_manifest_sha256=publication.expected_parent.manifest_sha256,
+        manifest_sha256=manifest_sha256(manifest),
+        state_root_sha256=manifest.roots.logical_state_sha256,
+    )
+
+
+def _recovery_config(
+    config: KillerDemoConfig,
+    workload: FashionMNISTWorkload,
+    *,
+    run_id: str,
+    genesis: VerifiedCheckpointHead,
+    candidate: PreparedCheckpointPublication,
+) -> DemoRecoveryConfig:
+    candidate_commit = _publication_commit(candidate)
+    candidate_manifest_sha256 = manifest_sha256(candidate.plan.manifest)
+    installed = config.barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME
+    selected_generation = 1 if installed else 0
+    selected_step = 2 if installed else 1
+    selected_commit = candidate_commit.sha256 if installed else genesis.head.commit_sha256
+    selected_manifest = (
+        candidate_manifest_sha256 if installed else genesis.head.verified_manifest.manifest_sha256
+    )
+    selected_logical = (
+        candidate.plan.manifest.roots.logical_state_sha256
+        if installed
+        else genesis.manifest.roots.logical_state_sha256
+    )
+    return DemoRecoveryConfig(
+        barrier=config.barrier,
+        checkpoint_root=config.checkpoint_directory,
+        cache_directory=config.cache_directory,
+        run_id=run_id,
+        run_seed=config.run_seed,
+        model_seed=config.model_seed,
+        subset_count=config.subset_count,
+        dataset_sha256=workload.dataset_sha256,
+        config_sha256=workload.config_sha256,
+        workload_sha256=workload.workload_sha256,
+        minimum_generation=selected_generation,
+        required_ancestor_commit_sha256=selected_commit,
+        genesis_commit_sha256=genesis.head.commit_sha256,
+        genesis_manifest_sha256=genesis.head.verified_manifest.manifest_sha256,
+        expected_generation=selected_generation,
+        expected_global_step=selected_step,
+        expected_world_size=DEMO_WORLD_SIZE,
+        expected_pointer_status="stale" if installed else "current",
+        expected_commit_sha256=selected_commit,
+        expected_manifest_sha256=selected_manifest,
+        expected_logical_state_sha256=selected_logical,
+        expected_latest_commit_sha256=genesis.head.commit_sha256,
+        expected_latest_manifest_sha256=genesis.head.verified_manifest.manifest_sha256,
+        expected_replayed_batches=0 if installed else 1,
+    )
+
+
+def _ledger_paths(
+    barrier: DemoCrashBarrier,
+    clusters: DemoClusterResults,
+) -> DemoLedgerPaths:
+    baseline: tuple[BatchPlan, ...]
+    continued: tuple[BatchPlan, ...]
+    if barrier is DemoCrashBarrier.COMMIT_AFTER_FILE_FSYNC:
+        baseline = (clusters.w4_cold.committed_plan, clusters.w4_step2.committed_plan)
+        continued = (clusters.w4_cold.committed_plan, clusters.w3_continuation.committed_plan)
+    else:
+        baseline = (
+            clusters.w4_cold.committed_plan,
+            clusters.w4_step2.committed_plan,
+            clusters.w4_step3.committed_plan,
+        )
+        continued = (
+            clusters.w4_cold.committed_plan,
+            clusters.w4_step2.committed_plan,
+            clusters.w3_continuation.committed_plan,
+        )
+    return DemoLedgerPaths(
+        baseline=baseline,
+        recovered=continued,
+        continued=continued,
+    )
+
+
+def _publisher_config(
+    config: KillerDemoConfig,
+    workload: FashionMNISTWorkload,
+    *,
+    run_id: str,
+    genesis: VerifiedCheckpointHead,
+    candidate: PreparedCheckpointPublication,
+) -> DemoPublisherConfig:
+    candidate_commit = _publication_commit(candidate)
+    return DemoPublisherConfig(
+        checkpoint_root=config.checkpoint_directory,
+        cache_directory=config.cache_directory,
+        run_id=run_id,
+        run_seed=config.run_seed,
+        model_seed=config.model_seed,
+        subset_count=config.subset_count,
+        dataset_sha256=workload.dataset_sha256,
+        config_sha256=workload.config_sha256,
+        workload_sha256=workload.workload_sha256,
+        parent_commit_sha256=genesis.head.commit_sha256,
+        parent_manifest_sha256=genesis.head.verified_manifest.manifest_sha256,
+        expected_candidate_commit_sha256=candidate_commit.sha256,
+        expected_candidate_manifest_sha256=manifest_sha256(candidate.plan.manifest),
+        expected_candidate_logical_state_sha256=(
+            candidate.plan.manifest.roots.logical_state_sha256
+        ),
+    )
+
+
+def _require_current(head: VerifiedCheckpointHead, *, name: str) -> None:
+    if head.pointer_status is not PointerStatus.CURRENT or head.latest is None:
+        raise DemoOrchestratorError(f"{name} must have one current LATEST pointer")
+
+
+def _require_same_reference_state(
+    result: LocalClusterResult,
+    reference: LocalClusterResult,
+) -> None:
+    if (
+        result.distributed_step.global_step != reference.distributed_step.global_step
+        or result.distributed_step.next_cursor != reference.distributed_step.next_cursor
+        or result.distributed_step.model_chunks != reference.distributed_step.model_chunks
+        or result.distributed_step.states != reference.distributed_step.states
+        or result.distributed_step.model_root != reference.distributed_step.model_root
+        or result.distributed_step.optimizer_root != reference.distributed_step.optimizer_root
+        or result.distributed_step.training_root != reference.distributed_step.training_root
+        or result.distributed_step.logical_root != reference.distributed_step.logical_root
+    ):
+        raise DemoOrchestratorError("W3 continuation differs from the matching W4 reference")
+
+
+def _load_workload(
+    config: KillerDemoConfig,
+) -> tuple[FashionMNISTDataset, FashionMNISTWorkload]:
+    dataset = load_fashion_mnist(config.cache_directory)
+    if dataset.train.count != 60_000 or dataset.test.count != 10_000:
+        raise DemoOrchestratorError("Fashion-MNIST split counts differ from the frozen contract")
+    workload = FashionMNISTWorkload(
+        dataset.train,
+        tuple(range(config.subset_count)),
+        run_seed=config.run_seed,
+        model_seed=config.model_seed,
+        source_commit=dataset.source_commit,
+    )
+    return dataset, workload
+
+
+def run_killer_demo(
+    config: KillerDemoConfig,
+    *,
+    invocation_argv: tuple[str, ...],
+) -> DemoArtifactBundle:
+    """Run one real crash/recovery branch and return its persisted verified bundle.
+
+    ``run_directory`` must not exist.  Any failure leaves that private directory
+    untouched for forensic inspection; callers must choose a new path to retry.
+    """
+
+    if type(config) is not KillerDemoConfig:
+        raise DemoOrchestratorError("config must use the exact KillerDemoConfig type")
+    config.__post_init__()
+    if type(invocation_argv) is not tuple:
+        raise DemoOrchestratorError("invocation_argv must be an exact tuple")
+    invocation_argv_sha256(invocation_argv)
+
+    started_at = _utc_timestamp()
+    invocation_id = secrets.token_hex(16)
+    sessions = {
+        name: _session_id(invocation_id, name)
+        for name in ("w4-cold", "w4-step2", "w4-step3", "w3-continuation")
+    }
+    if len(set(sessions.values())) != len(sessions):
+        raise DemoOrchestratorError("derived worker session identities are not unique")
+    configure_deterministic_torch(config.model_seed)
+    repository = _repository_root()
+    _require_ignored_if_inside_repository(
+        repository,
+        config.run_directory,
+        fresh_leaf=True,
+        label="run_directory",
+    )
+    _require_ignored_if_inside_repository(
+        repository,
+        config.cache_directory,
+        fresh_leaf=False,
+        label="cache_directory",
+    )
+    environment_start = _environment_snapshot(repository)
+    layout = _create_run_layout(config)
+    _dataset, workload = _load_workload(config)
+    dataset_files = _observe_dataset_files(config.cache_directory)
+    run_id = _run_id(workload)
+    expectations = _expectations(workload, run_id)
+    command = ProductionWorkerCommand(
+        cache_directory=config.cache_directory,
+        subset_count=config.subset_count,
+        run_seed=config.run_seed,
+    )
+
+    baseline_started = time.monotonic()
+    cold = _run_cluster(
+        workload,
+        world_size=DEMO_WORLD_SIZE,
+        layout=layout,
+        command=command,
+        run_id=run_id,
+        session_id=sessions["w4-cold"],
+        membership_epoch=0,
+        timeout_seconds=config.timeout_seconds,
+    )
+    genesis_publication = prepare_snapshot_publication(
+        cold.checkpoint_state(expectations),
+        expectations,
+    )
+    crash_genesis_result = _publish(
+        layout,
+        layout.checkpoint,
+        genesis_publication,
+        expectations,
+        timeout_seconds=config.timeout_seconds,
+    )
+    reference_genesis_result = _publish(
+        layout,
+        layout.reference_checkpoint,
+        genesis_publication,
+        expectations,
+        timeout_seconds=config.timeout_seconds,
+    )
+    genesis_anchors = _anchors(crash_genesis_result.head)
+    crash_genesis = _recover(
+        layout,
+        layout.checkpoint,
+        expectations,
+        genesis_anchors,
+        timeout_seconds=config.timeout_seconds,
+    )
+    reference_genesis = _recover(
+        layout,
+        layout.reference_checkpoint,
+        expectations,
+        _anchors(reference_genesis_result.head),
+        timeout_seconds=config.timeout_seconds,
+    )
+    _require_current(crash_genesis, name="crash genesis")
+    _require_current(reference_genesis, name="reference genesis")
+    if (
+        crash_genesis.manifest != reference_genesis.manifest
+        or crash_genesis.object_state != reference_genesis.object_state
+        or crash_genesis.head.commit_sha256 != reference_genesis.head.commit_sha256
+    ):
+        raise DemoOrchestratorError("independent genesis stores selected different authority")
+
+    w4_step2 = _run_cluster(
+        workload,
+        world_size=DEMO_WORLD_SIZE,
+        layout=layout,
+        command=command,
+        run_id=run_id,
+        session_id=sessions["w4-step2"],
+        membership_epoch=1,
+        timeout_seconds=config.timeout_seconds,
+        recovery_head=reference_genesis,
+    )
+    reference_step2_publication = prepare_training_publication(
+        w4_step2.checkpoint_state(expectations),
+        reference_genesis,
+        expectations,
+    )
+    reference_step2_result = _publish(
+        layout,
+        layout.reference_checkpoint,
+        reference_step2_publication,
+        expectations,
+        anchors=_anchors(reference_genesis),
+        timeout_seconds=config.timeout_seconds,
+    )
+    reference_step2 = _recover(
+        layout,
+        layout.reference_checkpoint,
+        expectations,
+        _anchors(reference_step2_result.head),
+        timeout_seconds=config.timeout_seconds,
+    )
+    _require_current(reference_step2, name="reference step two")
+
+    w4_step3 = _run_cluster(
+        workload,
+        world_size=DEMO_WORLD_SIZE,
+        layout=layout,
+        command=command,
+        run_id=run_id,
+        session_id=sessions["w4-step3"],
+        membership_epoch=2,
+        timeout_seconds=config.timeout_seconds,
+        recovery_head=reference_step2,
+    )
+    reference_step3_publication = prepare_training_publication(
+        w4_step3.checkpoint_state(expectations),
+        reference_step2,
+        expectations,
+    )
+    reference_step3_result = _publish(
+        layout,
+        layout.reference_checkpoint,
+        reference_step3_publication,
+        expectations,
+        anchors=_anchors(reference_step2),
+        timeout_seconds=config.timeout_seconds,
+    )
+    reference_step3 = _recover(
+        layout,
+        layout.reference_checkpoint,
+        expectations,
+        _anchors(reference_step3_result.head),
+        timeout_seconds=config.timeout_seconds,
+    )
+    _require_current(reference_step3, name="reference step three")
+
+    candidate = prepare_training_publication(
+        w4_step2.checkpoint_state(expectations),
+        crash_genesis,
+        expectations,
+    )
+    if candidate != reference_step2_publication:
+        raise DemoOrchestratorError("crash candidate differs from the W4 reference commit")
+    precrash = _recover(
+        layout,
+        layout.checkpoint,
+        expectations,
+        genesis_anchors,
+        timeout_seconds=config.timeout_seconds,
+    )
+    _require_current(precrash, name="pre-crash checkpoint")
+    if precrash.head.commit_sha256 != crash_genesis.head.commit_sha256:
+        raise DemoOrchestratorError("checkpoint authority changed before fault injection")
+    latest_before_crash = precrash.latest
+    if type(latest_before_crash) is not LatestPointer:
+        raise DemoOrchestratorError("pre-crash LATEST evidence is missing")
+
+    publisher_config = _publisher_config(
+        config,
+        workload,
+        run_id=run_id,
+        genesis=crash_genesis,
+        candidate=candidate,
+    )
+    recovery_config = _recovery_config(
+        config,
+        workload,
+        run_id=run_id,
+        genesis=crash_genesis,
+        candidate=candidate,
+    )
+    _validate_layout(layout)
+    baseline_seconds = _duration(baseline_started)
+    fault_started = time.monotonic()
+    publisher_crash: PublisherCrashEvidence = kill_checkpoint_publisher(
+        candidate,
+        publisher_config,
+        config.barrier,
+        timeout_seconds=config.timeout_seconds,
+    )
+    fault_seconds = _duration(fault_started)
+
+    # The isolated child is intentionally the first checkpoint reader after the
+    # publisher has been reaped.  Do not insert parent-side store inspection here.
+    recovery_started = time.monotonic()
+    recovery_evidence: DemoRecoveryEvidence = run_fresh_recovery(
+        recovery_config,
+        timeout_seconds=config.timeout_seconds,
+    )
+    _validate_layout(layout)
+    selected_anchors = RollbackAnchors(
+        minimum_generation=recovery_config.minimum_generation,
+        required_ancestor_commit_sha256=(recovery_config.required_ancestor_commit_sha256),
+    )
+    recovered = _recover(
+        layout,
+        layout.checkpoint,
+        expectations,
+        selected_anchors,
+        timeout_seconds=config.timeout_seconds,
+    )
+    recovery_seconds = _duration(recovery_started)
+
+    reshard_started = time.monotonic()
+    reshard_publication = prepare_offline_reshard_publication(
+        recovered,
+        expectations,
+        target_world_size=DEMO_RECOVERY_WORLD_SIZE,
+    )
+    reshard_result = _publish(
+        layout,
+        layout.checkpoint,
+        reshard_publication,
+        expectations,
+        anchors=selected_anchors,
+        timeout_seconds=config.timeout_seconds,
+    )
+    reshard_head = _recover(
+        layout,
+        layout.checkpoint,
+        expectations,
+        _anchors(reshard_result.head),
+        timeout_seconds=config.timeout_seconds,
+    )
+    _require_current(reshard_head, name="resharded checkpoint")
+    reshard_seconds = _duration(reshard_started)
+
+    continuation_started = time.monotonic()
+    w3_continuation = _run_cluster(
+        workload,
+        world_size=DEMO_RECOVERY_WORLD_SIZE,
+        layout=layout,
+        command=command,
+        run_id=run_id,
+        session_id=sessions["w3-continuation"],
+        membership_epoch=3,
+        timeout_seconds=config.timeout_seconds,
+        recovery_head=reshard_head,
+    )
+    reference_cluster = (
+        w4_step3 if config.barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME else w4_step2
+    )
+    _require_same_reference_state(w3_continuation, reference_cluster)
+    final_publication = prepare_training_publication(
+        w3_continuation.checkpoint_state(expectations),
+        reshard_head,
+        expectations,
+    )
+    final_result = _publish(
+        layout,
+        layout.checkpoint,
+        final_publication,
+        expectations,
+        anchors=_anchors(reshard_head),
+        timeout_seconds=config.timeout_seconds,
+    )
+    final_head = _recover(
+        layout,
+        layout.checkpoint,
+        expectations,
+        _anchors(final_result.head),
+        timeout_seconds=config.timeout_seconds,
+    )
+    _require_current(final_head, name="final checkpoint")
+    continuation_seconds = _duration(continuation_started)
+    reference_head = (
+        reference_step3
+        if config.barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME
+        else reference_step2
+    )
+    reference_evaluation: EvaluationEvidence = evaluate_verified_checkpoint(
+        reference_head,
+        expectations,
+        workload,
+        config.cache_directory,
+    )
+    recovered_evaluation: EvaluationEvidence = evaluate_verified_checkpoint(
+        final_head,
+        expectations,
+        workload,
+        config.cache_directory,
+    )
+
+    clusters = DemoClusterResults(
+        w4_cold=cold,
+        w4_step2=w4_step2,
+        w4_step3=w4_step3,
+        w3_continuation=w3_continuation,
+    )
+    if _observe_dataset_files(config.cache_directory) != dataset_files:
+        raise DemoOrchestratorError("dataset cache changed during the invocation")
+    environment_end = _environment_snapshot(repository)
+    finished_at = _utc_timestamp()
+    audit = build_killer_demo_audit(
+        DemoAuditBuilderInputs(
+            invocation=DemoInvocationObservation(
+                invocation_id=invocation_id,
+                argv=invocation_argv,
+                started_at_utc=started_at,
+                finished_at_utc=finished_at,
+                timings=DemoPhaseTimings(
+                    baseline_seconds=baseline_seconds,
+                    fault_seconds=fault_seconds,
+                    recovery_seconds=recovery_seconds,
+                    reshard_seconds=reshard_seconds,
+                    continuation_seconds=continuation_seconds,
+                ),
+            ),
+            environment=DemoEnvironmentObservation(
+                start=environment_start,
+                end=environment_end,
+            ),
+            dataset_files=dataset_files,
+            clusters=clusters,
+            checkpoints=DemoCheckpointArtifacts(
+                genesis_head=precrash,
+                candidate_publication=candidate,
+                publisher_config=publisher_config,
+                publisher_crash=publisher_crash,
+                recovery_config=recovery_config,
+                recovery_evidence=recovery_evidence,
+                latest_before_crash=latest_before_crash,
+                recovered_head=recovered,
+                reshard_publication=reshard_publication,
+                reshard_head=reshard_head,
+                final_publication=final_publication,
+                final_head=final_head,
+            ),
+            ledger_paths=_ledger_paths(config.barrier, clusters),
+            expectations=expectations,
+            workload=workload,
+            reference_evaluation=reference_evaluation,
+            recovered_evaluation=recovered_evaluation,
+        )
+    )
+    bundle = DemoArtifactBundle(
+        reference_evaluation=reference_evaluation,
+        recovered_evaluation=recovered_evaluation,
+        audit=audit,
+    )
+    _validate_layout(layout)
+    publish_bundle(layout.root, bundle)
+    persisted = verify_bundle(layout.root)
+    _validate_layout(layout)
+    trusted_reference = verify_evaluation_evidence(
+        persisted.reference_evaluation,
+        reference_head,
+        expectations,
+        workload,
+        config.cache_directory,
+    )
+    trusted_recovered = verify_evaluation_evidence(
+        persisted.recovered_evaluation,
+        final_head,
+        expectations,
+        workload,
+        config.cache_directory,
+    )
+    verify_audit_evaluation_binding(
+        persisted.audit,
+        trusted_reference,
+        trusted_recovered,
+    )
+    if _environment_snapshot(repository) != environment_end:
+        raise DemoOrchestratorError("environment changed during artifact verification")
+    _require_empty_runtime(layout.runtime)
+    _validate_layout(layout)
+    return persisted
+
+
+__all__ = [
+    "DEMO_REFERENCE_CHECKPOINT_DIRECTORY",
+    "DEMO_RUN_ID_SCHEMA",
+    "DemoOrchestratorError",
+    "DemoRunDirectoryError",
+    "run_killer_demo",
+]

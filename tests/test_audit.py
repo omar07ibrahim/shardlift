@@ -34,6 +34,7 @@ from shardlift.audit import (
     AuditProcessEvidence,
     AuditPublicationUncertainError,
     AuditPublisherExit,
+    AuditRecoveryExit,
     AuditResources,
     AuditResult,
     AuditSchemaError,
@@ -131,28 +132,9 @@ def _audit(*, candidate_installed: bool = False) -> KillerDemoAudit:
         world_size=4,
         global_step=1,
     )
-    candidate = _checkpoint(
-        generation=1,
-        commit="4",
-        manifest="5",
-        logical_sha256=_hex("6"),
-        world_size=4,
-        global_step=2,
-    )
-    selected = candidate if candidate_installed else genesis
-    selected_logical = "6" if candidate_installed else "3"
-    reshard_generation = selected.generation + 1
-    reshard = _checkpoint(
-        generation=reshard_generation,
-        commit="7",
-        manifest="8",
-        logical_sha256=_hex(selected_logical),
-        world_size=3,
-        global_step=selected.global_step,
-    )
     final_model_root = _hex("f")
     final_optimizer_root = _hex("0")
-    final_global_step = selected.global_step + 1
+    final_global_step = 3 if candidate_installed else 2
     final_logical = logical_run_state_root(
         run_id=inputs.run_id,
         config_sha256=inputs.configuration_sha256,
@@ -163,6 +145,26 @@ def _audit(*, candidate_installed: bool = False) -> KillerDemoAudit:
         model_root=final_model_root,
         optimizer_root=final_optimizer_root,
     )
+    candidate_logical = _hex("6") if candidate_installed else final_logical
+    candidate = _checkpoint(
+        generation=1,
+        commit="4",
+        manifest="5",
+        logical_sha256=candidate_logical,
+        world_size=4,
+        global_step=2,
+    )
+    selected = candidate if candidate_installed else genesis
+    selected_logical = candidate_logical if candidate_installed else genesis.logical_state_sha256
+    reshard_generation = selected.generation + 1
+    reshard = _checkpoint(
+        generation=reshard_generation,
+        commit="7",
+        manifest="8",
+        logical_sha256=selected_logical,
+        world_size=3,
+        global_step=selected.global_step,
+    )
     final = _checkpoint(
         generation=reshard_generation + 1,
         commit="9",
@@ -170,6 +172,18 @@ def _audit(*, candidate_installed: bool = False) -> KillerDemoAudit:
         logical_sha256=final_logical,
         world_size=3,
         global_step=final_global_step,
+    )
+    reference = (
+        _checkpoint(
+            generation=2,
+            commit="b",
+            manifest="c",
+            logical_sha256=final_logical,
+            world_size=4,
+            global_step=3,
+        )
+        if candidate_installed
+        else candidate
     )
     fault_transcript = killer_demo_fault_transcript(
         CheckpointBarrier.COMMIT_AFTER_RENAME
@@ -225,11 +239,17 @@ def _audit(*, candidate_installed: bool = False) -> KillerDemoAudit:
                     stderr_sha256=empty_sha256,
                     stderr_bytes_seen=0,
                 ),
+                recovery=AuditRecoveryExit(
+                    pid=1002,
+                    evidence_sha256=_hex("e"),
+                    evidence_bytes_seen=4_096,
+                ),
                 workers=tuple(workers),
             ),
             checkpoints=AuditCheckpointEvidence(
                 genesis=genesis,
                 candidate=candidate,
+                reference=reference,
                 candidate_installed=candidate_installed,
                 selected=selected,
                 recovery_source="stale" if candidate_installed else "current",
@@ -250,11 +270,11 @@ def _audit(*, candidate_installed: bool = False) -> KillerDemoAudit:
             states=AuditStates(
                 selected_w4=_state(
                     world_size=4,
-                    logical_sha256=_hex(selected_logical),
+                    logical_sha256=selected_logical,
                 ),
                 resharded_w3=_state(
                     world_size=3,
-                    logical_sha256=_hex(selected_logical),
+                    logical_sha256=selected_logical,
                 ),
                 final_w3=_state(
                     world_size=3,
@@ -374,6 +394,40 @@ def test_canonical_round_trip_and_both_crash_visibility_outcomes(
         "stderr_truncated": False,
         "target_control_closed": True,
     }
+    assert document["body"]["processes"]["recovery"] == {
+        "pid": 1002,
+        "returncode": 0,
+        "reaped": True,
+        "evidence_sha256": _hex("e"),
+        "evidence_bytes_seen": 4_096,
+        "evidence_truncated": False,
+        "evidence_complete": True,
+        "stderr_sha256": hashlib.sha256(b"").hexdigest(),
+        "stderr_bytes_seen": 0,
+        "stderr_truncated": False,
+        "stderr_complete": True,
+        "output_closed": True,
+    }
+    assert set(document["body"]["processes"]) == {"publisher", "recovery", "workers"}
+    assert set(document["body"]["checkpoints"]) == {
+        "genesis",
+        "candidate",
+        "reference",
+        "candidate_installed",
+        "selected",
+        "recovery_source",
+        "latest_before_crash_commit_sha256",
+        "latest_at_recovery_commit_sha256",
+        "replayed_steps",
+        "reshard",
+        "final",
+    }
+    if candidate_installed:
+        assert audit.body.checkpoints.reference.generation == 2
+        assert audit.body.checkpoints.reference.global_step == 3
+        assert audit.body.checkpoints.reference != audit.body.checkpoints.candidate
+    else:
+        assert audit.body.checkpoints.reference == audit.body.checkpoints.candidate
     assert document["body"]["result"] == {"status": "passed"}
     assert document["body"]["resources"]["dataset_commit"] == FASHION_MNIST_COMMIT
     body_bytes = encode_audit_body(audit.body)
@@ -422,6 +476,14 @@ def test_frozen_contract_digest_matches_the_tracked_rfc_bytes() -> None:
             "signal",
         ),
         (
+            lambda value: value["body"]["processes"]["recovery"].update(extra=None),
+            "schema is closed",
+        ),
+        (
+            lambda value: value["body"]["processes"]["recovery"].pop("output_closed"),
+            "schema is closed",
+        ),
+        (
             lambda value: value["body"]["processes"]["workers"][0].update(rank=True),
             "plain integer",
         ),
@@ -446,6 +508,10 @@ def test_frozen_contract_digest_matches_the_tracked_rfc_bytes() -> None:
         (
             lambda value: value["body"]["checkpoints"].update(replayed_steps=0),
             "recovery source/replay",
+        ),
+        (
+            lambda value: value["body"]["checkpoints"].pop("reference"),
+            "schema is closed",
         ),
         (
             lambda value: value["body"]["states"]["resharded_w3"].update(
@@ -563,12 +629,10 @@ def test_evaluation_adapter_and_adjacent_deep_verifier_are_torch_free_and_bound(
 
     base = _audit()
     final = base.body.checkpoints.final
+    reference_checkpoint = base.body.checkpoints.reference
     final_state = base.body.states.final_w3
-    values: dict[str, object] = {
+    common_values: dict[str, object] = {
         "run_id": base.body.inputs.run_id,
-        "source_generation": final.generation,
-        "source_commit_sha256": final.commit_sha256,
-        "source_manifest_sha256": final.manifest_sha256,
         "global_step": final.global_step,
         "config_sha256": base.body.inputs.configuration_sha256,
         "dataset_sha256": base.body.inputs.dataset_sha256,
@@ -592,32 +656,44 @@ def test_evaluation_adapter_and_adjacent_deep_verifier_are_torch_free_and_bound(
         "probe_logits_sha256": _hex("3"),
         "probe_logits_hex": (((0.0).hex(),) * 10,) * 128,
     }
+    reference_values = {
+        **common_values,
+        "source_generation": reference_checkpoint.generation,
+        "source_commit_sha256": reference_checkpoint.commit_sha256,
+        "source_manifest_sha256": reference_checkpoint.manifest_sha256,
+    }
+    recovered_values = {
+        **common_values,
+        "source_generation": final.generation,
+        "source_commit_sha256": final.commit_sha256,
+        "source_manifest_sha256": final.manifest_sha256,
+    }
     reference = FakeEvaluationEvidence(
-        **values,
+        **reference_values,
         valid=True,
         produced_by_evaluator=True,
         canonical=b"canonical-reference-evidence",
     )
     recovered = FakeEvaluationEvidence(
-        **values,
+        **recovered_values,
         valid=True,
         produced_by_evaluator=True,
         canonical=b"canonical-recovered-evidence",
     )
     decoded_reference = FakeEvaluationEvidence(
-        **values,
+        **reference_values,
         valid=True,
         produced_by_evaluator=False,
         canonical=b"canonical-reference-evidence",
     )
     decoded_recovered = FakeEvaluationEvidence(
-        **values,
+        **recovered_values,
         valid=True,
         produced_by_evaluator=False,
         canonical=b"canonical-recovered-evidence",
     )
     invalid = FakeEvaluationEvidence(
-        **values,
+        **reference_values,
         produced_by_evaluator=True,
         canonical=b"invalid",
         valid=False,
@@ -678,8 +754,56 @@ def test_evaluation_adapter_and_adjacent_deep_verifier_are_torch_free_and_bound(
     with pytest.raises(AuditSchemaError, match="does not match the audit summary"):
         verify_audit_evaluation_binding(mismatched, reference, recovered)
 
+    reference_mutations: tuple[tuple[str, object], ...] = (
+        ("run_id", _hex("1")),
+        ("config_sha256", _hex("2")),
+        ("dataset_sha256", _hex("3")),
+        ("model_schema_sha256", _hex("4")),
+        ("source_generation", reference_checkpoint.generation + 7),
+        ("source_commit_sha256", _hex("7")),
+        ("source_manifest_sha256", _hex("8")),
+        ("global_step", final.global_step + 7),
+        ("model_state_sha256", _hex("9")),
+        ("optimizer_state_sha256", _hex("a")),
+        ("training_state_sha256", _hex("b")),
+        ("logical_state_sha256", _hex("d")),
+    )
+    source_only_fields = {
+        "source_generation",
+        "source_commit_sha256",
+        "source_manifest_sha256",
+    }
+    for field, value in reference_mutations:
+        changed_reference = FakeEvaluationEvidence(
+            **{**reference_values, field: value},
+            valid=True,
+            produced_by_evaluator=True,
+            canonical=b"canonical-reference-evidence",
+        )
+        changed_recovered = (
+            recovered
+            if field in source_only_fields
+            else FakeEvaluationEvidence(
+                **{**recovered_values, field: value},
+                valid=True,
+                produced_by_evaluator=True,
+                canonical=b"canonical-recovered-evidence",
+            )
+        )
+        changed_summary = audit_evaluation_from_evidence(
+            changed_reference,
+            changed_recovered,
+        )
+        changed_audit = KillerDemoAudit(body=replace(base.body, evaluation=changed_summary))
+        with pytest.raises(AuditSchemaError, match="W4 reference checkpoint"):
+            verify_audit_evaluation_binding(
+                changed_audit,
+                changed_reference,
+                changed_recovered,
+            )
+
     unbound = FakeEvaluationEvidence(
-        **{**values, "source_commit_sha256": _hex("f")},
+        **{**recovered_values, "source_commit_sha256": _hex("f")},
         valid=True,
         produced_by_evaluator=True,
         canonical=b"canonical-unbound-evidence",
@@ -987,6 +1111,7 @@ def test_contract_nonclaims_require_exact_tuple_types_length_and_order(
 
 def test_process_evidence_rejects_exit_and_membership_inconsistencies() -> None:
     publisher = _audit().body.processes.publisher
+    recovery = _audit().body.processes.recovery
     worker = _audit().body.processes.workers[0]
     with pytest.raises(AuditSchemaError, match="returncode"):
         replace(publisher, returncode=0)
@@ -1016,13 +1141,35 @@ def test_process_evidence_rejects_exit_and_membership_inconsistencies() -> None:
         replace(worker, stderr_sha256=_hex("1"))
     with pytest.raises(AuditSchemaError, match="SHA-256 of empty"):
         replace(publisher, stderr_sha256=_hex("1"))
+    recovery_mutations: tuple[tuple[str, object, str], ...] = (
+        ("pid", 0, "pid"),
+        ("returncode", 1, "returncode"),
+        ("reaped", False, "reaped"),
+        ("evidence_sha256", "not-a-digest", "evidence_sha256"),
+        ("evidence_bytes_seen", 0, "evidence_bytes_seen"),
+        ("evidence_truncated", True, "evidence_truncated"),
+        ("evidence_complete", False, "evidence_complete"),
+        ("stderr_sha256", _hex("1"), "empty bytes"),
+        ("stderr_bytes_seen", 1, "stderr_bytes_seen"),
+        ("stderr_truncated", True, "stderr_truncated"),
+        ("stderr_complete", False, "stderr_complete"),
+        ("output_closed", False, "output_closed"),
+    )
+    for field, value, match in recovery_mutations:
+        with pytest.raises(AuditSchemaError, match=match):
+            replace(recovery, **cast(Any, {field: value}))
 
     complete = _audit().body.processes.workers
     with pytest.raises(AuditSchemaError, match="canonical group/rank order"):
-        AuditProcessEvidence(publisher=publisher, workers=(*complete[:-1], complete[0]))
+        AuditProcessEvidence(
+            publisher=publisher,
+            recovery=recovery,
+            workers=(*complete[:-1], complete[0]),
+        )
     with pytest.raises(AuditSchemaError, match="canonical group/rank order"):
         AuditProcessEvidence(
             publisher=publisher,
+            recovery=recovery,
             workers=(complete[1], complete[0], *complete[2:]),
         )
     reused_pid = replace(
@@ -1032,9 +1179,15 @@ def test_process_evidence_rejects_exit_and_membership_inconsistencies() -> None:
     )
     reused = AuditProcessEvidence(
         publisher=replace(publisher, pid=complete[0].pid),
+        recovery=replace(recovery, pid=complete[0].pid),
         workers=(*complete[:-1], reused_pid),
     )
-    assert reused.publisher.pid == reused.workers[0].pid == reused.workers[-1].pid
+    assert (
+        reused.publisher.pid
+        == reused.recovery.pid
+        == reused.workers[0].pid
+        == reused.workers[-1].pid
+    )
 
     duplicate_pid = replace(
         complete[1],
@@ -1044,13 +1197,18 @@ def test_process_evidence_rejects_exit_and_membership_inconsistencies() -> None:
     with pytest.raises(AuditSchemaError, match="duplicate"):
         AuditProcessEvidence(
             publisher=publisher,
+            recovery=recovery,
             workers=(complete[0], duplicate_pid, *complete[2:]),
         )
     inconsistent_uid = replace(complete[-1], peer_uid=complete[-1].peer_uid + 1)
     with pytest.raises(AuditSchemaError, match="effective uid/gid"):
-        AuditProcessEvidence(publisher=publisher, workers=(*complete[:-1], inconsistent_uid))
+        AuditProcessEvidence(
+            publisher=publisher,
+            recovery=recovery,
+            workers=(*complete[:-1], inconsistent_uid),
+        )
     with pytest.raises(AuditSchemaError, match=r"15\.\.15"):
-        AuditProcessEvidence(publisher=publisher, workers=complete[:2])
+        AuditProcessEvidence(publisher=publisher, recovery=recovery, workers=complete[:2])
 
 
 @pytest.mark.parametrize(
@@ -1234,6 +1392,50 @@ def test_checkpoint_lineage_rejects_each_inconsistent_stage(
                 manifest_sha256=checkpoints.genesis.manifest_sha256,
             ),
         )
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("generation", 2, "exactly equal"),
+        ("commit_sha256", _hex("b"), "exactly equal"),
+        ("manifest_sha256", _hex("c"), "exactly equal"),
+        ("logical_state_sha256", _hex("0"), "final semantic state"),
+        ("world_size", 3, "final semantic state"),
+        ("global_step", 3, "final semantic state"),
+    ],
+)
+def test_file_fsync_reference_must_be_the_exact_semantic_candidate(
+    field: str,
+    value: object,
+    match: str,
+) -> None:
+    checkpoints = _audit(candidate_installed=False).body.checkpoints
+    changed = replace(checkpoints.reference, **cast(Any, {field: value}))
+    with pytest.raises(AuditSchemaError, match=match):
+        replace(checkpoints, reference=changed)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("generation", 1, "next W4 generation"),
+        ("commit_sha256", _hex("4"), "distinct commit"),
+        ("manifest_sha256", _hex("5"), "distinct manifest"),
+        ("logical_state_sha256", _hex("0"), "final semantic state"),
+        ("world_size", 3, "final semantic state"),
+        ("global_step", 2, "final semantic state"),
+    ],
+)
+def test_rename_reference_must_be_the_distinct_next_w4_semantic_checkpoint(
+    field: str,
+    value: object,
+    match: str,
+) -> None:
+    checkpoints = _audit(candidate_installed=True).body.checkpoints
+    changed = replace(checkpoints.reference, **cast(Any, {field: value}))
+    with pytest.raises(AuditSchemaError, match=match):
+        replace(checkpoints, reference=changed)
 
 
 def test_state_evaluation_resource_environment_and_body_cross_checks() -> None:

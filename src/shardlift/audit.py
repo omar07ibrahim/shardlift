@@ -153,7 +153,7 @@ _FAULT_FIELDS: Final = frozenset(
 _FAULT_EVENT_FIELDS: Final = frozenset(
     ("barrier", "generation", "occurrence", "ordinal", "object_kind")
 )
-_PROCESS_FIELDS: Final = frozenset(("publisher", "workers"))
+_PROCESS_FIELDS: Final = frozenset(("publisher", "recovery", "workers"))
 _PUBLISHER_FIELDS: Final = frozenset(
     (
         "pid",
@@ -165,6 +165,22 @@ _PUBLISHER_FIELDS: Final = frozenset(
         "stderr_truncated",
         "stderr_complete",
         "target_control_closed",
+    )
+)
+_RECOVERY_FIELDS: Final = frozenset(
+    (
+        "pid",
+        "returncode",
+        "reaped",
+        "evidence_sha256",
+        "evidence_bytes_seen",
+        "evidence_truncated",
+        "evidence_complete",
+        "stderr_sha256",
+        "stderr_bytes_seen",
+        "stderr_truncated",
+        "stderr_complete",
+        "output_closed",
     )
 )
 _WORKER_FIELDS: Final = frozenset(
@@ -190,6 +206,7 @@ _CHECKPOINT_FIELDS: Final = frozenset(
     (
         "genesis",
         "candidate",
+        "reference",
         "candidate_installed",
         "selected",
         "recovery_source",
@@ -738,6 +755,56 @@ class AuditPublisherExit:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class AuditRecoveryExit:
+    """Evidence that isolated recovery emitted one complete canonical record."""
+
+    pid: int
+    evidence_sha256: str
+    evidence_bytes_seen: int
+    stderr_sha256: str = _EMPTY_SHA256
+    returncode: int = 0
+    reaped: bool = True
+    evidence_truncated: bool = False
+    evidence_complete: bool = True
+    stderr_bytes_seen: int = 0
+    stderr_truncated: bool = False
+    stderr_complete: bool = True
+    output_closed: bool = True
+
+    def __post_init__(self) -> None:
+        _exact_instance(self, AuditRecoveryExit, name="processes.recovery")
+        _plain_integer(self.pid, name="processes.recovery.pid", minimum=1)
+        if type(self.returncode) is not int or self.returncode != 0:
+            raise AuditSchemaError("processes.recovery.returncode must be exactly zero")
+        if self.reaped is not True:
+            raise AuditSchemaError("processes.recovery.reaped must be exactly true")
+        _digest(self.evidence_sha256, name="processes.recovery.evidence_sha256")
+        _plain_integer(
+            self.evidence_bytes_seen,
+            name="processes.recovery.evidence_bytes_seen",
+            minimum=1,
+        )
+        if self.evidence_truncated is not False:
+            raise AuditSchemaError("processes.recovery.evidence_truncated must be false")
+        if self.evidence_complete is not True:
+            raise AuditSchemaError("processes.recovery.evidence_complete must be true")
+        stderr_digest = _digest(
+            self.stderr_sha256,
+            name="processes.recovery.stderr_sha256",
+        )
+        if not hmac.compare_digest(stderr_digest, _EMPTY_SHA256):
+            raise AuditSchemaError("processes.recovery.stderr_sha256 must identify empty bytes")
+        if type(self.stderr_bytes_seen) is not int or self.stderr_bytes_seen != 0:
+            raise AuditSchemaError("processes.recovery.stderr_bytes_seen must be exactly zero")
+        if self.stderr_truncated is not False:
+            raise AuditSchemaError("processes.recovery.stderr_truncated must be false")
+        if self.stderr_complete is not True:
+            raise AuditSchemaError("processes.recovery.stderr_complete must be true")
+        if self.output_closed is not True:
+            raise AuditSchemaError("processes.recovery.output_closed must be true")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class AuditWorkerExit:
     """One successful, directly reaped worker exit in a named topology."""
 
@@ -791,12 +858,15 @@ class AuditProcessEvidence:
     """All three complete W4 launches and the complete W3 continuation."""
 
     publisher: AuditPublisherExit
+    recovery: AuditRecoveryExit
     workers: tuple[AuditWorkerExit, ...]
 
     def __post_init__(self) -> None:
         _exact_instance(self, AuditProcessEvidence, name="processes")
         _exact_instance(self.publisher, AuditPublisherExit, name="processes.publisher")
         self.publisher.__post_init__()
+        _exact_instance(self.recovery, AuditRecoveryExit, name="processes.recovery")
+        self.recovery.__post_init__()
         workers = _tuple_of_exact(
             self.workers,
             AuditWorkerExit,
@@ -870,6 +940,7 @@ class AuditCheckpointEvidence:
 
     genesis: AuditCheckpointIdentity
     candidate: AuditCheckpointIdentity
+    reference: AuditCheckpointIdentity
     candidate_installed: bool
     selected: AuditCheckpointIdentity
     recovery_source: AuditRecoverySource
@@ -881,7 +952,7 @@ class AuditCheckpointEvidence:
 
     def __post_init__(self) -> None:
         _exact_instance(self, AuditCheckpointEvidence, name="checkpoints")
-        for name in ("genesis", "candidate", "selected", "reshard", "final"):
+        for name in ("genesis", "candidate", "reference", "selected", "reshard", "final"):
             checkpoint = getattr(self, name)
             _exact_instance(checkpoint, AuditCheckpointIdentity, name=f"checkpoints.{name}")
             checkpoint.__post_init__()
@@ -942,7 +1013,39 @@ class AuditCheckpointEvidence:
             or self.final.global_step != self.reshard.global_step + 1
         ):
             raise AuditSchemaError("checkpoints.final must be the next W3 training commit")
-        installed_lineage = (self.genesis, self.candidate, self.reshard, self.final)
+        if (
+            self.reference.world_size != 4
+            or self.reference.global_step != self.final.global_step
+            or not hmac.compare_digest(
+                self.reference.logical_state_sha256,
+                self.final.logical_state_sha256,
+            )
+        ):
+            raise AuditSchemaError(
+                "checkpoints.reference must bind the final semantic state and step in W4"
+            )
+        installed_lineage: tuple[AuditCheckpointIdentity, ...]
+        if installed:
+            if (
+                self.reference.generation != self.candidate.generation + 1
+                or self.reference.global_step != self.candidate.global_step + 1
+            ):
+                raise AuditSchemaError(
+                    "rename recovery reference must be the next W4 generation and step"
+                )
+            installed_lineage = (
+                self.genesis,
+                self.candidate,
+                self.reference,
+                self.reshard,
+                self.final,
+            )
+        else:
+            if self.reference != self.candidate:
+                raise AuditSchemaError(
+                    "file-fsync recovery reference must exactly equal the candidate"
+                )
+            installed_lineage = (self.genesis, self.candidate, self.reshard, self.final)
         if len({item.commit_sha256 for item in installed_lineage}) != len(installed_lineage):
             raise AuditSchemaError("distinct checkpoint stages must have distinct commit digests")
         if len({item.manifest_sha256 for item in installed_lineage}) != len(installed_lineage):
@@ -1215,21 +1318,42 @@ def verify_audit_evaluation_binding(
         raise AuditSchemaError("adjacent evaluation evidence does not match the audit summary")
 
     expected = audit.body
-    recovered_binding = (
-        recovered.run_id,
-        recovered.config_sha256,
-        recovered.dataset_sha256,
-        recovered.model_schema_sha256,
-        recovered.source_generation,
-        recovered.source_commit_sha256,
-        recovered.source_manifest_sha256,
-        recovered.global_step,
-        recovered.model_state_sha256,
-        recovered.optimizer_state_sha256,
-        recovered.training_state_sha256,
-        recovered.logical_state_sha256,
+
+    def evidence_binding(value: EvaluationEvidence) -> tuple[object, ...]:
+        return (
+            value.run_id,
+            value.config_sha256,
+            value.dataset_sha256,
+            value.model_schema_sha256,
+            value.source_generation,
+            value.source_commit_sha256,
+            value.source_manifest_sha256,
+            value.global_step,
+            value.model_state_sha256,
+            value.optimizer_state_sha256,
+            value.training_state_sha256,
+            value.logical_state_sha256,
+        )
+
+    reference_binding = (
+        expected.inputs.run_id,
+        expected.inputs.configuration_sha256,
+        expected.inputs.dataset_sha256,
+        expected.inputs.model_schema_sha256,
+        expected.checkpoints.reference.generation,
+        expected.checkpoints.reference.commit_sha256,
+        expected.checkpoints.reference.manifest_sha256,
+        expected.checkpoints.reference.global_step,
+        expected.states.final_w3.model_state_sha256,
+        expected.states.final_w3.optimizer_state_sha256,
+        expected.states.final_w3.training_state_sha256,
+        expected.states.final_w3.logical_state_sha256,
     )
-    audit_binding = (
+    if evidence_binding(reference) != reference_binding:
+        raise AuditSchemaError(
+            "reference evaluation evidence is not bound to the W4 reference checkpoint"
+        )
+    recovered_binding = (
         expected.inputs.run_id,
         expected.inputs.configuration_sha256,
         expected.inputs.dataset_sha256,
@@ -1243,7 +1367,7 @@ def verify_audit_evaluation_binding(
         expected.states.final_w3.training_state_sha256,
         expected.states.final_w3.logical_state_sha256,
     )
-    if recovered_binding != audit_binding:
+    if evidence_binding(recovered) != recovered_binding:
         raise AuditSchemaError("recovered evaluation evidence is not bound to the final checkpoint")
     return summary
 
@@ -1584,6 +1708,20 @@ def _body_document(value: KillerDemoAuditBody) -> dict[str, JSONValue]:
                 "stderr_complete": value.processes.publisher.stderr_complete,
                 "target_control_closed": value.processes.publisher.target_control_closed,
             },
+            "recovery": {
+                "pid": value.processes.recovery.pid,
+                "returncode": value.processes.recovery.returncode,
+                "reaped": value.processes.recovery.reaped,
+                "evidence_sha256": value.processes.recovery.evidence_sha256,
+                "evidence_bytes_seen": value.processes.recovery.evidence_bytes_seen,
+                "evidence_truncated": value.processes.recovery.evidence_truncated,
+                "evidence_complete": value.processes.recovery.evidence_complete,
+                "stderr_sha256": value.processes.recovery.stderr_sha256,
+                "stderr_bytes_seen": value.processes.recovery.stderr_bytes_seen,
+                "stderr_truncated": value.processes.recovery.stderr_truncated,
+                "stderr_complete": value.processes.recovery.stderr_complete,
+                "output_closed": value.processes.recovery.output_closed,
+            },
             "workers": [
                 {
                     "group": worker.group.value,
@@ -1608,6 +1746,7 @@ def _body_document(value: KillerDemoAuditBody) -> dict[str, JSONValue]:
         "checkpoints": {
             "genesis": _checkpoint_document(value.checkpoints.genesis),
             "candidate": _checkpoint_document(value.checkpoints.candidate),
+            "reference": _checkpoint_document(value.checkpoints.reference),
             "candidate_installed": value.checkpoints.candidate_installed,
             "selected": _checkpoint_document(value.checkpoints.selected),
             "recovery_source": value.checkpoints.recovery_source,
@@ -1809,6 +1948,11 @@ def _body_from_document(value: object) -> KillerDemoAuditBody:
         name="processes.publisher",
         fields=_PUBLISHER_FIELDS,
     )
+    recovery = _closed_mapping(
+        processes["recovery"],
+        name="processes.recovery",
+        fields=_RECOVERY_FIELDS,
+    )
     raw_workers = processes["workers"]
     if type(raw_workers) is not list:
         raise AuditSchemaError("processes.workers must be an array")
@@ -2009,6 +2153,55 @@ def _body_from_document(value: object) -> KillerDemoAuditBody:
                     name="processes.publisher.target_control_closed",
                 ),
             ),
+            recovery=AuditRecoveryExit(
+                pid=_plain_integer(recovery["pid"], name="processes.recovery.pid"),
+                evidence_sha256=_digest(
+                    recovery["evidence_sha256"],
+                    name="processes.recovery.evidence_sha256",
+                ),
+                evidence_bytes_seen=_plain_integer(
+                    recovery["evidence_bytes_seen"],
+                    name="processes.recovery.evidence_bytes_seen",
+                    minimum=1,
+                ),
+                stderr_sha256=_digest(
+                    recovery["stderr_sha256"],
+                    name="processes.recovery.stderr_sha256",
+                ),
+                returncode=_plain_integer(
+                    recovery["returncode"],
+                    name="processes.recovery.returncode",
+                    minimum=-AUDIT_MAX_INTEGER,
+                ),
+                reaped=_exact_boolean(
+                    recovery["reaped"],
+                    name="processes.recovery.reaped",
+                ),
+                evidence_truncated=_exact_boolean(
+                    recovery["evidence_truncated"],
+                    name="processes.recovery.evidence_truncated",
+                ),
+                evidence_complete=_exact_boolean(
+                    recovery["evidence_complete"],
+                    name="processes.recovery.evidence_complete",
+                ),
+                stderr_bytes_seen=_plain_integer(
+                    recovery["stderr_bytes_seen"],
+                    name="processes.recovery.stderr_bytes_seen",
+                ),
+                stderr_truncated=_exact_boolean(
+                    recovery["stderr_truncated"],
+                    name="processes.recovery.stderr_truncated",
+                ),
+                stderr_complete=_exact_boolean(
+                    recovery["stderr_complete"],
+                    name="processes.recovery.stderr_complete",
+                ),
+                output_closed=_exact_boolean(
+                    recovery["output_closed"],
+                    name="processes.recovery.output_closed",
+                ),
+            ),
             workers=tuple(workers),
         ),
         checkpoints=AuditCheckpointEvidence(
@@ -2016,6 +2209,10 @@ def _body_from_document(value: object) -> KillerDemoAuditBody:
             candidate=_checkpoint_from_document(
                 checkpoints["candidate"],
                 name="checkpoints.candidate",
+            ),
+            reference=_checkpoint_from_document(
+                checkpoints["reference"],
+                name="checkpoints.reference",
             ),
             candidate_installed=_exact_boolean(
                 checkpoints["candidate_installed"],
@@ -2524,6 +2721,7 @@ __all__ = [
     "AuditProcessEvidence",
     "AuditPublicationUncertainError",
     "AuditPublisherExit",
+    "AuditRecoveryExit",
     "AuditResources",
     "AuditResult",
     "AuditSchemaError",

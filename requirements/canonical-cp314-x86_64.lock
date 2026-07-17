@@ -1,0 +1,9 @@
+# Exact CPython 3.14.4 / Linux x86_64 wheel closure for the canonical evidence lane.
+# Resolved on 2026-07-17 from the verified torch 2.13.0+cpu wheel metadata.
+# The included dependency lock is downloaded only from PyPI; torch is downloaded
+# separately from the official PyTorch CPU index and this complete lock is then
+# resolved and installed offline.
+
+-r canonical-cp314-x86_64-dependencies.lock
+torch==2.13.0+cpu \
+    --hash=sha256:d20fa53ee744502fa4c69818a720b05ca0d37abd055d4f6e66cae155114bc691

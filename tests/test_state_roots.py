@@ -26,6 +26,7 @@ from shardlift.state_roots import (
     optimizer_state_root,
     owner_state_root,
     training_state_root_from_payloads,
+    training_state_root_from_roots,
     validate_f32le_payload,
 )
 
@@ -212,6 +213,7 @@ def test_historical_28_chunk_repeated_value_goldens_are_frozen() -> None:
         )
         == TRAINING_ROOT
     )
+    assert training_state_root_from_roots(MODEL_ROOT, OPTIMIZER_ROOT, registry) == TRAINING_ROOT
     ownership = balanced_ownership(len(registry.chunks), 4)
     assert (
         tuple(

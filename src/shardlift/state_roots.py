@@ -369,6 +369,19 @@ def _combine_training_roots(
     return digest.hexdigest()
 
 
+def training_state_root_from_roots(
+    model_root: str,
+    optimizer_root: str,
+    registry: StateRootRegistry,
+) -> str:
+    """Bind already-verified model and optimizer roots to one training identity."""
+    if type(registry) is not StateRootRegistry:
+        raise TensorRuntimeError("registry must be StateRootRegistry")
+    validated_model = _require_digest("model_root", model_root)
+    validated_optimizer = _require_digest("optimizer_root", optimizer_root)
+    return _combine_training_roots(validated_model, validated_optimizer, registry)
+
+
 def training_state_root_from_payloads(
     model_chunks: Sequence[ChunkPayload],
     states: Sequence[TensorAdamWChunkState],
@@ -447,5 +460,6 @@ __all__ = [
     "optimizer_state_root",
     "owner_state_root",
     "training_state_root_from_payloads",
+    "training_state_root_from_roots",
     "validate_f32le_payload",
 ]

@@ -142,6 +142,19 @@ class DistributedStepResult:
     channel_bytes: tuple[ChannelByteDelta, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedStepCandidate:
+    """Authoritative target state staged before the first commit frame is attempted."""
+
+    global_step: int
+    next_cursor: LedgerCursor
+    states: tuple[TensorAdamWChunkState, ...]
+    model_root: str
+    optimizer_root: str
+    training_root: str
+    logical_root: str
+
+
 @dataclass(slots=True)
 class _MutableCounts:
     step_plans: int = 0
@@ -418,12 +431,15 @@ def _run_distributed_step(
     committed_model_chunks: Sequence[ChunkPayload],
     global_step: int,
     timeout_seconds: float | None,
+    on_prepared: Callable[[PreparedStepCandidate], None] | None,
     on_commit: Callable[[DistributedStepResult], None] | None,
     step_fault_emitter: StepFaultEmitter | None = None,
 ) -> DistributedStepResult:
     timeout = _timeout(timeout_seconds)
     if on_commit is not None and not callable(on_commit):
         raise DistributedStepError("on_commit must be callable or None")
+    if on_prepared is not None and not callable(on_prepared):
+        raise DistributedStepError("on_prepared must be callable or None")
     fault_emitter = _step_fault_emitter(step_fault_emitter)
     plan, _, _, committed_model_root = _validate_committed(
         world_size=world_size,
@@ -642,6 +658,22 @@ def _run_distributed_step(
         model_root=model_root,
         optimizer_root=optimizer_root,
     )
+    prepared_candidate = PreparedStepCandidate(
+        global_step=target_step,
+        next_cursor=plan.next_cursor,
+        states=states,
+        model_root=model_root,
+        optimizer_root=optimizer_root,
+        training_root=training_root,
+        logical_root=logical_root,
+    )
+    if on_prepared is not None:
+        try:
+            on_prepared(prepared_candidate)
+        except BaseException as error:
+            raise DistributedStepError(
+                "prepared step callback failed before the first commit frame"
+            ) from error
     commit = ControlMessage(
         ControlKind.STEP_COMMIT,
         {
@@ -688,14 +720,14 @@ def _run_distributed_step(
             "worker session and reload all ranks from the authoritative prior state"
         ) from error
     committed_result = DistributedStepResult(
-        global_step=target_step,
-        next_cursor=plan.next_cursor,
-        states=states,
+        global_step=prepared_candidate.global_step,
+        next_cursor=prepared_candidate.next_cursor,
+        states=prepared_candidate.states,
         model_chunks=model_chunks,
-        model_root=model_root,
-        optimizer_root=optimizer_root,
-        training_root=training_root,
-        logical_root=logical_root,
+        model_root=prepared_candidate.model_root,
+        optimizer_root=prepared_candidate.optimizer_root,
+        training_root=prepared_candidate.training_root,
+        logical_root=prepared_candidate.logical_root,
         events=counts.freeze(),
         channel_bytes=tuple(ChannelByteDelta(rank, None, None) for rank in range(world_size)),
     )
@@ -725,6 +757,7 @@ def run_distributed_step(
     committed_model_chunks: Sequence[ChunkPayload],
     global_step: int,
     timeout_seconds: float | None = None,
+    on_prepared: Callable[[PreparedStepCandidate], None] | None = None,
     on_commit: Callable[[DistributedStepResult], None] | None = None,
     step_fault_emitter: StepFaultEmitter | None = None,
 ) -> DistributedStepResult:
@@ -757,6 +790,7 @@ def run_distributed_step(
             committed_model_chunks=committed_model_chunks,
             global_step=global_step,
             timeout_seconds=timeout_seconds,
+            on_prepared=on_prepared,
             on_commit=on_commit,
             step_fault_emitter=step_fault_emitter,
         )
@@ -775,6 +809,7 @@ __all__ = [
     "DistributedCommitUncertainError",
     "DistributedStepError",
     "DistributedStepResult",
+    "PreparedStepCandidate",
     "StepEventCounts",
     "run_distributed_step",
 ]

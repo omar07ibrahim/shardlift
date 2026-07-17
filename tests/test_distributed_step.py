@@ -16,6 +16,7 @@ from shardlift.distributed_step import (
     DistributedCommitUncertainError,
     DistributedStepError,
     DistributedStepResult,
+    PreparedStepCandidate,
     run_distributed_step,
 )
 from shardlift.ledger import DataLedger, LedgerCursor
@@ -666,6 +667,58 @@ def test_commit_is_a_broadcast_then_all_ack_barrier() -> None:
         }
 
 
+def test_prepared_candidate_is_complete_and_precedes_every_commit_frame() -> None:
+    scenario = build_scenario()
+    observed: list[PreparedStepCandidate] = []
+
+    def record_prepared(candidate: PreparedStepCandidate) -> None:
+        assert not any(
+            event[2] in (MessageType.STEP_COMMIT, MessageType.STEP_COMMIT_ACK)
+            for event in scenario.events
+        )
+        step_ready = [
+            event
+            for event in scenario.events
+            if event[0] == "recv_control" and event[2] is MessageType.STEP_READY
+        ]
+        assert [event[1] for event in step_ready] == list(range(WORLD_SIZE))
+        observed.append(candidate)
+
+    result = run_scenario(scenario, on_prepared=record_prepared)
+
+    assert len(observed) == 1
+    candidate = observed[0]
+    assert candidate.global_step == result.global_step == 1
+    assert candidate.next_cursor == result.next_cursor
+    assert candidate.states == result.states == scenario.pending_states
+    assert candidate.model_root == result.model_root == scenario.expected_model_root
+    assert candidate.optimizer_root == result.optimizer_root == scenario.expected_optimizer_root
+    assert candidate.training_root == result.training_root == scenario.expected_training_root
+    assert candidate.logical_root == result.logical_root == scenario.expected_logical_root
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt, SystemExit])
+def test_prepared_callback_failure_is_precommit_and_closes_every_channel(
+    error_type: type[BaseException],
+) -> None:
+    scenario = build_scenario()
+    observed: list[PreparedStepCandidate] = []
+
+    def fail(candidate: PreparedStepCandidate) -> None:
+        observed.append(candidate)
+        raise error_type("injected prepared callback failure")
+
+    with pytest.raises(DistributedStepError, match="before the first commit frame") as failure:
+        run_scenario(scenario, on_prepared=fail)
+
+    assert not isinstance(failure.value, DistributedCommitUncertainError)
+    assert isinstance(failure.value.__cause__, error_type)
+    assert len(observed) == 1
+    assert observed[0].logical_root == scenario.expected_logical_root
+    assert not any(event[2] is MessageType.STEP_COMMIT for event in scenario.events)
+    assert all(channel.closed for channel in scenario.channels)
+
+
 def test_coordinator_fault_events_have_exact_order_and_strict_ack_subsets() -> None:
     scenario = build_scenario()
     observed: list[tuple[StepFaultEvent, tuple[Event, ...]]] = []
@@ -1072,6 +1125,7 @@ def test_commit_callback_base_exception_cannot_reverse_committed_result(
         ({"timeout_seconds": 0.0}, "timeout_seconds"),
         ({"timeout_seconds": True}, "timeout_seconds"),
         ({"on_commit": "not-callable"}, "on_commit"),
+        ({"on_prepared": "not-callable"}, "on_prepared"),
         ({"global_step": -1}, "global_step"),
         ({"world_size": 0}, "world_size"),
         ({"world_size": 3}, "one entry per rank"),

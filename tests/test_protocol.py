@@ -44,13 +44,17 @@ def envelope(
     )
 
 
-def frame(*, sequence: int = 0, payload: bytes = b"gradient") -> Frame:
+def frame(*, sequence: int = 0, payload: bytes = b"gradient", step: int = 19) -> Frame:
     return Frame(
         message_type=MessageType.GRADIENT_CHUNK,
         sequence=sequence,
-        envelope=envelope(),
+        envelope=envelope(step=step),
         payload=payload,
     )
+
+
+def encoded_metadata(value: Frame) -> bytes:
+    return encode_canonical_json(value.envelope.document_for(value.payload))
 
 
 def test_new_runtime_message_ids_append_without_renumbering_v1() -> None:
@@ -346,6 +350,55 @@ def test_payload_and_metadata_limits_are_enforced_by_encoder() -> None:
         encode_frame(frame(), total_limits)
 
 
+def test_metadata_budget_accepts_exact_cap_and_rejects_cap_plus_one() -> None:
+    exact = frame(payload=b"x" * 32, step=9)
+    cap_plus_one = frame(payload=b"x" * 32, step=10)
+    metadata_cap = len(encoded_metadata(exact))
+    assert len(encoded_metadata(cap_plus_one)) == metadata_cap + 1
+    limits = FrameLimits(max_metadata_bytes=metadata_cap)
+
+    encoded = encode_frame(exact, limits)
+    assert FrameDecoder(limits=limits).feed(encoded) == (exact,)
+
+    with pytest.raises(FrameLimitError, match="metadata exceeds"):
+        encode_frame(cap_plus_one, limits)
+    with pytest.raises(FrameLimitError, match="declared metadata"):
+        FrameDecoder(limits=limits).feed(encode_frame(cap_plus_one))
+
+
+def test_payload_budget_accepts_exact_cap_and_rejects_cap_plus_one() -> None:
+    payload_cap = 32
+    exact = frame(payload=b"x" * payload_cap)
+    cap_plus_one = frame(payload=b"x" * (payload_cap + 1))
+    limits = FrameLimits(max_payload_bytes=payload_cap)
+
+    encoded = encode_frame(exact, limits)
+    assert FrameDecoder(limits=limits).feed(encoded) == (exact,)
+
+    with pytest.raises(FrameLimitError, match="payload exceeds"):
+        encode_frame(cap_plus_one, limits)
+    with pytest.raises(FrameLimitError, match="declared payload"):
+        FrameDecoder(limits=limits).feed(encode_frame(cap_plus_one))
+
+
+def test_frame_budget_accepts_exact_cap_and_rejects_cap_plus_one() -> None:
+    exact = frame(payload=b"x" * 32)
+    cap_plus_one = frame(payload=b"x" * 33)
+    exact_encoded = encode_frame(exact)
+    cap_plus_one_encoded = encode_frame(cap_plus_one)
+    frame_cap = len(exact_encoded)
+    assert len(cap_plus_one_encoded) == frame_cap + 1
+    limits = FrameLimits(max_frame_bytes=frame_cap)
+
+    assert encode_frame(exact, limits) == exact_encoded
+    assert FrameDecoder(limits=limits).feed(exact_encoded) == (exact,)
+
+    with pytest.raises(FrameLimitError, match="frame exceeds"):
+        encode_frame(cap_plus_one, limits)
+    with pytest.raises(FrameLimitError, match="declared frame"):
+        FrameDecoder(limits=limits).feed(cap_plus_one_encoded)
+
+
 def test_declared_cap_plus_one_is_rejected_from_header() -> None:
     encoded = bytearray(encode_frame(frame()))
     # payload_length starts after magic/version/type/flags/metadata_length.
@@ -356,29 +409,42 @@ def test_declared_cap_plus_one_is_rejected_from_header() -> None:
         decoder.feed(bytes(encoded[:HEADER_BYTES]))
 
 
-def test_buffer_and_session_budgets_fail_closed() -> None:
+def test_buffer_budget_accepts_exact_cap_and_rejects_cap_plus_one() -> None:
+    value = frame(payload=b"buffer-boundary")
+    encoded = encode_frame(value)
+    buffer_cap = len(encoded)
     limits = FrameLimits(
-        max_frame_bytes=64,
-        max_metadata_bytes=16,
-        max_payload_bytes=16,
-        max_buffer_bytes=64,
-        max_session_bytes=64,
-        max_frames=1,
+        max_frame_bytes=buffer_cap,
+        max_buffer_bytes=buffer_cap,
+        max_session_bytes=buffer_cap + 1,
+    )
+
+    accepted = FrameDecoder(limits=limits)
+    assert accepted.feed(encoded) == (value,)
+    assert accepted.buffered_bytes == 0
+
+    rejected = FrameDecoder(limits=limits)
+    with pytest.raises(FrameLimitError, match="buffer"):
+        rejected.feed(encoded + b"x")
+    assert rejected.session_bytes == 0
+
+
+def test_session_budget_accepts_exact_cap_and_rejects_cap_plus_one() -> None:
+    value = frame(payload=b"session-boundary")
+    encoded = encode_frame(value)
+    session_cap = len(encoded)
+    limits = FrameLimits(
+        max_frame_bytes=session_cap,
+        max_buffer_bytes=session_cap,
+        max_session_bytes=session_cap,
     )
     decoder = FrameDecoder(limits=limits)
-    with pytest.raises(FrameLimitError, match="session"):
-        decoder.feed(b"x" * 65)
 
-    buffer_limits = FrameLimits(
-        max_frame_bytes=64,
-        max_metadata_bytes=16,
-        max_payload_bytes=16,
-        max_buffer_bytes=64,
-        max_session_bytes=128,
-        max_frames=1,
-    )
-    with pytest.raises(FrameLimitError, match="buffer"):
-        FrameDecoder(limits=buffer_limits).feed(b"x" * 65)
+    assert decoder.feed(encoded) == (value,)
+    assert decoder.session_bytes == session_cap
+    with pytest.raises(FrameLimitError, match="session"):
+        decoder.feed(b"x")
+    assert decoder.session_bytes == session_cap
 
 
 def test_decoder_rejects_invalid_initial_sequence_and_fragment_type() -> None:
@@ -388,13 +454,19 @@ def test_decoder_rejects_invalid_initial_sequence_and_fragment_type() -> None:
         FrameDecoder().feed(bytearray())  # type: ignore[arg-type]
 
 
-def test_frame_count_budget_rejects_second_frame() -> None:
-    limits = FrameLimits(max_frames=1)
+def test_frame_count_budget_accepts_exact_cap_and_rejects_cap_plus_one() -> None:
+    frame_cap = 3
+    limits = FrameLimits(max_frames=frame_cap)
     decoder = FrameDecoder(limits=limits)
-    assert decoder.feed(encode_frame(frame(sequence=0))) == (frame(sequence=0),)
+    accepted = tuple(frame(sequence=sequence) for sequence in range(frame_cap))
+
+    for value in accepted:
+        assert decoder.feed(encode_frame(value)) == (value,)
+    assert decoder.frames_seen == frame_cap
 
     with pytest.raises(FrameLimitError, match="max_frames"):
-        decoder.feed(encode_frame(frame(sequence=1)))
+        decoder.feed(encode_frame(frame(sequence=frame_cap)))
+    assert decoder.frames_seen == frame_cap
 
 
 @pytest.mark.parametrize(

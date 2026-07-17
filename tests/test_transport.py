@@ -998,33 +998,52 @@ def test_receive_timeout_disconnect_and_truncation_are_distinct() -> None:
         receiver.close()
 
 
-def test_raw_send_and_receive_session_caps_fail_before_overrun() -> None:
-    value = _frame(payload=b"bounded")
-    encoded = encode_frame(value)
-    send_limits = TransportLimits(max_send_bytes=len(encoded) - 1)
-    with _transport_pair(left_limits=send_limits) as (sender, _):
-        with pytest.raises(TransportLimitError, match="max_send_bytes"):
-            sender.send_frame(value)
-        assert sender.sent_frame_bytes == 0
+def test_send_session_budget_accepts_exact_cap_and_rejects_cap_plus_one() -> None:
+    values = (_frame(sequence=0, payload=b"bounded"), _frame(sequence=1, payload=b"bounded"))
+    encoded_lengths = tuple(len(encode_frame(value)) for value in values)
+    send_cap = sum(encoded_lengths)
 
-    pid, uid, gid = _identity()
-    raw_sender, receiving_socket = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-    receive_limits = TransportLimits(max_receive_bytes=len(encoded) - 1)
-    receiver = UnixFrameTransport.from_connected_socket(
-        receiving_socket,
-        expected_peer_pid=pid,
-        expected_peer_uid=uid,
-        expected_peer_gid=gid,
-        limits=receive_limits,
-    )
-    raw_sender.sendall(encoded)
-    try:
+    with _transport_pair(left_limits=TransportLimits(max_send_bytes=send_cap)) as (
+        sender,
+        receiver,
+    ):
+        for value in values:
+            sender.send_frame(value)
+        assert sender.sent_frame_bytes == send_cap
+        assert tuple(receiver.recv_frame() for _ in values) == values
+
+    cap_plus_one_limits = TransportLimits(max_send_bytes=send_cap - 1)
+    assert sum(encoded_lengths) == cap_plus_one_limits.max_send_bytes + 1
+    with _transport_pair(left_limits=cap_plus_one_limits) as (sender, _):
+        sender.send_frame(values[0])
+        with pytest.raises(TransportLimitError, match="max_send_bytes"):
+            sender.send_frame(values[1])
+        assert sender.sent_frame_bytes == encoded_lengths[0]
+
+
+def test_receive_session_budget_accepts_exact_cap_and_rejects_cap_plus_one() -> None:
+    values = (_frame(sequence=0, payload=b"bounded"), _frame(sequence=1, payload=b"bounded"))
+    encoded_lengths = tuple(len(encode_frame(value)) for value in values)
+    receive_cap = sum(encoded_lengths)
+
+    with _transport_pair(right_limits=TransportLimits(max_receive_bytes=receive_cap)) as (
+        sender,
+        receiver,
+    ):
+        for value in values:
+            sender.send_frame(value)
+        assert tuple(receiver.recv_frame() for _ in values) == values
+        assert receiver.received_frame_bytes == receive_cap
+
+    cap_plus_one_limits = TransportLimits(max_receive_bytes=receive_cap - 1)
+    assert sum(encoded_lengths) == cap_plus_one_limits.max_receive_bytes + 1
+    with _transport_pair(right_limits=cap_plus_one_limits) as (sender, receiver):
+        for value in values:
+            sender.send_frame(value)
+        assert receiver.recv_frame() == values[0]
         with pytest.raises(TransportLimitError, match="max_receive_bytes"):
             receiver.recv_frame(timeout_seconds=1.0)
-        assert receiver.received_frame_bytes == len(encoded) - 1
-    finally:
-        receiver.close()
-        raw_sender.close()
+        assert receiver.received_frame_bytes == cap_plus_one_limits.max_receive_bytes
 
 
 def test_send_all_honors_backpressure_deadline_and_counts_partial_bytes() -> None:

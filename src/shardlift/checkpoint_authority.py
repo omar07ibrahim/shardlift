@@ -1,11 +1,11 @@
 """Torch-free checkpoint authority selection over locally decoded schema records.
 
-This module is the semantic boundary between untrusted checkpoint records and a
-future filesystem store.  It binds manifests to caller-owned expectations and
-raw objects, proves the complete supplied commit chain, applies rollback
-anchors, and only then classifies the rebuildable ``LATEST`` pointer.  Strict
-pathname, metadata, and locator-digest provenance remain the future store
-adapter's responsibility.
+This module is the semantic boundary between untrusted checkpoint records and
+the filesystem store.  It binds manifests to caller-owned expectations and raw
+objects, proves the complete supplied commit chain, applies rollback anchors,
+and only then classifies the rebuildable ``LATEST`` pointer.  Strict pathname,
+metadata, and locator-digest provenance remain the store adapter's
+responsibility.
 
 The v0.1 API intentionally consumes already-materialized candidates and retains
 their proof objects in the selected chain.  A filesystem recovery layer must not
@@ -41,7 +41,7 @@ from shardlift.checkpoint_schema import (
 )
 from shardlift.ledger import DataLedger, LedgerCursor
 from shardlift.model_spec import ModelSpec
-from shardlift.runtime_policy import FROZEN_RUNTIME_POLICY, RuntimePolicy
+from shardlift.runtime_policy import RuntimePolicy
 
 MAX_AUTHORITY_GENERATIONS: Final = 65_536
 
@@ -52,6 +52,7 @@ _SELECTED_AUTHORITY_SEAL: Final = object()
 _EMPTY_AUTHORITY_SEAL: Final = object()
 _MISSING_CHECKPOINT_SEAL: Final = object()
 _VERIFIED_HEAD_SEAL: Final = object()
+_RECOVERY_INPUT_SNAPSHOT_SEAL: Final = object()
 
 
 class CheckpointAuthorityError(ValueError):
@@ -193,7 +194,7 @@ class CheckpointExpectations:
     ledger: DataLedger
     model_spec: ModelSpec = field(default_factory=ModelSpec)
     optimizer: AdamWHyperparameters = field(default_factory=AdamWHyperparameters)
-    runtime_policy: RuntimePolicy = FROZEN_RUNTIME_POLICY
+    runtime_policy: RuntimePolicy = field(default_factory=RuntimePolicy)
     _ledger_identity: _LedgerSnapshot = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -228,8 +229,14 @@ def _validate_expectation_fields(value: CheckpointExpectations) -> None:
         raise CheckpointExpectationError(
             "optimizer must be the exact default v0.1 AdamW configuration"
         )
-    if type(runtime_policy) is not RuntimePolicy or runtime_policy != FROZEN_RUNTIME_POLICY:
-        raise CheckpointExpectationError("runtime_policy must be FROZEN_RUNTIME_POLICY")
+    if type(runtime_policy) is not RuntimePolicy:
+        raise CheckpointExpectationError("runtime_policy must be an exact RuntimePolicy")
+    try:
+        RuntimePolicy.__post_init__(runtime_policy)
+    except (AttributeError, TypeError, ValueError) as error:
+        raise CheckpointExpectationError(
+            "runtime_policy must match the frozen v0.1 policy"
+        ) from error
     if type(ledger) is not DataLedger:
         raise CheckpointExpectationError("ledger must be an exact DataLedger")
     try:
@@ -256,22 +263,78 @@ def _validate_expectations(value: CheckpointExpectations) -> None:
 
 def _expectations_identity(value: CheckpointExpectations) -> tuple[object, ...]:
     _validate_expectations(value)
+    ledger_identity = value._ledger_identity
     return (
         value.run_id,
         value.config_sha256,
         value.dataset_sha256,
         value.model_spec.sha256,
         tuple(sorted(value.optimizer.canonical_digest_input().items())),
-        value._ledger_identity,
+        (
+            value.runtime_policy.profile,
+            value.runtime_policy.deterministic_algorithms,
+            value.runtime_policy.deterministic_warn_only,
+            value.runtime_policy.intra_op_threads,
+            value.runtime_policy.inter_op_threads,
+            value.runtime_policy.mkldnn_deterministic,
+            value.runtime_policy.cpu_rng_state,
+            value.runtime_policy.metric_accumulators,
+        ),
+        ledger_identity.sample_ids,
+        ledger_identity.run_seed,
+        ledger_identity.config_sha256,
+        ledger_identity.dataset_sha256,
+        ledger_identity.ledger_sha256,
+        ledger_identity.sample_ids_sha256,
+        ledger_identity.initial_envelope,
     )
+
+
+def _snapshot_expectations(value: CheckpointExpectations) -> CheckpointExpectations:
+    """Rebuild trusted inputs while detecting source changes across the copy."""
+    before = _expectations_identity(value)
+    source_ledger = value.ledger
+    ledger_identity = _ledger_fingerprint(source_ledger)
+    try:
+        rebuilt_ledger = DataLedger(
+            ledger_identity.sample_ids,
+            run_seed=ledger_identity.run_seed,
+            config_sha256=ledger_identity.config_sha256,
+            dataset_sha256=ledger_identity.dataset_sha256,
+        )
+        snapshot = CheckpointExpectations(
+            run_id=value.run_id,
+            config_sha256=value.config_sha256,
+            dataset_sha256=value.dataset_sha256,
+            ledger=rebuilt_ledger,
+            model_spec=ModelSpec(),
+            optimizer=AdamWHyperparameters(),
+            runtime_policy=RuntimePolicy(),
+        )
+    except (AttributeError, TypeError, ValueError) as error:
+        raise CheckpointExpectationError(
+            "expectations changed while their independent snapshot was built"
+        ) from error
+    try:
+        after = _expectations_identity(value)
+        snapshot_identity = _expectations_identity(snapshot)
+    except (AttributeError, TypeError, ValueError) as error:
+        raise CheckpointExpectationError(
+            "expectations changed while their independent snapshot was built"
+        ) from error
+    if value.ledger is not source_ledger or after != before or snapshot_identity != before:
+        raise CheckpointExpectationError(
+            "expectations changed while their independent snapshot was built"
+        )
+    return snapshot
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CheckpointCandidate:
     """Neutral pre-store-adapter evidence for one commit and resolved dependencies.
 
-    This bundle does not prove installed pathname or locator provenance.  A future
-    filesystem adapter must validate strict names, metadata, canonical bytes, and
+    This bundle does not prove installed pathname or locator provenance.  The
+    filesystem adapter validates strict names, metadata, canonical bytes, and
     locator digests before supplying candidates to authority selection.
     """
 
@@ -327,13 +390,96 @@ def _validate_anchors(value: RollbackAnchors) -> None:
 
 def _snapshot_anchors(value: RollbackAnchors) -> RollbackAnchors:
     _validate_anchors(value)
-    return RollbackAnchors(
+    before = (
+        getattr(value, "minimum_generation", None),
+        getattr(value, "required_ancestor_commit_sha256", None),
+    )
+    snapshot = RollbackAnchors(
         minimum_generation=cast(int | None, getattr(value, "minimum_generation", None)),
         required_ancestor_commit_sha256=cast(
             str | None,
             getattr(value, "required_ancestor_commit_sha256", None),
         ),
     )
+    _validate_anchors(value)
+    after = (
+        getattr(value, "minimum_generation", None),
+        getattr(value, "required_ancestor_commit_sha256", None),
+    )
+    if (
+        after != before
+        or (
+            snapshot.minimum_generation,
+            snapshot.required_ancestor_commit_sha256,
+        )
+        != before
+    ):
+        raise CheckpointExpectationError("rollback anchors changed while being snapshotted")
+    return snapshot
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class RecoveryInputSnapshot:
+    """Factory-owned independent trusted inputs for one recovery operation."""
+
+    expectations: CheckpointExpectations
+    anchors: RollbackAnchors
+    _seal: object = field(repr=False, compare=False)
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        raise TypeError(
+            "RecoveryInputSnapshot values are created only by validate_recovery_inputs()"
+        )
+
+
+def _new_recovery_input_snapshot(
+    expectations: CheckpointExpectations,
+    anchors: RollbackAnchors,
+) -> RecoveryInputSnapshot:
+    result = object.__new__(RecoveryInputSnapshot)
+    object.__setattr__(result, "expectations", expectations)
+    object.__setattr__(result, "anchors", anchors)
+    object.__setattr__(result, "_seal", _RECOVERY_INPUT_SNAPSHOT_SEAL)
+    return result
+
+
+def _validate_recovery_input_snapshot(value: RecoveryInputSnapshot) -> None:
+    if type(value) is not RecoveryInputSnapshot or getattr(value, "_seal", None) is not (
+        _RECOVERY_INPUT_SNAPSHOT_SEAL
+    ):
+        raise CheckpointExpectationError("recovery inputs are not factory-snapshotted")
+    expectations = getattr(value, "expectations", None)
+    anchors = getattr(value, "anchors", None)
+    if type(expectations) is not CheckpointExpectations:
+        raise CheckpointExpectationError("recovery expectations snapshot has an invalid type")
+    if type(anchors) is not RollbackAnchors:
+        raise CheckpointExpectationError("recovery anchor snapshot has an invalid type")
+    _validate_expectations(expectations)
+    _validate_anchors(anchors)
+
+
+def validate_recovery_inputs(
+    expectations: CheckpointExpectations,
+    anchors: RollbackAnchors | None = None,
+) -> RecoveryInputSnapshot:
+    """Return factory-owned independent expectations and rollback-anchor snapshots."""
+    source_identity = _expectations_identity(expectations)
+    expectations_snapshot = _snapshot_expectations(expectations)
+    anchors_snapshot = _snapshot_anchors(RollbackAnchors() if anchors is None else anchors)
+    try:
+        final_source_identity = _expectations_identity(expectations)
+        snapshot_identity = _expectations_identity(expectations_snapshot)
+    except (AttributeError, TypeError, ValueError) as error:
+        raise CheckpointExpectationError(
+            "expectations changed while their independent snapshot was built"
+        ) from error
+    if final_source_identity != source_identity or snapshot_identity != source_identity:
+        raise CheckpointExpectationError(
+            "expectations changed while their independent snapshot was built"
+        )
+    result = _new_recovery_input_snapshot(expectations_snapshot, anchors_snapshot)
+    _validate_recovery_input_snapshot(result)
+    return result
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -497,6 +643,32 @@ def verify_manifest(
         object_state=state,
         expectations=expectations,
     )
+
+
+def validate_candidate_manifest(
+    commit: CheckpointCommit,
+    manifest: CheckpointManifest,
+    expectations: CheckpointExpectations,
+) -> None:
+    """Preflight one commit and manifest against trusted inputs without reading objects."""
+    _validate_expectations(expectations)
+    if type(commit) is not CheckpointCommit:
+        raise CheckpointCorruptionError("commit must be an exact CheckpointCommit")
+    try:
+        run_id_matches = hmac.compare_digest(commit.run_id, expectations.run_id)
+    except (AttributeError, TypeError, ValueError) as error:
+        raise CheckpointCorruptionError("candidate commit run ID is malformed") from error
+    if not run_id_matches:
+        raise CheckpointCorruptionError(
+            "candidate commit run ID does not match trusted expectations"
+        )
+    try:
+        validate_commit_manifest_link(commit, manifest)
+    except (AttributeError, TypeError, ValueError) as error:
+        raise CheckpointCorruptionError(
+            "candidate commit does not bind its locally validated manifest"
+        ) from error
+    _validate_manifest_expectations(manifest, expectations)
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -771,18 +943,12 @@ def _prepare_candidates(
                 "candidates must contain only exact CheckpointCandidate values"
             )
         candidate.__post_init__()
+        validate_candidate_manifest(candidate.commit, candidate.manifest, expectations)
         try:
             digest = commit_sha256(candidate.commit)
-            if not hmac.compare_digest(candidate.commit.run_id, expectations.run_id):
-                raise CheckpointCorruptionError(
-                    "candidate commit run ID does not match trusted expectations"
-                )
-            validate_commit_manifest_link(candidate.commit, candidate.manifest)
-        except CheckpointCorruptionError:
-            raise
         except (AttributeError, TypeError, ValueError) as error:
             raise CheckpointCorruptionError(
-                "candidate commit does not bind its locally validated manifest"
+                "candidate commit digest could not be reproduced after preflight"
             ) from error
         preflight.append((candidate, digest))
 
@@ -897,8 +1063,9 @@ def select_authority(
     anchors: RollbackAnchors | None = None,
 ) -> AuthoritySelection:
     """Verify every candidate, prove one chain, then apply conjunctive rollback anchors."""
-    _validate_expectations(expectations)
-    selected_anchors = _snapshot_anchors(RollbackAnchors() if anchors is None else anchors)
+    recovery_inputs = validate_recovery_inputs(expectations, anchors)
+    selected_expectations = recovery_inputs.expectations
+    selected_anchors = recovery_inputs.anchors
     raw_candidates = _snapshot_sequence(candidates, name="candidates")
     if len(raw_candidates) > MAX_AUTHORITY_GENERATIONS:
         raise CheckpointCorruptionError("authority scan exceeds 65,536 supplied generations")
@@ -913,9 +1080,9 @@ def select_authority(
             or selected_anchors.required_ancestor_commit_sha256 is not None
         ):
             raise RollbackDetected("empty checkpoint authority cannot satisfy rollback anchors")
-        return _new_empty_authority(expectations)
+        return _new_empty_authority(selected_expectations)
 
-    prepared = _prepare_candidates(typed_candidates, expectations)
+    prepared = _prepare_candidates(typed_candidates, selected_expectations)
     ordered_prepared = _ordered_prepared_chain(prepared)
     nodes: list[VerifiedCommitNode] = []
     for item in ordered_prepared:
@@ -927,7 +1094,11 @@ def select_authority(
                 parent=parent,
             )
         )
-    authority = _new_selected_authority(tuple(nodes), expectations, selected_anchors)
+    authority = _new_selected_authority(
+        tuple(nodes),
+        selected_expectations,
+        selected_anchors,
+    )
     _validate_selected_authority(authority)
     return authority
 
@@ -1069,6 +1240,7 @@ __all__ = [
     "LatestInput",
     "MissingCheckpoint",
     "PointerStatus",
+    "RecoveryInputSnapshot",
     "RecoveryResult",
     "RollbackAnchors",
     "RollbackDetected",
@@ -1078,6 +1250,8 @@ __all__ = [
     "VerifiedManifest",
     "finalize_recovery",
     "select_authority",
+    "validate_candidate_manifest",
+    "validate_recovery_inputs",
     "verify_commit_node",
     "verify_manifest",
 ]

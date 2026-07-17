@@ -22,6 +22,7 @@ from shardlift.checkpoint_authority import (
     EmptyAuthority,
     MissingCheckpoint,
     PointerStatus,
+    RecoveryInputSnapshot,
     RollbackAnchors,
     RollbackDetected,
     SelectedAuthority,
@@ -30,6 +31,8 @@ from shardlift.checkpoint_authority import (
     VerifiedManifest,
     finalize_recovery,
     select_authority,
+    validate_candidate_manifest,
+    validate_recovery_inputs,
     verify_commit_node,
     verify_manifest,
 )
@@ -583,6 +586,236 @@ def test_selected_authority_retains_an_independent_caller_anchor_snapshot(
     result = finalize_recovery(authority, None)
     assert type(result) is VerifiedCheckpointHead
     assert result.head.generation == 2
+
+
+def test_validate_recovery_inputs_returns_factory_owned_independent_snapshots() -> None:
+    expectations = _expectations()
+    first_default = validate_recovery_inputs(expectations)
+    second_default = validate_recovery_inputs(expectations)
+    assert type(first_default) is RecoveryInputSnapshot
+    assert type(first_default.expectations) is CheckpointExpectations
+    assert type(first_default.anchors) is RollbackAnchors
+    assert first_default.expectations is not expectations
+    assert first_default.expectations.ledger is not expectations.ledger
+    assert first_default.expectations.model_spec is not expectations.model_spec
+    assert first_default.expectations.optimizer is not expectations.optimizer
+    assert first_default.expectations.runtime_policy is not expectations.runtime_policy
+    assert first_default.anchors == RollbackAnchors()
+    assert first_default is not second_default
+    assert first_default.expectations is not second_default.expectations
+    assert first_default.anchors is not second_default.anchors
+    with pytest.raises(TypeError, match="validate_recovery_inputs"):
+        RecoveryInputSnapshot()
+
+    caller_anchors = RollbackAnchors(
+        minimum_generation=2,
+        required_ancestor_commit_sha256="a" * 64,
+    )
+    snapshot = validate_recovery_inputs(expectations, caller_anchors)
+    assert snapshot.anchors == caller_anchors
+    assert snapshot.anchors is not caller_anchors
+
+    object.__setattr__(caller_anchors, "minimum_generation", 3)
+    object.__setattr__(caller_anchors, "required_ancestor_commit_sha256", "b" * 64)
+    object.__setattr__(expectations, "run_id", "f" * 64)
+    object.__setattr__(expectations.ledger, "_sample_ids", tuple(reversed(range(192))))
+    object.__setattr__(expectations.runtime_policy, "intra_op_threads", 99)
+    assert snapshot.anchors.minimum_generation == 2
+    assert snapshot.anchors.required_ancestor_commit_sha256 == "a" * 64
+    assert snapshot.expectations.run_id == RUN_ID
+    assert snapshot.expectations.ledger.ledger_sha256 == _ledger().ledger_sha256
+    assert snapshot.expectations.runtime_policy.intra_op_threads == 1
+
+
+def test_select_authority_proof_is_independent_of_later_caller_mutation() -> None:
+    expectations = _expectations()
+    genesis, first, second = _chain(expectations)
+    authority = select_authority((genesis, first, second), expectations)
+    assert type(authority) is SelectedAuthority
+    assert authority._expectations is not expectations
+    assert authority.head.verified_manifest._expectations is authority._expectations
+
+    object.__setattr__(expectations, "run_id", "f" * 64)
+    object.__setattr__(expectations.ledger, "_ledger_sha256", "e" * 64)
+    object.__setattr__(expectations.runtime_policy, "intra_op_threads", 99)
+
+    result = finalize_recovery(authority, None)
+    assert type(result) is VerifiedCheckpointHead
+    assert result.head.generation == 2
+
+
+def test_validate_recovery_inputs_rejects_source_tamper_during_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expectations = _expectations()
+    original_snapshot_anchors = checkpoint_authority._snapshot_anchors
+
+    def tampering_snapshot(anchors: RollbackAnchors) -> RollbackAnchors:
+        sample_ids = cast(
+            tuple[int, ...],
+            object.__getattribute__(expectations.ledger, "_sample_ids"),
+        )
+        object.__setattr__(expectations.ledger, "_sample_ids", tuple(reversed(sample_ids)))
+        return original_snapshot_anchors(anchors)
+
+    monkeypatch.setattr(checkpoint_authority, "_snapshot_anchors", tampering_snapshot)
+    with pytest.raises(CheckpointExpectationError, match="changed"):
+        validate_recovery_inputs(expectations)
+
+
+def test_validate_recovery_inputs_rejects_a_semantically_different_aba_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expectations = _expectations()
+    original_snapshot_expectations = checkpoint_authority._snapshot_expectations
+
+    def aba_snapshot(value: CheckpointExpectations) -> CheckpointExpectations:
+        original_run_id = value.run_id
+        object.__setattr__(value, "run_id", "f" * 64)
+        try:
+            return original_snapshot_expectations(value)
+        finally:
+            object.__setattr__(value, "run_id", original_run_id)
+
+    monkeypatch.setattr(checkpoint_authority, "_snapshot_expectations", aba_snapshot)
+    with pytest.raises(CheckpointExpectationError, match="changed while"):
+        validate_recovery_inputs(expectations)
+
+
+def test_validate_recovery_inputs_rejects_a_tampered_runtime_policy() -> None:
+    expectations = _expectations()
+    object.__setattr__(expectations.runtime_policy, "intra_op_threads", 99)
+
+    with pytest.raises(CheckpointExpectationError, match="runtime_policy"):
+        validate_recovery_inputs(expectations)
+
+
+def test_validate_recovery_inputs_rejects_tampered_and_inexact_inputs() -> None:
+    expectations = _expectations()
+    object.__setattr__(expectations.ledger, "_ledger_sha256", "f" * 64)
+    with pytest.raises(CheckpointExpectationError, match="identity changed"):
+        validate_recovery_inputs(expectations)
+
+    with pytest.raises(CheckpointExpectationError, match="expectations must be exact"):
+        validate_recovery_inputs(cast(CheckpointExpectations, object()))
+
+    damaged_anchors = RollbackAnchors()
+    object.__setattr__(damaged_anchors, "minimum_generation", True)
+    with pytest.raises(CheckpointExpectationError, match="plain integer"):
+        validate_recovery_inputs(_expectations(), damaged_anchors)
+
+    with pytest.raises(CheckpointExpectationError, match="anchors must be exact"):
+        validate_recovery_inputs(_expectations(), cast(RollbackAnchors, object()))
+
+
+def test_recovery_input_snapshot_rejects_unsealed_and_retyped_fields() -> None:
+    unsealed = object.__new__(RecoveryInputSnapshot)
+    with pytest.raises(CheckpointExpectationError, match="not factory-snapshotted"):
+        checkpoint_authority._validate_recovery_input_snapshot(unsealed)
+
+    invalid_expectations = copy(validate_recovery_inputs(_expectations()))
+    object.__setattr__(invalid_expectations, "expectations", object())
+    with pytest.raises(CheckpointExpectationError, match="expectations snapshot"):
+        checkpoint_authority._validate_recovery_input_snapshot(invalid_expectations)
+
+    invalid_anchors = copy(validate_recovery_inputs(_expectations()))
+    object.__setattr__(invalid_anchors, "anchors", object())
+    with pytest.raises(CheckpointExpectationError, match="anchor snapshot"):
+        checkpoint_authority._validate_recovery_input_snapshot(invalid_anchors)
+
+
+def test_authority_preflight_rejects_exact_type_and_semantic_mismatches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expectations = _expectations()
+    genesis = _candidate(expectations, generation=0, cursor=LedgerCursor(0, 0))
+
+    with pytest.raises(CheckpointExpectationError, match="exact DataLedger"):
+        checkpoint_authority._ledger_fingerprint(cast(DataLedger, object()))
+    with pytest.raises(CheckpointCorruptionError, match="exact CheckpointCommit"):
+        validate_candidate_manifest(
+            cast(CheckpointCommit, object()),
+            genesis.manifest,
+            expectations,
+        )
+
+    monkeypatch.setattr(
+        DataLedger,
+        "decode_cursor",
+        lambda self, encoded: cast(LedgerCursor, object()),
+    )
+    with pytest.raises(CheckpointCorruptionError, match="cursor changed"):
+        validate_candidate_manifest(genesis.commit, genesis.manifest, expectations)
+
+
+def test_candidate_manifest_preflight_checks_links_and_expectations_before_objects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expectations = _expectations()
+    genesis = _candidate(
+        expectations,
+        generation=0,
+        cursor=LedgerCursor(0, 0),
+    )
+
+    def forbidden(*args: object, **kwargs: object) -> ManifestObjectState:
+        raise AssertionError("candidate preflight reached object verification")
+
+    monkeypatch.setattr(checkpoint_authority, "validate_manifest_objects", forbidden)
+    validate_candidate_manifest(
+        genesis.commit,
+        genesis.manifest,
+        expectations,
+    )
+
+    bad_link = replace(genesis.commit, manifest_sha256="f" * 64)
+    with pytest.raises(CheckpointCorruptionError, match="locally validated manifest"):
+        validate_candidate_manifest(bad_link, genesis.manifest, expectations)
+
+    wrong_run = CheckpointExpectations(
+        run_id="9" * 64,
+        config_sha256=CONFIG_SHA256,
+        dataset_sha256=DATASET_SHA256,
+        ledger=_ledger(),
+    )
+    with pytest.raises(CheckpointCorruptionError, match="commit run ID"):
+        validate_candidate_manifest(genesis.commit, genesis.manifest, wrong_run)
+
+    alternate_config = "3" * 64
+    wrong_config = CheckpointExpectations(
+        run_id=RUN_ID,
+        config_sha256=alternate_config,
+        dataset_sha256=DATASET_SHA256,
+        ledger=DataLedger(
+            tuple(range(192)),
+            run_seed=1,
+            config_sha256=alternate_config,
+            dataset_sha256=DATASET_SHA256,
+        ),
+    )
+    with pytest.raises(CheckpointCorruptionError, match="configuration"):
+        validate_candidate_manifest(genesis.commit, genesis.manifest, wrong_config)
+
+    wrong_ledger = _expectations(run_seed=2)
+    with pytest.raises(CheckpointCorruptionError, match="expected ledger"):
+        validate_candidate_manifest(genesis.commit, genesis.manifest, wrong_ledger)
+
+
+def test_candidate_manifest_preflight_rejects_tampered_snapshot_expectations() -> None:
+    expectations = _expectations()
+    genesis = _candidate(
+        expectations,
+        generation=0,
+        cursor=LedgerCursor(0, 0),
+    )
+    recovery_inputs = validate_recovery_inputs(expectations)
+    object.__setattr__(recovery_inputs.expectations.ledger, "_ledger_sha256", "f" * 64)
+    with pytest.raises(CheckpointExpectationError, match="identity changed"):
+        validate_candidate_manifest(
+            genesis.commit,
+            genesis.manifest,
+            recovery_inputs.expectations,
+        )
 
 
 def test_finalize_recovery_classifies_missing_current_stale_and_corrupt_latest() -> None:

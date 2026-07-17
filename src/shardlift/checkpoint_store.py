@@ -220,6 +220,27 @@ class _WireBudget:
             )
         self._consumed += size
 
+    @property
+    def consumed(self) -> int:
+        return self._consumed
+
+    @property
+    def remaining(self) -> int:
+        return self._maximum - self._consumed
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckpointInventory:
+    commit_entries: int
+    manifest_entries: int
+    manifest_names: tuple[str, ...]
+    object_fanout_entries: int
+    object_entries: int
+    object_entries_by_fanout: tuple[tuple[str, int], ...]
+    object_names_by_fanout: tuple[tuple[str, tuple[str, ...]], ...]
+    staging_entries: int
+    staged_entries: int
+
 
 class _LockedLayout:
     """Owned fixed-directory descriptors tied to one still-live checkpoint lock."""
@@ -768,7 +789,10 @@ def _scan_commits(
     return tuple(records)
 
 
-def _inventory_manifests(layout: _LockedLayout, limits: CheckpointScanLimits) -> None:
+def _inventory_manifests(
+    layout: _LockedLayout,
+    limits: CheckpointScanLimits,
+) -> tuple[str, ...]:
     names = _bounded_names(
         layout.manifests_fd,
         maximum=limits.max_manifest_entries,
@@ -782,6 +806,7 @@ def _inventory_manifests(layout: _LockedLayout, limits: CheckpointScanLimits) ->
             name,
             label=f"manifest {name}",
         )
+    return names
 
 
 def _fanout_name(name: str) -> str:
@@ -790,13 +815,23 @@ def _fanout_name(name: str) -> str:
     return name
 
 
-def _inventory_objects(layout: _LockedLayout, limits: CheckpointScanLimits) -> None:
+def _inventory_objects(
+    layout: _LockedLayout,
+    limits: CheckpointScanLimits,
+) -> tuple[
+    int,
+    int,
+    tuple[tuple[str, int], ...],
+    tuple[tuple[str, tuple[str, ...]], ...],
+]:
     fanouts = _bounded_names(
         layout.objects_sha256_fd,
         maximum=limits.max_object_fanout_entries,
         label="objects/sha256",
     )
     total_entries = 0
+    entries_by_fanout: list[tuple[str, int]] = []
+    names_by_fanout: list[tuple[str, tuple[str, ...]]] = []
     for raw_fanout in fanouts:
         fanout = _fanout_name(raw_fanout)
         fanout_fd = _open_variable_directory(
@@ -816,6 +851,8 @@ def _inventory_objects(layout: _LockedLayout, limits: CheckpointScanLimits) -> N
                 label=f"object fanout {fanout}",
             )
             total_entries += len(names)
+            entries_by_fanout.append((fanout, len(names)))
+            names_by_fanout.append((fanout, names))
             for name in names:
                 _parse_object_locator(fanout, name)
                 _validate_regular_entry(
@@ -836,6 +873,12 @@ def _inventory_objects(layout: _LockedLayout, limits: CheckpointScanLimits) -> N
             operation=f"inventorying object fanout {fanout}",
             suppress_errors=False,
         )
+    return (
+        len(fanouts),
+        total_entries,
+        tuple(entries_by_fanout),
+        tuple(names_by_fanout),
+    )
 
 
 def _validate_staging_name(name: str) -> None:
@@ -871,7 +914,10 @@ def _validate_staged_file_name(name: str) -> None:
     raise CheckpointCorruptionError(f"staged file name {name!r} is invalid")
 
 
-def _inventory_staging(layout: _LockedLayout, limits: CheckpointScanLimits) -> None:
+def _inventory_staging(
+    layout: _LockedLayout,
+    limits: CheckpointScanLimits,
+) -> tuple[int, int]:
     names = _bounded_names(
         layout.staging_fd,
         maximum=limits.max_staging_entries,
@@ -917,6 +963,7 @@ def _inventory_staging(layout: _LockedLayout, limits: CheckpointScanLimits) -> N
             operation=f"inventorying staging transaction {name}",
             suppress_errors=False,
         )
+    return len(names), total_staged_entries
 
 
 def _decode_reachable_manifest(
@@ -975,10 +1022,30 @@ def _scan_installed(
     limits: CheckpointScanLimits,
     budget: _WireBudget,
 ) -> tuple[CheckpointCandidate, ...]:
+    candidates, _inventory = _scan_installed_with_inventory(
+        layout,
+        expectations,
+        limits,
+        budget,
+    )
+    return candidates
+
+
+def _scan_installed_with_inventory(
+    layout: _LockedLayout,
+    expectations: CheckpointExpectations,
+    limits: CheckpointScanLimits,
+    budget: _WireBudget,
+) -> tuple[tuple[CheckpointCandidate, ...], _CheckpointInventory]:
     commits = _scan_commits(layout, expectations, limits, budget)
-    _inventory_manifests(layout, limits)
-    _inventory_objects(layout, limits)
-    _inventory_staging(layout, limits)
+    manifest_names = _inventory_manifests(layout, limits)
+    (
+        object_fanout_entries,
+        object_entries,
+        object_entries_by_fanout,
+        object_names_by_fanout,
+    ) = _inventory_objects(layout, limits)
+    staging_entries, staged_entries = _inventory_staging(layout, limits)
     candidates: list[CheckpointCandidate] = []
     for commit in commits:
         manifest, objects = _decode_reachable_manifest(
@@ -994,7 +1061,17 @@ def _scan_installed(
         )
         verify_manifest(candidate.manifest, candidate.objects, expectations)
         candidates.append(candidate)
-    return tuple(candidates)
+    return tuple(candidates), _CheckpointInventory(
+        commit_entries=len(commits),
+        manifest_entries=len(manifest_names),
+        manifest_names=manifest_names,
+        object_fanout_entries=object_fanout_entries,
+        object_entries=object_entries,
+        object_entries_by_fanout=object_entries_by_fanout,
+        object_names_by_fanout=object_names_by_fanout,
+        staging_entries=staging_entries,
+        staged_entries=staged_entries,
+    )
 
 
 def _is_latest_temp(name: str) -> bool:
@@ -1012,6 +1089,19 @@ def _read_latest_after_authority(
     limits: CheckpointScanLimits,
     budget: _WireBudget,
 ) -> bytes | None:
+    latest, _ref_entries = _read_latest_after_authority_with_count(
+        layout,
+        limits,
+        budget,
+    )
+    return latest
+
+
+def _read_latest_after_authority_with_count(
+    layout: _LockedLayout,
+    limits: CheckpointScanLimits,
+    budget: _WireBudget,
+) -> tuple[bytes | None, int]:
     names = _bounded_names(
         layout.refs_fd,
         maximum=limits.max_ref_entries,
@@ -1025,14 +1115,59 @@ def _read_latest_after_authority(
             raise CheckpointCorruptionError(f"refs entry name {name!r} is invalid")
         _validate_regular_entry(layout, layout.refs_fd, name, label=f"refs/{name}")
     if not has_latest:
-        return None
-    return _read_regular(
-        layout,
+        return None, len(names)
+    return (
+        _read_regular(
+            layout,
+            layout.refs_fd,
+            "LATEST",
+            label="refs/LATEST",
+            maximum_bytes=LATEST_MAX_BYTES,
+            budget=budget,
+        ),
+        len(names),
+    )
+
+
+def _read_latest_for_repair_with_count(
+    layout: _LockedLayout,
+    limits: CheckpointScanLimits,
+    budget: _WireBudget,
+) -> tuple[bytes | None, bool, int]:
+    """Inspect refs for repair without granting malformed LATEST bytes veto power."""
+    names = _bounded_names(
         layout.refs_fd,
-        "LATEST",
-        label="refs/LATEST",
-        maximum_bytes=LATEST_MAX_BYTES,
-        budget=budget,
+        maximum=limits.max_ref_entries,
+        label="refs",
+    )
+    latest_size: int | None = None
+    for name in names:
+        if name != "LATEST" and not _is_latest_temp(name):
+            raise CheckpointCorruptionError(f"refs entry name {name!r} is invalid")
+        path_fd, metadata = _open_regular_path(
+            layout,
+            layout.refs_fd,
+            name,
+            label=f"refs/{name}",
+        )
+        _close_one(path_fd, operation=f"validating refs/{name}", suppress_errors=False)
+        if name == "LATEST":
+            latest_size = metadata.st_size
+    if latest_size is None:
+        return None, False, len(names)
+    if latest_size < 1 or latest_size > LATEST_MAX_BYTES or latest_size > budget.remaining:
+        return None, True, len(names)
+    return (
+        _read_regular(
+            layout,
+            layout.refs_fd,
+            "LATEST",
+            label="refs/LATEST",
+            maximum_bytes=LATEST_MAX_BYTES,
+            budget=budget,
+        ),
+        True,
+        len(names),
     )
 
 

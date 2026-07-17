@@ -20,6 +20,7 @@ from shardlift.checkpoint_schema import (
     ManifestChunk,
     ManifestLineage,
     ManifestLocator,
+    ManifestObjectState,
     ManifestRoots,
     ManifestTopology,
     ObjectKind,
@@ -49,6 +50,12 @@ from shardlift.state_roots import (
 RUN_ID: Final = "0" * 64
 CONFIG_SHA256: Final = "1" * 64
 DATASET_SHA256: Final = "2" * 64
+
+_WRITER_PROCESS_CHUNK_STRIDE: Final = 0.25
+_WRITER_PROCESS_SENTINEL_BASES: Final = (
+    (10.0, 100.0, 200.0),
+    (1_000.0, 1_100.0, 1_200.0),
+)
 
 
 def make_ledger(*, run_seed: int = 1) -> DataLedger:
@@ -84,6 +91,7 @@ def make_candidate(
     parameter_value: float = 0.25,
     first_moment_value: float = 0.0,
     second_moment_value: float = 0.0,
+    chunk_value_stride: float = 0.0,
     parent: CheckpointCandidate | None = None,
     parent_commit_sha256: str | None = None,
     parent_manifest_sha256: str | None = None,
@@ -97,11 +105,12 @@ def make_candidate(
     model_chunks: list[ChunkPayload] = []
     states: list[TensorAdamWChunkState] = []
     global_step = cursor.epoch * expectations.ledger.batches_per_epoch + cursor.batch
-    for chunk in registry.chunks:
+    for chunk_index, chunk in enumerate(registry.chunks):
         count = chunk.element_end - chunk.element_start
-        parameter = _payload(parameter_value, count)
-        first_moment = _payload(first_moment_value, count)
-        second_moment = _payload(second_moment_value, count)
+        chunk_offset = chunk_index * chunk_value_stride
+        parameter = _payload(parameter_value + chunk_offset, count)
+        first_moment = _payload(first_moment_value + chunk_offset, count)
+        second_moment = _payload(second_moment_value + chunk_offset, count)
         model_chunks.append(ChunkPayload(chunk.chunk_id, parameter))
         states.append(
             TensorAdamWChunkState(
@@ -233,6 +242,81 @@ def make_candidate(
     return CheckpointCandidate(commit=commit, manifest=manifest, objects=tuple(objects))
 
 
+def _writer_process_sentinel_bases(generation: int) -> tuple[float, float, float]:
+    if type(generation) is not int or generation not in (0, 1):
+        raise ValueError("writer process sentinel generation must be zero or one")
+    return _WRITER_PROCESS_SENTINEL_BASES[generation]
+
+
+def make_writer_process_case() -> tuple[
+    CheckpointExpectations,
+    CheckpointCandidate,
+    CheckpointCandidate,
+]:
+    """Build old/new process fixtures with unique p/m/v bytes for every chunk."""
+
+    expectations = make_expectations()
+    genesis_parameter, genesis_first, genesis_second = _writer_process_sentinel_bases(0)
+    genesis = make_candidate(
+        expectations,
+        generation=0,
+        cursor=LedgerCursor(0, 0),
+        target_world_size=4,
+        parameter_value=genesis_parameter,
+        first_moment_value=genesis_first,
+        second_moment_value=genesis_second,
+        chunk_value_stride=_WRITER_PROCESS_CHUNK_STRIDE,
+    )
+    child_parameter, child_first, child_second = _writer_process_sentinel_bases(1)
+    child = make_candidate(
+        expectations,
+        generation=1,
+        cursor=LedgerCursor(0, 1),
+        target_world_size=4,
+        parameter_value=child_parameter,
+        first_moment_value=child_first,
+        second_moment_value=child_second,
+        chunk_value_stride=_WRITER_PROCESS_CHUNK_STRIDE,
+        parent=genesis,
+    )
+    return expectations, genesis, child
+
+
+def writer_process_expected_state(
+    expectations: CheckpointExpectations,
+    *,
+    generation: int,
+) -> ManifestObjectState:
+    """Construct process-test p/m/v state without checkpoint serializers or verification."""
+
+    parameter_base, first_moment_base, second_moment_base = _writer_process_sentinel_bases(
+        generation
+    )
+    registry = StateRootRegistry(model_spec=expectations.model_spec, chunk_elements=4096)
+    model_chunks: list[ChunkPayload] = []
+    optimizer_states: list[TensorAdamWChunkState] = []
+    for chunk_index, chunk in enumerate(registry.chunks):
+        count = chunk.element_end - chunk.element_start
+        chunk_offset = chunk_index * _WRITER_PROCESS_CHUNK_STRIDE
+        parameter = struct.pack("<f", parameter_base + chunk_offset) * count
+        first_moment = struct.pack("<f", first_moment_base + chunk_offset) * count
+        second_moment = struct.pack("<f", second_moment_base + chunk_offset) * count
+        model_chunks.append(ChunkPayload(chunk.chunk_id, parameter))
+        optimizer_states.append(
+            TensorAdamWChunkState(
+                chunk.chunk_id,
+                parameter,
+                first_moment,
+                second_moment,
+                generation,
+            )
+        )
+    return ManifestObjectState(
+        model_chunks=tuple(model_chunks),
+        optimizer_states=tuple(optimizer_states),
+    )
+
+
 def make_chain(
     expectations: CheckpointExpectations,
 ) -> tuple[CheckpointCandidate, CheckpointCandidate, CheckpointCandidate]:
@@ -343,4 +427,6 @@ __all__ = [
     "make_expectations",
     "make_latest",
     "make_ledger",
+    "make_writer_process_case",
+    "writer_process_expected_state",
 ]

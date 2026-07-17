@@ -362,3 +362,40 @@ def test_context_requires_frozen_registry_and_cursor_step_binding() -> None:
     object.__setattr__(tampered, "chunks", tampered.chunks[:-1])
     with pytest.raises(CoordinatorCandidateError, match="frozen"):
         replace(expectations, registry=tampered)
+
+
+def test_context_requires_revalidated_frozen_adamw_configuration() -> None:
+    expectations, candidate = _fixture()
+
+    with pytest.raises(CoordinatorCandidateError, match=r"frozen v0\.1 AdamW"):
+        replace(
+            expectations,
+            hyperparameters=AdamWHyperparameters(learning_rate=0.5),
+        )
+
+    mutated = AdamWHyperparameters()
+    object.__setattr__(mutated, "learning_rate", float("nan"))
+    object.__setattr__(expectations, "hyperparameters", mutated)
+    with pytest.raises(CoordinatorCandidateError, match=r"valid frozen v0\.1 AdamW"):
+        encode_prepared_candidate(candidate, expectations)
+
+
+def test_context_rejects_mutated_ledger_semantics_and_registry_digest() -> None:
+    expectations, candidate = _fixture()
+    encoded = encode_prepared_candidate(candidate, expectations)
+
+    object.__setattr__(expectations.ledger, "_sample_ids", tuple(range(96, 192)))
+    object.__setattr__(expectations.ledger, "_cached_epoch", None)
+    object.__setattr__(expectations.ledger, "_cached_sample_order", None)
+    with pytest.raises(CoordinatorCandidateError, match="ledger cached identity"):
+        decode_prepared_candidate(encoded, expectations)
+
+    fresh_expectations, fresh_candidate = _fixture()
+    object.__setattr__(fresh_expectations.registry, "_model_schema_sha256", "f" * 64)
+    with pytest.raises(CoordinatorCandidateError, match=r"frozen v0\.1 model layout"):
+        encode_prepared_candidate(fresh_candidate, fresh_expectations)
+
+    missing_snapshot, missing_snapshot_candidate = _fixture()
+    object.__delattr__(missing_snapshot, "_ledger_identity")
+    with pytest.raises(CoordinatorCandidateError, match="ledger snapshot is missing"):
+        encode_prepared_candidate(missing_snapshot_candidate, missing_snapshot)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Final, cast
 
 from shardlift.adamw import AdamWHyperparameters
@@ -120,6 +120,65 @@ def _cursor_document(cursor: LedgerCursor) -> dict[str, JSONValue]:
     return {"batch": cursor.batch, "epoch": cursor.epoch}
 
 
+@dataclass(frozen=True, slots=True)
+class _LedgerSnapshot:
+    sample_ids: tuple[int, ...]
+    run_seed: int
+    config_sha256: str
+    dataset_sha256: str
+    ledger_sha256: str
+    sample_ids_sha256: str
+    initial_envelope: bytes
+
+
+def _ledger_snapshot(ledger: DataLedger) -> _LedgerSnapshot:
+    if type(ledger) is not DataLedger:
+        raise CoordinatorCandidateError("ledger must be an exact DataLedger")
+    raw_sample_ids = getattr(ledger, "_sample_ids", None)
+    if type(raw_sample_ids) is not tuple or not all(
+        type(sample_id) is int for sample_id in raw_sample_ids
+    ):
+        raise CoordinatorCandidateError(
+            "ledger semantic sample IDs must be an immutable integer tuple"
+        )
+    sample_ids = cast(tuple[int, ...], raw_sample_ids)
+    try:
+        rebuilt = DataLedger(
+            sample_ids,
+            run_seed=ledger.run_seed,
+            config_sha256=ledger.config_sha256,
+            dataset_sha256=ledger.dataset_sha256,
+        )
+        initial_cursor = DataLedger.initial_cursor()
+        initial_envelope = ledger.encode_cursor(initial_cursor)
+        rebuilt_envelope = rebuilt.encode_cursor(initial_cursor)
+        declared_identity = (
+            ledger.ledger_sha256,
+            ledger.sample_ids_sha256,
+            initial_envelope,
+        )
+        rebuilt_identity = (
+            rebuilt.ledger_sha256,
+            rebuilt.sample_ids_sha256,
+            rebuilt_envelope,
+        )
+    except (AttributeError, TypeError, ValueError) as error:
+        raise CoordinatorCandidateError("ledger identity is not usable") from error
+    if declared_identity != rebuilt_identity:
+        raise CoordinatorCandidateError(
+            "ledger cached identity differs from its semantic source"
+        )
+    return _LedgerSnapshot(
+        sample_ids=sample_ids,
+        run_seed=rebuilt.run_seed,
+        config_sha256=rebuilt.config_sha256,
+        dataset_sha256=rebuilt.dataset_sha256,
+        ledger_sha256=rebuilt.ledger_sha256,
+        sample_ids_sha256=rebuilt.sample_ids_sha256,
+        initial_envelope=rebuilt_envelope,
+    )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PreparedCandidateExpectations:
     """Trusted process, session, ledger, and prior-state identity for one candidate."""
@@ -137,6 +196,7 @@ class PreparedCandidateExpectations:
     ledger: DataLedger
     registry: StateRootRegistry
     hyperparameters: AdamWHyperparameters
+    _ledger_identity: _LedgerSnapshot = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self) is not PreparedCandidateExpectations:
@@ -156,18 +216,46 @@ class PreparedCandidateExpectations:
             )
         except (TypeError, ValueError) as error:
             raise CoordinatorCandidateError("candidate session fence is invalid") from error
-        if type(self.ledger) is not DataLedger:
-            raise CoordinatorCandidateError("ledger must be an exact DataLedger")
+        ledger_identity = _ledger_snapshot(self.ledger)
+        try:
+            prior_ledger_identity = self._ledger_identity
+        except AttributeError:
+            object.__setattr__(self, "_ledger_identity", ledger_identity)
+        else:
+            if prior_ledger_identity != ledger_identity:
+                raise CoordinatorCandidateError(
+                    "ledger identity changed after candidate expectations were created"
+                )
         if type(self.registry) is not StateRootRegistry:
             raise CoordinatorCandidateError("registry must be an exact StateRootRegistry")
-        frozen_registry = StateRootRegistry(
-            model_spec=ModelSpec(),
-            chunk_elements=DEFAULT_CHUNK_ELEMENTS,
-        )
-        if self.registry != frozen_registry:
+        try:
+            frozen_registry = StateRootRegistry(
+                model_spec=ModelSpec(),
+                chunk_elements=DEFAULT_CHUNK_ELEMENTS,
+            )
+            registry_is_frozen = (
+                self.registry == frozen_registry
+                and self.registry.model_schema_sha256
+                == frozen_registry.model_schema_sha256
+            )
+        except (AttributeError, TypeError, ValueError) as error:
+            raise CoordinatorCandidateError(
+                "registry must be a valid frozen v0.1 model layout"
+            ) from error
+        if not registry_is_frozen:
             raise CoordinatorCandidateError("registry must use the frozen v0.1 model layout")
         if type(self.hyperparameters) is not AdamWHyperparameters:
             raise CoordinatorCandidateError("hyperparameters must be exact AdamWHyperparameters")
+        try:
+            AdamWHyperparameters.__post_init__(self.hyperparameters)
+        except (AttributeError, TypeError, ValueError) as error:
+            raise CoordinatorCandidateError(
+                "hyperparameters must be a valid frozen v0.1 AdamW configuration"
+            ) from error
+        if self.hyperparameters != AdamWHyperparameters():
+            raise CoordinatorCandidateError(
+                "hyperparameters must use the frozen v0.1 AdamW configuration"
+            )
         config_sha256 = _digest(self.config_sha256, name="config_sha256")
         dataset_sha256 = _digest(self.dataset_sha256, name="dataset_sha256")
         if (
@@ -199,6 +287,8 @@ class PreparedCandidateExpectations:
 def _validate_context(value: object) -> PreparedCandidateExpectations:
     if type(value) is not PreparedCandidateExpectations:
         raise CoordinatorCandidateError("expectations must be exact PreparedCandidateExpectations")
+    if type(getattr(value, "_ledger_identity", None)) is not _LedgerSnapshot:
+        raise CoordinatorCandidateError("candidate expectations ledger snapshot is missing")
     value.__post_init__()
     return value
 

@@ -21,6 +21,7 @@ warnings.filterwarnings(
 
 from shardlift.fashion_mnist import load_fashion_mnist  # noqa: E402
 from shardlift.ledger import GLOBAL_BATCH_SIZE  # noqa: E402
+from shardlift.step_faults import StepFaultControl  # noqa: E402
 from shardlift.worker_session import (  # noqa: E402
     MAX_WORKER_SESSION_CONFIG_BYTES,
     WorkerSessionConfig,
@@ -34,6 +35,8 @@ EXIT_RUNTIME_FAILURE = 1
 EXIT_USAGE_ERROR = 2
 MAX_STDERR_BYTES = 512
 _MAX_CONFIG_HEX_CHARACTERS = 2 * MAX_WORKER_SESSION_CONFIG_BYTES
+_MAX_CONTROL_FILE_DESCRIPTOR = (1 << 31) - 1
+_STEP_FAULT_CONTROL_OPTION = "--step-fault-control-fd"
 
 
 class WorkerProcessUsageError(ValueError):
@@ -70,6 +73,11 @@ def _parser() -> _WorkerArgumentParser:
         "--run-seed",
         required=True,
         help="non-negative decimal data-ledger permutation seed",
+    )
+    parser.add_argument(
+        _STEP_FAULT_CONTROL_OPTION,
+        required=False,
+        help="inherited connected AF_UNIX SOCK_SEQPACKET control descriptor",
     )
     return parser
 
@@ -133,10 +141,87 @@ def _emit_stderr(message: str) -> None:
     sys.stderr.write(encoded.decode("utf-8", errors="strict"))
 
 
+def _closed_arguments(argv: Sequence[str] | None) -> list[str]:
+    raw_arguments = list(sys.argv[1:] if argv is None else argv)
+    if any(type(argument) is not str for argument in raw_arguments):
+        raise WorkerProcessUsageError("worker arguments must be exact strings")
+    occurrences = 0
+    for argument in raw_arguments:
+        if argument == _STEP_FAULT_CONTROL_OPTION:
+            occurrences += 1
+        elif argument.startswith(f"{_STEP_FAULT_CONTROL_OPTION}="):
+            raise WorkerProcessUsageError(
+                "step fault control fd must use the separate exact argument form"
+            )
+    if occurrences > 1:
+        raise WorkerProcessUsageError("step fault control fd must occur at most once")
+    return raw_arguments
+
+
+def _optional_control_fd(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    return _decimal_integer(
+        raw,
+        name="step_fault_control_fd",
+        minimum=3,
+        maximum=_MAX_CONTROL_FILE_DESCRIPTOR,
+    )
+
+
+class _PinnedDatasetLoadFailure(RuntimeError):
+    pass
+
+
+class _SubsetCountExceedsDataset(ValueError):
+    pass
+
+
+class _WorkerSessionFailure(RuntimeError):
+    pass
+
+
+def _execute_worker(
+    *,
+    config: WorkerSessionConfig,
+    cache_directory: Path,
+    subset_count: int,
+    run_seed: int,
+    step_fault_control: StepFaultControl | None,
+) -> None:
+    try:
+        dataset = load_fashion_mnist(cache_directory)
+        train_count = dataset.train.count
+    except Exception as error:
+        raise _PinnedDatasetLoadFailure from error
+
+    if subset_count > train_count:
+        raise _SubsetCountExceedsDataset
+
+    try:
+        workload = FashionMNISTWorkload(
+            dataset.train,
+            tuple(range(subset_count)),
+            run_seed=run_seed,
+            model_seed=config.model_seed,
+            source_commit=dataset.source_commit,
+        )
+        if step_fault_control is None:
+            run_connected_worker(config, workload)
+        else:
+            run_connected_worker(
+                config,
+                workload,
+                step_fault_control=step_fault_control,
+            )
+    except Exception as error:
+        raise _WorkerSessionFailure from error
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the production worker, returning bounded conventional process codes."""
     try:
-        arguments = _parser().parse_args(None if argv is None else list(argv))
+        arguments = _parser().parse_args(_closed_arguments(argv))
         config = _session_config(arguments.session_config_hex)
         cache_directory = _absolute_cache_directory(arguments.cache_directory)
         subset_count = _decimal_integer(
@@ -153,6 +238,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             minimum=0,
             maximum=MAX_RUN_SEED,
         )
+        step_fault_control_fd = _optional_control_fd(arguments.step_fault_control_fd)
     except WorkerProcessUsageError as error:
         del error
         _emit_stderr("invalid worker invocation")
@@ -162,25 +248,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(error.code) if isinstance(error.code, int) else EXIT_USAGE_ERROR
 
     try:
-        dataset = load_fashion_mnist(cache_directory)
-        train_count = dataset.train.count
-    except Exception:
+        if step_fault_control_fd is None:
+            _execute_worker(
+                config=config,
+                cache_directory=cache_directory,
+                subset_count=subset_count,
+                run_seed=run_seed,
+                step_fault_control=None,
+            )
+        else:
+            with StepFaultControl.adopt(
+                step_fault_control_fd,
+                timeout_seconds=config.timeout_seconds,
+            ) as step_fault_control:
+                _execute_worker(
+                    config=config,
+                    cache_directory=cache_directory,
+                    subset_count=subset_count,
+                    run_seed=run_seed,
+                    step_fault_control=step_fault_control,
+                )
+    except _PinnedDatasetLoadFailure:
         _emit_stderr("pinned Fashion-MNIST load failed")
         return EXIT_RUNTIME_FAILURE
-
-    if subset_count > train_count:
+    except _SubsetCountExceedsDataset:
         _emit_stderr("subset_count exceeds the pinned Fashion-MNIST train split")
         return EXIT_USAGE_ERROR
-
-    try:
-        workload = FashionMNISTWorkload(
-            dataset.train,
-            tuple(range(subset_count)),
-            run_seed=run_seed,
-            model_seed=config.model_seed,
-            source_commit=dataset.source_commit,
-        )
-        run_connected_worker(config, workload)
     except Exception:
         _emit_stderr("worker session failed")
         return EXIT_RUNTIME_FAILURE

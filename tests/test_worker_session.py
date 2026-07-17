@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import socket
 from dataclasses import FrozenInstanceError
 from typing import Any, cast
 
@@ -9,6 +10,7 @@ import shardlift.worker_session as worker_session_module
 from shardlift.canonical import JSONValue, decode_canonical_json, encode_canonical_json
 from shardlift.fashion_mnist import IMAGE_COLUMNS, IMAGE_ROWS, FashionMNISTSplit
 from shardlift.protocol import SessionFence
+from shardlift.step_faults import StepFaultControl, StepFaultRole
 from shardlift.worker_loop import WorkerLoopResult
 from shardlift.worker_session import (
     MAX_WORKER_SESSION_CONFIG_BYTES,
@@ -406,6 +408,75 @@ def test_run_connected_worker_builds_determinism_before_runtime_and_connects_exa
     }
 
 
+def test_run_connected_worker_binds_fault_emitter_to_authenticated_session_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    workload: FashionMNISTWorkload,
+) -> None:
+    config = _config()
+    events: list[str] = []
+    observed: dict[str, object] = {}
+    transport = _FakeTransport(events)
+    channel = _FakeChannel(events, transport)
+    runtime = object()
+    sentinel_emitter = object()
+    result = cast(WorkerLoopResult, object())
+
+    monkeypatch.setattr(worker_session_module, "configure_deterministic_torch", lambda seed: None)
+    monkeypatch.setattr(worker_session_module, "DataLedger", lambda *args, **kwargs: object())
+    monkeypatch.setattr(worker_session_module, "WorkerRuntime", lambda **kwargs: runtime)
+
+    class TransportFactory:
+        @classmethod
+        def connect(cls, path: str, **kwargs: object) -> _FakeTransport:
+            del cls, path, kwargs
+            return transport
+
+    def emitter_factory(**kwargs: object) -> object:
+        observed["emitter_kwargs"] = kwargs
+        return sentinel_emitter
+
+    def worker_loop(
+        target_channel: object,
+        target_runtime: object,
+        provider: object,
+        **kwargs: object,
+    ) -> WorkerLoopResult:
+        assert target_channel is channel
+        assert target_runtime is runtime
+        assert provider is workload
+        observed["loop_kwargs"] = kwargs
+        return result
+
+    monkeypatch.setattr(worker_session_module, "UnixFrameTransport", TransportFactory)
+    monkeypatch.setattr(worker_session_module, "PeerChannel", lambda *args, **kwargs: channel)
+    monkeypatch.setattr(worker_session_module, "StepFaultEmitter", emitter_factory)
+    monkeypatch.setattr(worker_session_module, "run_worker_loop", worker_loop)
+
+    peer_socket, child_socket = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    control = StepFaultControl.adopt(child_socket.detach(), timeout_seconds=1.0)
+    try:
+        assert run_connected_worker(config, workload, step_fault_control=control) is result
+        assert observed["emitter_kwargs"] == {
+            "run_id": config.run_id,
+            "session_id": config.session_id,
+            "membership_epoch": config.membership_epoch,
+            "world_size": config.world_size,
+            "role": StepFaultRole.WORKER,
+            "rank": config.rank,
+            "callback": control,
+        }
+        assert observed["loop_kwargs"] == {
+            "step_fault_emitter": sentinel_emitter,
+            "max_steps": config.max_steps,
+            "timeout_seconds": config.timeout_seconds,
+            "restore_required": False,
+            "recovery_expectations": None,
+        }
+    finally:
+        control.close()
+        peer_socket.close()
+
+
 def _patch_until_connect(
     monkeypatch: pytest.MonkeyPatch,
     transport: _FakeTransport,
@@ -481,6 +552,12 @@ def test_run_connected_worker_rejects_types_and_model_seed_mismatch_before_setup
         run_connected_worker(cast(Any, object()), workload)
     with pytest.raises(TypeError, match="workload"):
         run_connected_worker(_config(), cast(Any, object()))
+    with pytest.raises(TypeError, match="step_fault_control"):
+        run_connected_worker(
+            _config(),
+            workload,
+            step_fault_control=cast(Any, object()),
+        )
     with pytest.raises(WorkerSessionConfigError, match="model_seed"):
         run_connected_worker(_config(model_seed=MODEL_SEED + 1), workload)
     assert calls == []

@@ -15,6 +15,7 @@ from shardlift.channel import PeerChannel
 from shardlift.checkpoint_authority import CheckpointExpectations
 from shardlift.ledger import LOGICAL_SLOT_COUNT, DataLedger
 from shardlift.protocol import SessionFence
+from shardlift.step_faults import StepFaultControl, StepFaultEmitter, StepFaultRole
 from shardlift.tensor_runtime import configure_deterministic_torch
 from shardlift.transport import SocketPathError, UnixFrameTransport, validate_socket_path
 from shardlift.worker_loop import WorkerLoopResult, run_worker_loop
@@ -257,12 +258,16 @@ class WorkerSessionConfig:
 def run_connected_worker(
     config: WorkerSessionConfig,
     workload: FashionMNISTWorkload,
+    *,
+    step_fault_control: StepFaultControl | None = None,
 ) -> WorkerLoopResult:
     """Build deterministic rank state, credential-fence the peer, and run the loop."""
     if not isinstance(config, WorkerSessionConfig):
         raise TypeError("config must be WorkerSessionConfig")
     if not isinstance(workload, FashionMNISTWorkload):
         raise TypeError("workload must be FashionMNISTWorkload")
+    if step_fault_control is not None and type(step_fault_control) is not StepFaultControl:
+        raise TypeError("step_fault_control must be an exact StepFaultControl or None")
     if workload.model_seed != config.model_seed:
         raise WorkerSessionConfigError("workload model_seed differs from the worker session")
 
@@ -320,10 +325,30 @@ def run_connected_worker(
             world_size=config.world_size,
             rank=config.rank,
         )
+        if step_fault_control is None:
+            return run_worker_loop(
+                channel,
+                runtime,
+                workload,
+                max_steps=config.max_steps,
+                timeout_seconds=config.timeout_seconds,
+                restore_required=config.restore_required,
+                recovery_expectations=recovery_expectations,
+            )
+        fault_emitter = StepFaultEmitter(
+            run_id=config.run_id,
+            session_id=config.session_id,
+            membership_epoch=config.membership_epoch,
+            world_size=config.world_size,
+            role=StepFaultRole.WORKER,
+            rank=config.rank,
+            callback=step_fault_control,
+        )
         return run_worker_loop(
             channel,
             runtime,
             workload,
+            step_fault_emitter=fault_emitter,
             max_steps=config.max_steps,
             timeout_seconds=config.timeout_seconds,
             restore_required=config.restore_required,

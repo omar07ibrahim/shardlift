@@ -33,6 +33,7 @@ DEMO_CHECKPOINT_DIRECTORY: Final = "checkpoint"
 DEMO_RUNTIME_DIRECTORY: Final = "runtime"
 MAX_DEMO_PATH_BYTES: Final = 4_096
 MAX_SESSION_CONFIG_BYTES: Final = 4_096
+_MAX_CONTROL_FILE_DESCRIPTOR: Final = (1 << 31) - 1
 DEMO_SCAN_LIMITS: Final = CheckpointScanLimits(
     max_commit_entries=8,
     max_manifest_entries=8,
@@ -223,6 +224,26 @@ class ProductionWorkerCommand:
             str(self.subset_count),
             "--run-seed",
             str(self.run_seed),
+        )
+
+    def fault_argv(
+        self,
+        config: EncodableWorkerSession,
+        *,
+        control_fd: int,
+    ) -> tuple[str, ...]:
+        """Append one exact inherited step-fault control descriptor argument."""
+
+        validated_fd = _integer(
+            control_fd,
+            name="control_fd",
+            minimum=3,
+            maximum=_MAX_CONTROL_FILE_DESCRIPTOR,
+        )
+        return (
+            *self(config),
+            "--step-fault-control-fd",
+            str(validated_fd),
         )
 
 

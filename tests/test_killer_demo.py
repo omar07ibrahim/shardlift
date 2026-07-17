@@ -127,6 +127,39 @@ def test_worker_command_is_one_closed_isolated_direct_exec_vector(tmp_path: Path
     assert len(argv) == 13
 
 
+def test_worker_command_appends_one_exact_fault_control_descriptor(tmp_path: Path) -> None:
+    command = ProductionWorkerCommand(
+        cache_directory=tmp_path / "cache",
+        subset_count=192,
+        run_seed=17,
+    )
+
+    ordinary = command(_Session(b"canonical-session"))
+    fault = command.fault_argv(_Session(b"canonical-session"), control_fd=37)
+
+    assert fault == (*ordinary, "--step-fault-control-fd", "37")
+    assert len(ordinary) == 13
+    assert len(fault) == 15
+
+
+@pytest.mark.parametrize("control_fd", [True, 2, -1, 1 << 31, 3.0])
+def test_worker_command_rejects_invalid_fault_control_descriptors(
+    tmp_path: Path,
+    control_fd: object,
+) -> None:
+    command = ProductionWorkerCommand(
+        cache_directory=tmp_path / "cache",
+        subset_count=96,
+        run_seed=0,
+    )
+
+    with pytest.raises(KillerDemoValidationError, match="control_fd"):
+        command.fault_argv(
+            _Session(),
+            control_fd=control_fd,  # type: ignore[arg-type]
+        )
+
+
 @pytest.mark.parametrize(
     "session",
     [

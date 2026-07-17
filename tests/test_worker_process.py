@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -63,6 +65,10 @@ def _argv(
     ]
 
 
+def _fault_argv(control_fd: str) -> list[str]:
+    return [*_argv(), "--step-fault-control-fd", control_fd]
+
+
 @pytest.fixture(scope="module")
 def dataset() -> FashionMNISTDataset:
     train_count = 192
@@ -118,6 +124,117 @@ def test_main_loads_only_explicit_pinned_dataset_and_builds_production_workload(
     assert workload.run_seed == 83
     assert workload.model_seed == _config().model_seed
     assert workload.source_commit == FASHION_MNIST_COMMIT
+
+
+def test_main_adopts_real_fault_control_for_the_worker_and_closes_it_afterward(
+    monkeypatch: pytest.MonkeyPatch,
+    dataset: FashionMNISTDataset,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    observed: dict[str, object] = {}
+    peer_socket, child_socket = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    control_fd = child_socket.detach()
+    os.set_inheritable(control_fd, True)
+
+    def run(
+        config: WorkerSessionConfig,
+        workload: FashionMNISTWorkload,
+        *,
+        step_fault_control: object,
+    ) -> WorkerLoopResult:
+        del config, workload
+        observed["control"] = step_fault_control
+        observed["fileno"] = step_fault_control.fileno()  # type: ignore[attr-defined]
+        observed["inheritable"] = os.get_inheritable(control_fd)
+        return cast(WorkerLoopResult, object())
+
+    monkeypatch.setattr(worker_process_module, "load_fashion_mnist", lambda path: dataset)
+    monkeypatch.setattr(worker_process_module, "run_connected_worker", run)
+
+    try:
+        assert main(_fault_argv(str(control_fd))) == EXIT_SUCCESS
+        assert capsys.readouterr().err == ""
+        assert observed["fileno"] == control_fd
+        assert observed["inheritable"] is False
+        with pytest.raises(OSError):
+            os.fstat(control_fd)
+    finally:
+        peer_socket.close()
+        try:
+            os.close(control_fd)
+        except OSError:
+            pass
+
+
+def test_fault_control_is_closed_without_masking_a_baseexception(
+    monkeypatch: pytest.MonkeyPatch,
+    dataset: FashionMNISTDataset,
+) -> None:
+    class ProcessInterrupted(BaseException):
+        pass
+
+    peer_socket, child_socket = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    control_fd = child_socket.detach()
+
+    def interrupt(*args: object, **kwargs: object) -> WorkerLoopResult:
+        del args, kwargs
+        raise ProcessInterrupted
+
+    monkeypatch.setattr(worker_process_module, "load_fashion_mnist", lambda path: dataset)
+    monkeypatch.setattr(worker_process_module, "run_connected_worker", interrupt)
+
+    try:
+        with pytest.raises(ProcessInterrupted):
+            main(_fault_argv(str(control_fd)))
+        with pytest.raises(OSError):
+            os.fstat(control_fd)
+    finally:
+        peer_socket.close()
+        try:
+            os.close(control_fd)
+        except OSError:
+            pass
+
+
+@pytest.mark.parametrize(
+    "raw_fd",
+    ["", "0", "03", "+3", "-1", str(1 << 31), "9" * 10_000],
+)
+def test_fault_control_fd_requires_canonical_bounded_descriptor_spelling(
+    raw_fd: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        worker_process_module,
+        "load_fashion_mnist",
+        lambda path: pytest.fail(f"unexpected loader call: {path}"),
+    )
+
+    assert main(_fault_argv(raw_fd)) == EXIT_USAGE_ERROR
+    assert capsys.readouterr().err == "shardlift-worker: invalid worker invocation\n"
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        ["--step-fault-control-fd", "3", "--step-fault-control-fd", "4"],
+        ["--step-fault-control-fd=3"],
+    ],
+)
+def test_fault_control_fd_rejects_duplicate_and_equals_forms_before_loading(
+    suffix: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        worker_process_module,
+        "load_fashion_mnist",
+        lambda path: pytest.fail(f"unexpected loader call: {path}"),
+    )
+
+    assert main([*_argv(), *suffix]) == EXIT_USAGE_ERROR
+    assert capsys.readouterr().err == "shardlift-worker: invalid worker invocation\n"
 
 
 def test_help_returns_success_without_loading_dataset(

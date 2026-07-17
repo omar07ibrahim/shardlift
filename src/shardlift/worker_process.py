@@ -4,19 +4,30 @@ from __future__ import annotations
 
 import argparse
 import sys
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NoReturn
 
-from shardlift.fashion_mnist import load_fashion_mnist
-from shardlift.ledger import GLOBAL_BATCH_SIZE
-from shardlift.worker_session import (
+# PyTorch probes for an optional NumPy bridge while importing. ShardLift's worker
+# protocol deliberately has no NumPy dependency, so this one upstream warning is
+# expected and must not contaminate otherwise-empty child-process stderr evidence.
+warnings.filterwarnings(
+    "ignore",
+    message=r"Failed to initialize NumPy: No module named 'numpy'.*",
+    category=UserWarning,
+    module=r"torch\..*",
+)
+
+from shardlift.fashion_mnist import load_fashion_mnist  # noqa: E402
+from shardlift.ledger import GLOBAL_BATCH_SIZE  # noqa: E402
+from shardlift.worker_session import (  # noqa: E402
     MAX_WORKER_SESSION_CONFIG_BYTES,
     WorkerSessionConfig,
     WorkerSessionConfigError,
     run_connected_worker,
 )
-from shardlift.workload import MAX_RUN_SEED, FashionMNISTWorkload
+from shardlift.workload import MAX_RUN_SEED, FashionMNISTWorkload  # noqa: E402
 
 EXIT_SUCCESS = 0
 EXIT_RUNTIME_FAILURE = 1

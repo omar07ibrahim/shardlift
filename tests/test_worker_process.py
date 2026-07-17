@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 from typing import cast
 
@@ -132,6 +134,30 @@ def test_help_returns_success_without_loading_dataset(
     captured = capsys.readouterr()
     assert "--session-config-hex" in captured.out
     assert captured.err == ""
+
+
+def test_isolated_help_keeps_expected_optional_numpy_probe_off_stderr(
+    tmp_path: Path,
+) -> None:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-m",
+            "shardlift.worker_process",
+            "--help",
+        ],
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        timeout=30.0,
+    )
+
+    assert completed.returncode == EXIT_SUCCESS
+    assert b"--session-config-hex" in completed.stdout
+    assert completed.stderr == b""
 
 
 def test_missing_and_unknown_arguments_are_usage_errors_without_echoing_values(

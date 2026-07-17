@@ -4,6 +4,7 @@ import os
 import socket
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -186,6 +187,36 @@ def test_fault_control_is_closed_without_masking_a_baseexception(
     try:
         with pytest.raises(ProcessInterrupted):
             main(_fault_argv(str(control_fd)))
+        with pytest.raises(OSError):
+            os.fstat(control_fd)
+    finally:
+        peer_socket.close()
+        try:
+            os.close(control_fd)
+        except OSError:
+            pass
+
+
+def test_fault_control_fd_closes_when_session_timeout_exceeds_control_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    peer_socket, child_socket = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    control_fd = child_socket.detach()
+    oversized_timeout = replace(_config(), timeout_seconds=301.0)
+
+    monkeypatch.setattr(
+        worker_process_module,
+        "load_fashion_mnist",
+        lambda path: pytest.fail(f"unexpected loader call: {path}"),
+    )
+
+    try:
+        arguments = _argv(config_hex=oversized_timeout.encode().hex())
+        assert (
+            main([*arguments, "--step-fault-control-fd", str(control_fd)]) == EXIT_RUNTIME_FAILURE
+        )
+        assert capsys.readouterr().err == "shardlift-worker: worker session failed\n"
         with pytest.raises(OSError):
             os.fstat(control_fd)
     finally:

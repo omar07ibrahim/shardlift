@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import warnings
 from collections.abc import Sequence
@@ -21,7 +22,10 @@ warnings.filterwarnings(
 
 from shardlift.fashion_mnist import load_fashion_mnist  # noqa: E402
 from shardlift.ledger import GLOBAL_BATCH_SIZE  # noqa: E402
-from shardlift.step_faults import StepFaultControl  # noqa: E402
+from shardlift.step_faults import (  # noqa: E402
+    MAX_STEP_FAULT_TIMEOUT_SECONDS,
+    StepFaultControl,
+)
 from shardlift.worker_session import (  # noqa: E402
     MAX_WORKER_SESSION_CONFIG_BYTES,
     WorkerSessionConfig,
@@ -169,6 +173,23 @@ def _optional_control_fd(raw: str | None) -> int | None:
     )
 
 
+def _adopt_control_fd(
+    file_descriptor: int,
+    *,
+    timeout_seconds: float,
+) -> StepFaultControl:
+    if timeout_seconds > MAX_STEP_FAULT_TIMEOUT_SECONDS:
+        try:
+            os.close(file_descriptor)
+        except OSError:
+            pass
+        raise _WorkerSessionFailure
+    return StepFaultControl.adopt(
+        file_descriptor,
+        timeout_seconds=timeout_seconds,
+    )
+
+
 class _PinnedDatasetLoadFailure(RuntimeError):
     pass
 
@@ -257,7 +278,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 step_fault_control=None,
             )
         else:
-            with StepFaultControl.adopt(
+            with _adopt_control_fd(
                 step_fault_control_fd,
                 timeout_seconds=config.timeout_seconds,
             ) as step_fault_control:

@@ -33,6 +33,7 @@ from shardlift.local_cluster import (
 )
 from shardlift.messages import step_cursor_sha256
 from shardlift.oracle import run_oracle_step
+from shardlift.protocol import SessionFence
 from shardlift.tensor_runtime import (
     FashionMLP,
     TensorRegistry,
@@ -125,6 +126,13 @@ def test_four_real_worker_processes_match_monolithic_oracle_byte_for_byte() -> N
 
         assert not socket_path.exists()
         assert not tuple(runtime_directory.glob("*.sock"))
+
+    assert result.authenticated_fence == SessionFence(
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=MEMBERSHIP_EPOCH,
+        world_size=WORLD_SIZE,
+    )
 
     oracle = run_oracle_step(workload, plan)
     distributed = result.distributed_step
@@ -381,6 +389,19 @@ def test_real_four_to_three_checkpoint_recovery_matches_continuation_oracle() ->
         step_two = step_two_result.distributed_step
         assert not three_socket.exists()
         assert not tuple(runtime_three.glob("*.sock"))
+
+    assert step_one_result.authenticated_fence == SessionFence(
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=MEMBERSHIP_EPOCH,
+        world_size=WORLD_SIZE,
+    )
+    assert step_two_result.authenticated_fence == SessionFence(
+        run_id=RUN_ID,
+        session_id=RECOVERY_SESSION_ID,
+        membership_epoch=RECOVERY_MEMBERSHIP_EPOCH,
+        world_size=RECOVERY_WORLD_SIZE,
+    )
 
     expected_logical_root = logical_run_state_root(
         run_id=RUN_ID,

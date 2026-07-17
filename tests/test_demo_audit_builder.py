@@ -89,12 +89,22 @@ from shardlift.killer_demo import (
 from shardlift.ledger import LOGICAL_SLOT_COUNT, BatchPlan, DataLedger, step_cursor_sha256
 from shardlift.local_cluster import LocalClusterResult, WorkerEvidence
 from shardlift.processes import WorkerStatus
+from shardlift.protocol import Envelope
 from shardlift.workload import FashionMNISTWorkload
 
 _RUN_ID = "a" * 64
+_INVOCATION_ID = "c" * 32
 _CHECKPOINT_ROOT = Path("/tmp/shardlift-builder-checkpoint")
 _CACHE_ROOT = Path("/tmp/shardlift-builder-cache")
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_SESSION_DOMAIN = b"SHARDLIFT-KILLER-DEMO-SESSION-V1\x00"
+_GROUP_MEMBERSHIP_EPOCHS = {
+    AuditWorkerGroup.W4_COLD: 0,
+    AuditWorkerGroup.W4_STEP2: 1,
+    AuditWorkerGroup.W4_STEP3: 2,
+    AuditWorkerGroup.W4_RECOVERED: 3,
+    AuditWorkerGroup.W3_CONTINUATION: 4,
+}
 _T = TypeVar("_T")
 
 
@@ -103,6 +113,23 @@ def _unsafe_replace(value: _T, **changes: object) -> _T:
     for name, replacement in changes.items():
         object.__setattr__(clone, name, replacement)
     return clone
+
+
+def _replace_hello_fence(
+    result: LocalClusterResult,
+    **changes: object,
+) -> LocalClusterResult:
+    workers: list[WorkerEvidence] = []
+    for worker in result.workers:
+        envelope = worker.hello_envelope
+        assert type(envelope) is Envelope
+        workers.append(
+            replace(
+                worker,
+                hello_envelope=_unsafe_replace(envelope, **changes),
+            )
+        )
+    return replace(result, workers=tuple(workers))
 
 
 def _raise_value_error(*_args: object, **_kwargs: object) -> NoReturn:
@@ -162,10 +189,15 @@ def _cluster(
     plan: BatchPlan,
     state: CommittedCheckpointState,
     *,
+    run_id: str,
+    group: AuditWorkerGroup,
     initial_logical_root: str,
     pid_base: int,
 ) -> LocalClusterResult:
     chunk_count = len(state.object_state.model_chunks)
+    session_id = hashlib.sha256(
+        _SESSION_DOMAIN + bytes.fromhex(_INVOCATION_ID) + b"\x00" + group.value.encode("ascii")
+    ).hexdigest()[:32]
     workers = tuple(
         WorkerEvidence(
             rank=rank,
@@ -183,6 +215,15 @@ def _cluster(
             sent_frame_bytes=1_000 + rank,
             received_frame_bytes=2_000 + rank,
             channel_closed=True,
+            hello_envelope=Envelope(
+                run_id=run_id,
+                session_id=session_id,
+                membership_epoch=_GROUP_MEMBERSHIP_EPOCHS[group],
+                worker_id=f"worker-{rank:03d}",
+                rank=rank,
+                world_size=plan.world_size,
+                step=0,
+            ),
         )
         for rank in range(plan.world_size)
     )
@@ -453,6 +494,11 @@ def _inputs(
         reshard_candidate,
     )
     target_candidate = step3_candidate if installed else published_candidate
+    recovered_w4_state = _state(
+        target_candidate,
+        source_root=selected_head.manifest.roots.logical_state_sha256,
+        world_size=4,
+    )
     target_state = _state(
         target_candidate,
         source_root=reshard_head.manifest.roots.logical_state_sha256,
@@ -473,11 +519,14 @@ def _inputs(
     cold_plan = ledger.plan(cursor0, world_size=4)
     step2_plan = ledger.plan(cursor1, world_size=4)
     step3_plan = ledger.plan(cursor2, world_size=4)
+    recovered_w4_plan = ledger.plan(selected_head.manifest.data_cursor.cursor, world_size=4)
     continuation_plan = ledger.plan(selected_head.manifest.data_cursor.cursor, world_size=3)
     clusters = DemoClusterResults(
         w4_cold=_cluster(
             cold_plan,
             _state(genesis_candidate, source_root=None),
+            run_id=expectations.run_id,
+            group=AuditWorkerGroup.W4_COLD,
             initial_logical_root="0" * 64,
             pid_base=1_100,
         ),
@@ -487,6 +536,8 @@ def _inputs(
                 published_candidate,
                 source_root=genesis_head.manifest.roots.logical_state_sha256,
             ),
+            run_id=expectations.run_id,
+            group=AuditWorkerGroup.W4_STEP2,
             initial_logical_root=genesis_head.manifest.roots.logical_state_sha256,
             pid_base=1_200,
         ),
@@ -496,14 +547,26 @@ def _inputs(
                 step3_candidate,
                 source_root=published_candidate.manifest.roots.logical_state_sha256,
             ),
+            run_id=expectations.run_id,
+            group=AuditWorkerGroup.W4_STEP3,
             initial_logical_root=published_candidate.manifest.roots.logical_state_sha256,
             pid_base=1_300,
+        ),
+        w4_recovered=_cluster(
+            recovered_w4_plan,
+            recovered_w4_state,
+            run_id=expectations.run_id,
+            group=AuditWorkerGroup.W4_RECOVERED,
+            initial_logical_root=selected_head.manifest.roots.logical_state_sha256,
+            pid_base=1_400,
         ),
         w3_continuation=_cluster(
             continuation_plan,
             target_state,
+            run_id=expectations.run_id,
+            group=AuditWorkerGroup.W3_CONTINUATION,
             initial_logical_root=reshard_head.manifest.roots.logical_state_sha256,
-            pid_base=1_400,
+            pid_base=1_500,
         ),
     )
     publisher_config = DemoPublisherConfig(
@@ -612,6 +675,15 @@ def _inputs(
             clusters.w3_continuation.committed_plan,
         )
     )
+    recovered = (
+        (clusters.w4_cold.committed_plan, clusters.w4_recovered.committed_plan)
+        if not installed
+        else (
+            clusters.w4_cold.committed_plan,
+            clusters.w4_step2.committed_plan,
+            clusters.w4_recovered.committed_plan,
+        )
+    )
     baseline = (
         (clusters.w4_cold.committed_plan, clusters.w4_step2.committed_plan)
         if not installed
@@ -634,7 +706,7 @@ def _inputs(
     )
     return DemoAuditBuilderInputs(
         invocation=DemoInvocationObservation(
-            invocation_id="c" * 32,
+            invocation_id=_INVOCATION_ID,
             argv=("shardlift", "killer-demo", "--barrier", barrier.value),
             started_at_utc="2026-07-17T12:00:00Z",
             finished_at_utc="2026-07-17T12:01:00Z",
@@ -673,7 +745,7 @@ def _inputs(
         ),
         ledger_paths=DemoLedgerPaths(
             baseline=baseline,
-            recovered=continuation,
+            recovered=recovered,
             continued=continuation,
         ),
         expectations=expectations,
@@ -706,6 +778,11 @@ def test_builder_constructs_exact_canonical_audit_for_both_crash_outcomes(
         inputs.checkpoints.reference_head
     )
     assert audit.body.checkpoints.reference.world_size == 4
+    assert audit.body.states.recovered_w4.world_size == 4
+    assert (
+        audit.body.states.recovered_w4.logical_state_sha256
+        == audit.body.states.final_w3.logical_state_sha256
+    )
     observation = inputs.checkpoints.recovery_observation
     assert audit.body.processes.recovery.pid == observation.process_pid
     assert (
@@ -735,10 +812,59 @@ def test_builder_constructs_exact_canonical_audit_for_both_crash_outcomes(
             (AuditWorkerGroup.W4_COLD, 4),
             (AuditWorkerGroup.W4_STEP2, 4),
             (AuditWorkerGroup.W4_STEP3, 4),
+            (AuditWorkerGroup.W4_RECOVERED, 4),
             (AuditWorkerGroup.W3_CONTINUATION, 3),
         )
         for rank in range(world_size)
     )
+
+
+@pytest.mark.parametrize("barrier", tuple(DemoCrashBarrier))
+def test_builder_rejects_relabeling_an_uninterrupted_launch_as_recovery(
+    barrier: DemoCrashBarrier,
+    workload_case: tuple[FashionMNISTWorkload, CheckpointExpectations],
+) -> None:
+    inputs = _inputs(barrier, workload_case)
+    uninterrupted = (
+        inputs.clusters.w4_step3
+        if barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME
+        else inputs.clusters.w4_step2
+    )
+    changed = replace(
+        inputs,
+        clusters=replace(inputs.clusters, w4_recovered=uninterrupted),
+        ledger_paths=replace(
+            inputs.ledger_paths,
+            recovered=inputs.ledger_paths.baseline,
+        ),
+    )
+
+    with pytest.raises(DemoAuditBuilderError, match="launch fence"):
+        build_killer_demo_audit(changed)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    (
+        {"run_id": "f" * 64},
+        {"session_id": "f" * 32},
+        {"membership_epoch": 4},
+    ),
+)
+def test_builder_rejects_forged_authenticated_launch_identity(
+    changes: dict[str, object],
+    workload_case: tuple[FashionMNISTWorkload, CheckpointExpectations],
+) -> None:
+    inputs = _inputs(DemoCrashBarrier.COMMIT_AFTER_FILE_FSYNC, workload_case)
+    forged = _replace_hello_fence(inputs.clusters.w4_cold, **changes)
+
+    with pytest.raises(DemoAuditBuilderError):
+        build_killer_demo_audit(
+            replace(
+                inputs,
+                clusters=replace(inputs.clusters, w4_cold=forged),
+            )
+        )
 
 
 def test_invocation_argv_digest_uses_the_frozen_canonical_rule() -> None:
@@ -805,9 +931,30 @@ def test_builder_rejects_cross_artifact_tampering(
     mutations.append(
         replace(
             inputs,
+            ledger_paths=replace(
+                inputs.ledger_paths,
+                recovered=inputs.ledger_paths.continued,
+            ),
+        )
+    )
+    mutations.append(
+        replace(
+            inputs,
             clusters=replace(
                 inputs.clusters,
                 w4_step2=inputs.clusters.w4_step3,
+            ),
+        )
+    )
+    mutations.append(
+        replace(
+            inputs,
+            clusters=replace(
+                inputs.clusters,
+                w4_recovered=replace(
+                    inputs.clusters.w4_recovered,
+                    initial_logical_root="f" * 64,
+                ),
             ),
         )
     )
@@ -1135,7 +1282,7 @@ def test_cluster_helper_rejects_protocol_topology_channel_and_worker_tampering(
             lambda _self, _expectations: state,
         )
         short_workers = _unsafe_replace(result, workers=result.workers[:-1])
-        with pytest.raises(DemoAuditBuilderError, match="topology"):
+        with pytest.raises(DemoAuditBuilderError, match="committed-state"):
             builder_module._cluster_state_and_workers(
                 short_workers, expectations, AuditWorkerGroup.W4_COLD, world_size=4
             )
@@ -1165,7 +1312,7 @@ def test_cluster_helper_rejects_protocol_topology_channel_and_worker_tampering(
             result,
             workers=cast(tuple[WorkerEvidence, ...], (object(), *result.workers[1:])),
         )
-        with pytest.raises(DemoAuditBuilderError, match="invalid type"):
+        with pytest.raises(DemoAuditBuilderError, match="committed-state"):
             builder_module._cluster_state_and_workers(
                 invalid_workers, expectations, AuditWorkerGroup.W4_COLD, world_size=4
             )
@@ -1531,5 +1678,5 @@ def test_golden_audit_bytes_are_stable(
     )
     assert (
         hashlib.sha256(encode_audit(audit)).hexdigest()
-        == "399c204b590b2a780171337edb5df060c341e4b5544086ee50b2965857f4199f"
+        == "66011b75bd6beed3d417cecf2e9255beb8f08cc6c71ec8cb870a661929bc88ac"
     )

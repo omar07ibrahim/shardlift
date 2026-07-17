@@ -30,7 +30,12 @@ with warnings.catch_warnings():
     )
     import torch
 
-from shardlift.audit import AUDIT_CONTRACT_SHA256, verify_audit_evaluation_binding
+from shardlift.audit import (
+    AUDIT_CONTRACT_SHA256,
+    AuditWorkerGroup,
+    killer_demo_session_id,
+    verify_audit_evaluation_binding,
+)
 from shardlift.canonical import JSONValue, encode_canonical_json
 from shardlift.checkpoint_authority import (
     CheckpointExpectations,
@@ -100,7 +105,6 @@ DEMO_RUN_ID_SCHEMA: Final = "shardlift.killer-demo.run-id.v1"
 _GIT_OUTPUT_MAX_BYTES: Final = 1 * 1_024 * 1_024
 _GIT_TIMEOUT_SECONDS: Final = 10.0
 _UNIX_PATH_MAX_BYTES: Final = 107
-_SESSION_ID_BYTES: Final = 16
 _RUN_DIRECTORY_ENTRIES: Final = (
     "checkpoint",
     DEMO_REFERENCE_CHECKPOINT_DIRECTORY,
@@ -108,7 +112,6 @@ _RUN_DIRECTORY_ENTRIES: Final = (
 )
 _DIRECTORY_FLAGS: Final = os.O_RDONLY | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
 _PATH_DIRECTORY_FLAGS: Final = os.O_PATH | os.O_CLOEXEC | os.O_DIRECTORY | os.O_NOFOLLOW
-_SESSION_DOMAIN: Final = b"SHARDLIFT-KILLER-DEMO-SESSION-V1\x00"
 
 
 class DemoOrchestratorError(RuntimeError):
@@ -628,12 +631,10 @@ def _run_id(workload: FashionMNISTWorkload) -> str:
 
 def _session_id(invocation_id: str, group: str) -> str:
     try:
-        invocation = bytes.fromhex(invocation_id)
-        group_bytes = group.encode("ascii", errors="strict")
-    except (UnicodeEncodeError, ValueError) as error:
+        worker_group = AuditWorkerGroup(group)
+        return killer_demo_session_id(invocation_id, worker_group)
+    except (TypeError, ValueError) as error:
         raise DemoOrchestratorError("cannot derive a worker session identity") from error
-    digest = hashlib.sha256(_SESSION_DOMAIN + invocation + b"\x00" + group_bytes).hexdigest()
-    return digest[: _SESSION_ID_BYTES * 2]
 
 
 def _expectations(workload: FashionMNISTWorkload, run_id: str) -> CheckpointExpectations:
@@ -814,9 +815,11 @@ def _ledger_paths(
     clusters: DemoClusterResults,
 ) -> DemoLedgerPaths:
     baseline: tuple[BatchPlan, ...]
+    recovered: tuple[BatchPlan, ...]
     continued: tuple[BatchPlan, ...]
     if barrier is DemoCrashBarrier.COMMIT_AFTER_FILE_FSYNC:
         baseline = (clusters.w4_cold.committed_plan, clusters.w4_step2.committed_plan)
+        recovered = (clusters.w4_cold.committed_plan, clusters.w4_recovered.committed_plan)
         continued = (clusters.w4_cold.committed_plan, clusters.w3_continuation.committed_plan)
     else:
         baseline = (
@@ -829,9 +832,14 @@ def _ledger_paths(
             clusters.w4_step2.committed_plan,
             clusters.w3_continuation.committed_plan,
         )
+        recovered = (
+            clusters.w4_cold.committed_plan,
+            clusters.w4_step2.committed_plan,
+            clusters.w4_recovered.committed_plan,
+        )
     return DemoLedgerPaths(
         baseline=baseline,
-        recovered=continued,
+        recovered=recovered,
         continued=continued,
     )
 
@@ -873,6 +881,8 @@ def _require_current(head: VerifiedCheckpointHead, *, name: str) -> None:
 def _require_same_reference_state(
     result: LocalClusterResult,
     reference: LocalClusterResult,
+    *,
+    name: str,
 ) -> None:
     if (
         result.distributed_step.global_step != reference.distributed_step.global_step
@@ -884,7 +894,7 @@ def _require_same_reference_state(
         or result.distributed_step.training_root != reference.distributed_step.training_root
         or result.distributed_step.logical_root != reference.distributed_step.logical_root
     ):
-        raise DemoOrchestratorError("W3 continuation differs from the matching W4 reference")
+        raise DemoOrchestratorError(f"{name} differs from the matching W4 reference")
 
 
 def _load_workload(
@@ -925,7 +935,13 @@ def run_killer_demo(
     invocation_id = secrets.token_hex(16)
     sessions = {
         name: _session_id(invocation_id, name)
-        for name in ("w4-cold", "w4-step2", "w4-step3", "w3-continuation")
+        for name in (
+            "w4-cold",
+            "w4-step2",
+            "w4-step3",
+            "w4-recovered",
+            "w3-continuation",
+        )
     }
     if len(set(sessions.values())) != len(sessions):
         raise DemoOrchestratorError("derived worker session identities are not unique")
@@ -1143,6 +1159,28 @@ def run_killer_demo(
     )
     recovery_seconds = _duration(recovery_started)
 
+    reference_cluster = (
+        w4_step3 if config.barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME else w4_step2
+    )
+    recovered_continuation_started = time.monotonic()
+    w4_recovered = _run_cluster(
+        workload,
+        world_size=DEMO_WORLD_SIZE,
+        layout=layout,
+        command=command,
+        run_id=run_id,
+        session_id=sessions["w4-recovered"],
+        membership_epoch=3,
+        timeout_seconds=config.timeout_seconds,
+        recovery_head=recovered,
+    )
+    _require_same_reference_state(
+        w4_recovered,
+        reference_cluster,
+        name="recovered W4 continuation",
+    )
+    recovered_continuation_seconds = _duration(recovered_continuation_started)
+
     reshard_started = time.monotonic()
     reshard_publication = prepare_offline_reshard_publication(
         recovered,
@@ -1175,14 +1213,15 @@ def run_killer_demo(
         command=command,
         run_id=run_id,
         session_id=sessions["w3-continuation"],
-        membership_epoch=3,
+        membership_epoch=4,
         timeout_seconds=config.timeout_seconds,
         recovery_head=reshard_head,
     )
-    reference_cluster = (
-        w4_step3 if config.barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME else w4_step2
+    _require_same_reference_state(
+        w3_continuation,
+        reference_cluster,
+        name="W3 continuation",
     )
-    _require_same_reference_state(w3_continuation, reference_cluster)
     final_publication = prepare_training_publication(
         w3_continuation.checkpoint_state(expectations),
         reshard_head,
@@ -1204,7 +1243,10 @@ def run_killer_demo(
         timeout_seconds=config.timeout_seconds,
     )
     _require_current(final_head, name="final checkpoint")
-    continuation_seconds = _duration(continuation_started)
+    # This phase is the aggregate training-continuation cost for the independent
+    # W4 recovery proof and the W3 reshard proof.  Recovery and reshard time are
+    # measured separately and therefore do not include either optimizer step.
+    continuation_seconds = recovered_continuation_seconds + _duration(continuation_started)
     reference_head = (
         reference_step3
         if config.barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME
@@ -1227,6 +1269,7 @@ def run_killer_demo(
         w4_cold=cold,
         w4_step2=w4_step2,
         w4_step3=w4_step3,
+        w4_recovered=w4_recovered,
         w3_continuation=w3_continuation,
     )
     if _observe_dataset_files(config.cache_directory) != dataset_files:
@@ -1279,6 +1322,7 @@ def run_killer_demo(
     bundle = DemoArtifactBundle(
         reference_evaluation=reference_evaluation,
         recovered_evaluation=recovered_evaluation,
+        recovery_evidence=recovery_observation.evidence,
         audit=audit,
     )
     trusted_reference = verify_evaluation_evidence(

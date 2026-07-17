@@ -187,6 +187,9 @@ _WORKER_FIELDS: Final = frozenset(
     (
         "group",
         "rank",
+        "session_id",
+        "membership_epoch",
+        "run_id",
         "pid",
         "peer_pid",
         "peer_uid",
@@ -325,6 +328,16 @@ class AuditWorkerGroup(StrEnum):
     W3_CONTINUATION = "w3-continuation"
 
 
+_WORKER_GROUPS_BY_MEMBERSHIP_EPOCH: Final = (
+    AuditWorkerGroup.W4_COLD,
+    AuditWorkerGroup.W4_STEP2,
+    AuditWorkerGroup.W4_STEP3,
+    AuditWorkerGroup.W4_RECOVERED,
+    AuditWorkerGroup.W3_CONTINUATION,
+)
+_KILLER_DEMO_SESSION_DOMAIN: Final = b"SHARDLIFT-KILLER-DEMO-SESSION-V1\x00"
+
+
 _CANONICAL_WORKER_ORDER: Final = tuple(
     (group, rank)
     for group, world_size in (
@@ -408,6 +421,24 @@ def _lower_hex(value: object, *, name: str, length: int) -> str:
     if len(text) != length or any(character not in _LOWER_HEX for character in text):
         raise AuditSchemaError(f"{name} must be {length} lowercase hexadecimal characters")
     return text
+
+
+def killer_demo_session_id(invocation_id: str, group: AuditWorkerGroup) -> str:
+    """Derive the exact invocation-scoped session ID for one demo worker group."""
+
+    invocation = _lower_hex(
+        invocation_id,
+        name="killer-demo invocation ID",
+        length=32,
+    )
+    _exact_instance(group, AuditWorkerGroup, name="killer-demo worker group")
+    packet = (
+        _KILLER_DEMO_SESSION_DOMAIN
+        + bytes.fromhex(invocation)
+        + b"\x00"
+        + group.value.encode("ascii")
+    )
+    return hashlib.sha256(packet).hexdigest()[:32]
 
 
 def _digest(value: object, *, name: str) -> str:
@@ -812,6 +843,9 @@ class AuditWorkerExit:
 
     group: AuditWorkerGroup
     rank: int
+    session_id: str
+    membership_epoch: int
+    run_id: str
     pid: int
     peer_pid: int
     peer_uid: int
@@ -831,6 +865,15 @@ class AuditWorkerExit:
         _exact_instance(self.group, AuditWorkerGroup, name="worker.group")
         world_size = 3 if self.group is AuditWorkerGroup.W3_CONTINUATION else 4
         _plain_integer(self.rank, name="worker.rank", maximum=world_size - 1)
+        _lower_hex(self.session_id, name="worker.session_id", length=32)
+        membership_epoch = _plain_integer(
+            self.membership_epoch,
+            name="worker.membership_epoch",
+            maximum=4,
+        )
+        if self.group is not _WORKER_GROUPS_BY_MEMBERSHIP_EPOCH[membership_epoch]:
+            raise AuditSchemaError("worker.membership_epoch does not match its canonical group")
+        _digest(self.run_id, name="worker.run_id")
         pid = _plain_integer(self.pid, name="worker.pid", minimum=1)
         peer_pid = _plain_integer(self.peer_pid, name="worker.peer_pid", minimum=1)
         if peer_pid != pid:
@@ -888,14 +931,22 @@ class AuditProcessEvidence:
         pids_by_group: dict[AuditWorkerGroup, set[int]] = {
             group: set() for group in AuditWorkerGroup
         }
+        sessions_by_group: dict[AuditWorkerGroup, str] = {}
         for raw_worker in workers:
             worker = cast(AuditWorkerExit, raw_worker)
             worker.__post_init__()
+            prior_session = sessions_by_group.setdefault(worker.group, worker.session_id)
+            if not hmac.compare_digest(prior_session, worker.session_id):
+                raise AuditSchemaError("each worker group must use one shared session ID")
             rank_identity = (worker.group, worker.rank)
             if rank_identity in seen_ranks or worker.pid in pids_by_group[worker.group]:
                 raise AuditSchemaError("process evidence contains a duplicate process identity")
             seen_ranks.add(rank_identity)
             pids_by_group[worker.group].add(worker.pid)
+        if len(set(sessions_by_group.values())) != len(AuditWorkerGroup):
+            raise AuditSchemaError("every worker group must use a distinct session ID")
+        if len({worker.run_id for worker in self.workers}) != 1:
+            raise AuditSchemaError("all demo workers must use one shared run ID")
         expected_ranks = {
             AuditWorkerGroup.W4_COLD: set(range(4)),
             AuditWorkerGroup.W4_STEP2: set(range(4)),
@@ -1553,6 +1604,18 @@ class KillerDemoAuditBody:
             _exact_instance(section, expected, name=name)
             section.__post_init__()
 
+        for worker in self.processes.workers:
+            expected_session = killer_demo_session_id(
+                self.invocation.invocation_id,
+                worker.group,
+            )
+            if not hmac.compare_digest(worker.session_id, expected_session):
+                raise AuditSchemaError(
+                    "worker session ID is not bound to the invocation and canonical group"
+                )
+            if not hmac.compare_digest(worker.run_id, self.inputs.run_id):
+                raise AuditSchemaError("worker run ID is not bound to audit inputs.run_id")
+
         for name in ("selected_w4", "resharded_w3", "recovered_w4", "final_w3"):
             state = getattr(self.states, name)
             expected_training = training_state_root_from_roots(
@@ -1741,6 +1804,9 @@ def _body_document(value: KillerDemoAuditBody) -> dict[str, JSONValue]:
                 {
                     "group": worker.group.value,
                     "rank": worker.rank,
+                    "session_id": worker.session_id,
+                    "membership_epoch": worker.membership_epoch,
+                    "run_id": worker.run_id,
                     "pid": worker.pid,
                     "peer_pid": worker.peer_pid,
                     "peer_uid": worker.peer_uid,
@@ -1987,6 +2053,17 @@ def _body_from_document(value: object) -> KillerDemoAuditBody:
             AuditWorkerExit(
                 group=group,
                 rank=_plain_integer(worker["rank"], name=f"{name}.rank"),
+                session_id=_lower_hex(
+                    worker["session_id"],
+                    name=f"{name}.session_id",
+                    length=32,
+                ),
+                membership_epoch=_plain_integer(
+                    worker["membership_epoch"],
+                    name=f"{name}.membership_epoch",
+                    maximum=4,
+                ),
+                run_id=_digest(worker["run_id"], name=f"{name}.run_id"),
                 pid=_plain_integer(worker["pid"], name=f"{name}.pid"),
                 peer_pid=_plain_integer(worker["peer_pid"], name=f"{name}.peer_pid"),
                 peer_uid=_plain_integer(worker["peer_uid"], name=f"{name}.peer_uid"),
@@ -2758,6 +2835,7 @@ __all__ = [
     "encode_audit_body",
     "fault_transcript_sha256",
     "killer_demo_fault_transcript",
+    "killer_demo_session_id",
     "publish_audit",
     "verify_audit",
     "verify_audit_bytes",

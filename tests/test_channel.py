@@ -266,11 +266,13 @@ def test_channel_exposes_verified_peer_and_exact_byte_counters(channels: Channel
     assert channels.left.peer.pid == os.getpid()
     assert channels.left.sent_frame_bytes == 0
     assert channels.right.received_frame_bytes == 0
+    assert channels.right.first_received_envelope is None
 
     channels.left.send_control(MessageType.HELLO, message, step=STEP)
     assert channels.left.sent_frame_bytes > 0
     assert channels.right.recv_control(MessageType.HELLO, step=STEP) == message
     assert channels.right.received_frame_bytes == channels.left.sent_frame_bytes
+    assert channels.right.first_received_envelope == exact_envelope()
 
 
 @pytest.mark.parametrize(

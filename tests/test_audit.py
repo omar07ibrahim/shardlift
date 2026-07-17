@@ -51,6 +51,7 @@ from shardlift.audit import (
     encode_audit_body,
     fault_transcript_sha256,
     killer_demo_fault_transcript,
+    killer_demo_session_id,
     publish_audit,
     verify_audit,
     verify_audit_bytes,
@@ -116,6 +117,7 @@ def _state(
 
 
 def _audit(*, candidate_installed: bool = False) -> KillerDemoAudit:
+    invocation_id = "1" * 32
     inputs = AuditInputs(
         run_id=_hex("c"),
         dataset_sha256=_hex("d"),
@@ -200,12 +202,16 @@ def _audit(*, candidate_installed: bool = False) -> KillerDemoAudit:
     )
     worker_pid = 1002
     workers: list[AuditWorkerExit] = []
-    for group, world_size in groups:
+    for membership_epoch, (group, world_size) in enumerate(groups):
+        session_id = killer_demo_session_id(invocation_id, group)
         for rank in range(world_size):
             workers.append(
                 AuditWorkerExit(
                     group=group,
                     rank=rank,
+                    session_id=session_id,
+                    membership_epoch=membership_epoch,
+                    run_id=inputs.run_id,
                     pid=worker_pid,
                     peer_pid=worker_pid,
                     peer_uid=1000,
@@ -221,7 +227,7 @@ def _audit(*, candidate_installed: bool = False) -> KillerDemoAudit:
         body=KillerDemoAuditBody(
             contract=AuditContractEvidence(contract_sha256=AUDIT_CONTRACT_SHA256),
             invocation=AuditInvocation(
-                invocation_id="1" * 32,
+                invocation_id=invocation_id,
                 argv_sha256=_hex("b"),
                 started_at_utc="2026-07-17T12:00:00Z",
                 finished_at_utc="2026-07-17T12:01:00Z",
@@ -429,6 +435,49 @@ def test_canonical_round_trip_and_both_crash_visibility_outcomes(
         *range(4),
         *range(3),
     ]
+    expected_sessions = (
+        "f0b76f3bbeac86e7ebba6e4aeaedcf31",
+        "85d5942c9c736a58e620cf78e6d0d77f",
+        "c9ae4e0fc2e9b741a9583b75ce8ded22",
+        "bad69491328993a6f53fef64b4c66cd4",
+        "0e6e44c2ce879e887e7cc77eb4b98490",
+    )
+    workers = document["body"]["processes"]["workers"]
+    assert [worker["session_id"] for worker in workers] == [
+        *(expected_sessions[0] for _ in range(4)),
+        *(expected_sessions[1] for _ in range(4)),
+        *(expected_sessions[2] for _ in range(4)),
+        *(expected_sessions[3] for _ in range(4)),
+        *(expected_sessions[4] for _ in range(3)),
+    ]
+    assert [worker["membership_epoch"] for worker in workers] == [
+        *(0 for _ in range(4)),
+        *(1 for _ in range(4)),
+        *(2 for _ in range(4)),
+        *(3 for _ in range(4)),
+        *(4 for _ in range(3)),
+    ]
+    assert set(workers[0]) == {
+        "group",
+        "rank",
+        "session_id",
+        "membership_epoch",
+        "run_id",
+        "pid",
+        "peer_pid",
+        "peer_uid",
+        "peer_gid",
+        "returncode",
+        "reaped",
+        "sent_frame_bytes",
+        "received_frame_bytes",
+        "stderr_sha256",
+        "stderr_bytes_seen",
+        "stderr_truncated",
+        "stderr_complete",
+        "channel_closed",
+    }
+    assert {worker["run_id"] for worker in workers} == {audit.body.inputs.run_id}
     assert set(document["body"]["states"]) == {
         "selected_w4",
         "resharded_w3",
@@ -469,6 +518,26 @@ def test_canonical_round_trip_and_both_crash_visibility_outcomes(
     assert document["body"]["resources"]["dataset_commit"] == FASHION_MNIST_COMMIT
     body_bytes = encode_audit_body(audit.body)
     assert document["body_sha256"] == hashlib.sha256(body_bytes).hexdigest()
+
+
+def test_killer_demo_session_id_has_frozen_domain_separated_vectors() -> None:
+    expected = {
+        AuditWorkerGroup.W4_COLD: "f0b76f3bbeac86e7ebba6e4aeaedcf31",
+        AuditWorkerGroup.W4_STEP2: "85d5942c9c736a58e620cf78e6d0d77f",
+        AuditWorkerGroup.W4_STEP3: "c9ae4e0fc2e9b741a9583b75ce8ded22",
+        AuditWorkerGroup.W4_RECOVERED: "bad69491328993a6f53fef64b4c66cd4",
+        AuditWorkerGroup.W3_CONTINUATION: "0e6e44c2ce879e887e7cc77eb4b98490",
+    }
+    actual = {group: killer_demo_session_id("1" * 32, group) for group in AuditWorkerGroup}
+    assert actual == expected
+    assert len(set(actual.values())) == len(AuditWorkerGroup)
+    assert all(len(value) == 32 and value == value.lower() for value in actual.values())
+
+    for invalid_invocation in (cast(Any, 1), "A" * 32, "1" * 31, "1" * 33):
+        with pytest.raises(AuditSchemaError, match="invocation ID"):
+            killer_demo_session_id(invalid_invocation, AuditWorkerGroup.W4_COLD)
+    with pytest.raises(AuditSchemaError, match="exact AuditWorkerGroup"):
+        killer_demo_session_id("1" * 32, cast(Any, "w4-cold"))
 
 
 def test_envelope_digest_is_derived_and_corruption_is_rejected() -> None:
@@ -523,6 +592,30 @@ def test_frozen_contract_digest_matches_the_tracked_rfc_bytes() -> None:
         (
             lambda value: value["body"]["processes"]["workers"][0].update(rank=True),
             "plain integer",
+        ),
+        (
+            lambda value: value["body"]["processes"]["workers"][0].pop("session_id"),
+            "schema is closed",
+        ),
+        (
+            lambda value: value["body"]["processes"]["workers"][0].pop("membership_epoch"),
+            "schema is closed",
+        ),
+        (
+            lambda value: value["body"]["processes"]["workers"][0].pop("run_id"),
+            "schema is closed",
+        ),
+        (
+            lambda value: value["body"]["processes"]["workers"][0].update(session_id="A" * 32),
+            "session_id",
+        ),
+        (
+            lambda value: value["body"]["processes"]["workers"][0].update(membership_epoch=True),
+            "plain integer",
+        ),
+        (
+            lambda value: value["body"]["processes"]["workers"][0].update(run_id="A" * 64),
+            "run_id",
         ),
         (
             lambda value: value["body"]["evaluation"].update(loss_binary64="0x1.0p-1"),
@@ -1166,6 +1259,18 @@ def test_process_evidence_rejects_exit_and_membership_inconsistencies() -> None:
         replace(worker, group=AuditWorkerGroup.W3_CONTINUATION, rank=3)
     with pytest.raises(AuditSchemaError, match=r"worker\.rank"):
         replace(worker, group=AuditWorkerGroup.W4_RECOVERED, rank=4)
+    with pytest.raises(AuditSchemaError, match=r"worker\.session_id"):
+        replace(worker, session_id="A" * 32)
+    with pytest.raises(AuditSchemaError, match=r"worker\.session_id"):
+        replace(worker, session_id="0" * 31)
+    with pytest.raises(AuditSchemaError, match=r"worker\.membership_epoch"):
+        replace(worker, membership_epoch=1)
+    with pytest.raises(AuditSchemaError, match="plain integer"):
+        replace(worker, membership_epoch=cast(Any, True))
+    with pytest.raises(AuditSchemaError, match=r"worker\.run_id"):
+        replace(worker, run_id="A" * 64)
+    with pytest.raises(AuditSchemaError, match=r"worker\.run_id"):
+        replace(worker, run_id="0" * 63)
     with pytest.raises(AuditSchemaError, match="peer_pid"):
         replace(worker, peer_pid=worker.pid + 1)
     with pytest.raises(AuditSchemaError, match="stderr_truncated"):
@@ -1203,6 +1308,33 @@ def test_process_evidence_rejects_exit_and_membership_inconsistencies() -> None:
             replace(recovery, **cast(Any, {field: value}))
 
     complete = _audit().body.processes.workers
+    inconsistent_group_session = replace(complete[1], session_id="e" * 32)
+    with pytest.raises(AuditSchemaError, match="one shared session ID"):
+        AuditProcessEvidence(
+            publisher=publisher,
+            recovery=recovery,
+            workers=(complete[0], inconsistent_group_session, *complete[2:]),
+        )
+
+    reused_group_session = tuple(
+        replace(worker, session_id=complete[0].session_id) if 4 <= index < 8 else worker
+        for index, worker in enumerate(complete)
+    )
+    with pytest.raises(AuditSchemaError, match="distinct session ID"):
+        AuditProcessEvidence(
+            publisher=publisher,
+            recovery=recovery,
+            workers=reused_group_session,
+        )
+
+    inconsistent_run = replace(complete[-1], run_id="e" * 64)
+    with pytest.raises(AuditSchemaError, match="one shared run ID"):
+        AuditProcessEvidence(
+            publisher=publisher,
+            recovery=recovery,
+            workers=(*complete[:-1], inconsistent_run),
+        )
+
     with pytest.raises(AuditSchemaError, match="canonical group/rank order"):
         AuditProcessEvidence(
             publisher=publisher,
@@ -1284,6 +1416,63 @@ def test_process_evidence_rejects_exit_and_membership_inconsistencies() -> None:
         )
     with pytest.raises(AuditSchemaError, match=r"19\.\.19"):
         AuditProcessEvidence(publisher=publisher, recovery=recovery, workers=complete[:2])
+
+
+def test_body_crossbinds_every_worker_session_to_invocation_and_group() -> None:
+    body = _audit().body
+    workers = body.processes.workers
+    alternate_session = "e" * 32
+    changed_workers = tuple(
+        replace(worker, session_id=alternate_session)
+        if worker.group is AuditWorkerGroup.W4_COLD
+        else worker
+        for worker in workers
+    )
+    changed_processes = replace(body.processes, workers=changed_workers)
+    with pytest.raises(AuditSchemaError, match="not bound to the invocation"):
+        replace(body, processes=changed_processes)
+
+    changed_invocation = replace(body.invocation, invocation_id="2" * 32)
+    with pytest.raises(AuditSchemaError, match="not bound to the invocation"):
+        replace(body, invocation=changed_invocation)
+
+    alternate_run = "e" * 64
+    changed_run_workers = tuple(replace(worker, run_id=alternate_run) for worker in workers)
+    changed_run_processes = replace(body.processes, workers=changed_run_workers)
+    with pytest.raises(AuditSchemaError, match=r"not bound to audit inputs\.run_id"):
+        replace(body, processes=changed_run_processes)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "match"),
+    (
+        ("one-session", "one shared session ID"),
+        ("whole-group", "not bound to the invocation"),
+        ("membership", "membership_epoch"),
+        ("one-run", "one shared run ID"),
+        ("all-run", r"not bound to audit inputs\.run_id"),
+    ),
+)
+def test_wire_worker_provenance_tampering_is_rejected(
+    mutation: str,
+    match: str,
+) -> None:
+    document = _wire_document()
+    workers = document["body"]["processes"]["workers"]
+    if mutation == "one-session":
+        workers[0]["session_id"] = "e" * 32
+    elif mutation == "whole-group":
+        for worker in workers[:4]:
+            worker["session_id"] = "e" * 32
+    elif mutation == "membership":
+        workers[0]["membership_epoch"] = 1
+    elif mutation == "one-run":
+        workers[0]["run_id"] = "e" * 64
+    else:
+        for worker in workers:
+            worker["run_id"] = "e" * 64
+    with pytest.raises(AuditSchemaError, match=match):
+        decode_audit(_rebind_and_encode(document))
 
 
 @pytest.mark.parametrize(

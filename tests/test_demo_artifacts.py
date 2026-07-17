@@ -42,6 +42,7 @@ from shardlift.audit import (
     encode_audit,
     fault_transcript_sha256,
     killer_demo_fault_transcript,
+    killer_demo_session_id,
 )
 from shardlift.canonical import JSONValue, encode_canonical_json
 from shardlift.checkpoint_faults import CheckpointBarrier
@@ -357,6 +358,14 @@ def _bundle() -> DemoArtifactBundle:
     )
 
     transcript = killer_demo_fault_transcript(CheckpointBarrier.COMMIT_AFTER_FILE_FSYNC)
+    invocation_id = "0" * 32
+    membership_epochs = {
+        AuditWorkerGroup.W4_COLD: 0,
+        AuditWorkerGroup.W4_STEP2: 1,
+        AuditWorkerGroup.W4_STEP3: 2,
+        AuditWorkerGroup.W4_RECOVERED: 3,
+        AuditWorkerGroup.W3_CONTINUATION: 4,
+    }
     worker_ranks = tuple(
         (group, rank)
         for group, world_size in (
@@ -372,6 +381,9 @@ def _bundle() -> DemoArtifactBundle:
         AuditWorkerExit(
             group=group,
             rank=rank,
+            run_id=run_id,
+            session_id=killer_demo_session_id(invocation_id, group),
+            membership_epoch=membership_epochs[group],
             pid=1_000 + index,
             peer_pid=1_000 + index,
             peer_uid=os.geteuid(),
@@ -416,7 +428,7 @@ def _bundle() -> DemoArtifactBundle:
     body = KillerDemoAuditBody(
         contract=AuditContractEvidence(),
         invocation=AuditInvocation(
-            invocation_id="0" * 32,
+            invocation_id=invocation_id,
             argv_sha256=_hex("7"),
             started_at_utc="2026-01-01T00:00:00Z",
             finished_at_utc="2026-01-01T00:00:01Z",

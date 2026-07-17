@@ -47,7 +47,7 @@ from shardlift.processes import (
     WorkerSpec,
     WorkerStatus,
 )
-from shardlift.protocol import MessageType, SessionFence
+from shardlift.protocol import Envelope, MessageType, SessionFence
 from shardlift.tensor_runtime import (
     MAX_STEP,
     ChunkPayload,
@@ -114,6 +114,7 @@ class WorkerEvidence:
     sent_frame_bytes: int | None
     received_frame_bytes: int | None
     channel_closed: bool | None
+    hello_envelope: Envelope | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,8 +202,10 @@ class LocalClusterResult:
             raise LocalClusterProtocolError("worker evidence is not in complete rank order")
         if len(set(pids)) != len(pids):
             raise LocalClusterProtocolError("worker evidence contains duplicate direct PIDs")
+        fence = self.authenticated_fence
         if (
             self.committed_plan.world_size != len(self.workers)
+            or fence.world_size != len(self.workers)
             or self.committed_plan.next_cursor != self.distributed_step.next_cursor
         ):
             raise LocalClusterProtocolError(
@@ -222,6 +225,40 @@ class LocalClusterResult:
                 or not worker.channel_closed
             ):
                 raise LocalClusterProtocolError("worker success evidence is incomplete")
+
+    @property
+    def authenticated_fence(self) -> SessionFence:
+        """Reconstruct the launch identity from every accepted worker HELLO."""
+
+        identities: set[tuple[str, str, int, int]] = set()
+        for rank, worker in enumerate(self.workers):
+            if type(worker) is not WorkerEvidence:
+                raise LocalClusterProtocolError("worker evidence must use the exact type")
+            envelope = worker.hello_envelope
+            if type(envelope) is not Envelope:
+                raise LocalClusterProtocolError("worker HELLO envelope evidence is incomplete")
+            envelope.__post_init__()
+            if envelope.rank != rank or envelope.step != 0:
+                raise LocalClusterProtocolError("worker HELLO envelope has the wrong rank or step")
+            identities.add(
+                (
+                    envelope.run_id,
+                    envelope.session_id,
+                    envelope.membership_epoch,
+                    envelope.world_size,
+                )
+            )
+        if len(identities) != 1:
+            raise LocalClusterProtocolError("worker HELLO envelopes do not share one session fence")
+        run_id, session_id, membership_epoch, world_size = next(iter(identities))
+        if world_size != len(self.workers):
+            raise LocalClusterProtocolError("worker HELLO topology is inconsistent")
+        return SessionFence(
+            run_id=run_id,
+            session_id=session_id,
+            membership_epoch=membership_epoch,
+            world_size=world_size,
+        )
 
     def checkpoint_state(
         self,
@@ -757,6 +794,7 @@ class LocalProcessCluster:
             sent: int | None = None
             received: int | None = None
             closed: bool | None = None
+            hello_envelope: Envelope | None = None
             channel = channels.get(status.rank)
             if channel is not None:
                 try:
@@ -764,6 +802,7 @@ class LocalProcessCluster:
                     sent = channel.sent_frame_bytes
                     received = channel.received_frame_bytes
                     closed = channel.closed
+                    hello_envelope = channel.first_received_envelope
                 except BaseException as error:
                     cleanup_errors.append(_error_text(error))
             evidence.append(
@@ -783,6 +822,7 @@ class LocalProcessCluster:
                     sent_frame_bytes=sent,
                     received_frame_bytes=received,
                     channel_closed=closed,
+                    hello_envelope=hello_envelope,
                 )
             )
         return tuple(evidence)

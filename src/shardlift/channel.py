@@ -87,6 +87,7 @@ class PeerChannel:
     """One exact worker connection with semantic framing and outbound sequencing."""
 
     __slots__ = (
+        "_first_received_envelope",
         "_membership_epoch",
         "_next_send_sequence",
         "_rank",
@@ -119,6 +120,7 @@ class PeerChannel:
             step=0,
         )
         self._transport = transport
+        self._first_received_envelope: Envelope | None = None
         self._run_id = run_id
         self._session_id = session_id
         self._membership_epoch = membership_epoch
@@ -146,6 +148,12 @@ class PeerChannel:
     def closed(self) -> bool:
         """Return whether the underlying connection is closed."""
         return self._transport.closed
+
+    @property
+    def first_received_envelope(self) -> Envelope | None:
+        """Return the first identity-fenced inbound envelope, if one was accepted."""
+
+        return self._first_received_envelope
 
     def _envelope(self, *, step: int) -> Envelope:
         return Envelope(
@@ -240,6 +248,8 @@ class PeerChannel:
             raise ChannelReceiveError(
                 f"expected outer message type {message_type.name}, received {frame.message_type.name}"
             )
+        if self._first_received_envelope is None:
+            self._first_received_envelope = frame.envelope
 
     def _received_failure(self, error: Exception) -> ChannelReceiveError:
         self.close()

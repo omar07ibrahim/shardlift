@@ -45,7 +45,7 @@ from shardlift.messages import (
 )
 from shardlift.placement import balanced_ownership
 from shardlift.processes import MAX_TERMINATE_GRACE_SECONDS, WorkerStatus
-from shardlift.protocol import MessageType, SessionFence
+from shardlift.protocol import Envelope, MessageType, SessionFence
 from shardlift.tensor_runtime import (
     MAX_STEP,
     FashionMLP,
@@ -229,6 +229,7 @@ class _FakeChannel:
         self._closed = False
         self._sent = 100 + rank
         self._received = 200 + rank
+        self._first_received_envelope: Envelope | None = None
 
     @property
     def peer(self) -> PeerCredentials:
@@ -245,6 +246,10 @@ class _FakeChannel:
     @property
     def closed(self) -> bool:
         return self._closed
+
+    @property
+    def first_received_envelope(self) -> Envelope | None:
+        return self._first_received_envelope
 
     def send_control(
         self,
@@ -294,6 +299,16 @@ class _FakeChannel:
         self._received += 13
         self.environment.events.append(f"recv:{self.rank}:{message_type.name}")
         if message_type is MessageType.HELLO:
+            if self._first_received_envelope is None:
+                self._first_received_envelope = Envelope(
+                    run_id=RUN_ID,
+                    session_id=SESSION_ID,
+                    membership_epoch=7,
+                    worker_id=f"worker-{self.rank:03d}",
+                    rank=self.rank,
+                    world_size=WORLD_SIZE,
+                    step=0,
+                )
             pid = 4100 + self.rank
             if self.environment.bad_hello_rank == self.rank:
                 pid += 99
@@ -537,6 +552,12 @@ def test_success_runs_sequential_exact_pid_handshakes_and_returns_complete_evide
     assert result.committed_plan.next_cursor == result.distributed_step.next_cursor
     assert result.committed_plan.world_size == WORLD_SIZE
     assert result.initial_logical_root == initial.logical_root
+    assert result.authenticated_fence == SessionFence(
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=7,
+        world_size=WORLD_SIZE,
+    )
     assert cluster.committed_state.logical_root == result.distributed_step.logical_root
     assert cluster.committed_state.global_step == 1
     assert tuple(config.rank for config in environment.configs) == (0, 1, 2)
@@ -552,7 +573,21 @@ def test_success_runs_sequential_exact_pid_handshakes_and_returns_complete_evide
     assert tuple(worker.pid for worker in result.workers) == (4100, 4101, 4102)
     assert all(worker.returncode == 0 and worker.channel_closed for worker in result.workers)
     assert all(worker.peer_pid == worker.pid for worker in result.workers)
+    assert all(type(worker.hello_envelope) is Envelope for worker in result.workers)
     assert all(worker.sent_frame_bytes is not None for worker in result.workers)
+
+    missing_hello = replace(result.workers[0], hello_envelope=None)
+    with pytest.raises(LocalClusterProtocolError, match="HELLO envelope evidence"):
+        replace(result, workers=(missing_hello, *result.workers[1:]))
+
+    first_envelope = result.workers[0].hello_envelope
+    assert type(first_envelope) is Envelope
+    wrong_session = replace(
+        result.workers[0],
+        hello_envelope=replace(first_envelope, session_id="f" * 32),
+    )
+    with pytest.raises(LocalClusterProtocolError, match="one session fence"):
+        replace(result, workers=(wrong_session, *result.workers[1:]))
     welcomes = [
         message
         for _, message_type, _, message in environment.sent_controls

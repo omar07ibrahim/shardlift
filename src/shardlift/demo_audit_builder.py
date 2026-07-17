@@ -116,6 +116,13 @@ _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
 _MAX_INTEGER: Final = (1 << 63) - 1
 _EXPECTED_FINAL_OBJECTS: Final = 84
 _OWNER_UPDATE_TENSORS_PER_CHUNK: Final = 3
+_GROUP_MEMBERSHIP_EPOCHS: Final = {
+    AuditWorkerGroup.W4_COLD: 0,
+    AuditWorkerGroup.W4_STEP2: 1,
+    AuditWorkerGroup.W4_STEP3: 2,
+    AuditWorkerGroup.W4_RECOVERED: 3,
+    AuditWorkerGroup.W3_CONTINUATION: 4,
+}
 
 
 class DemoAuditBuilderError(ValueError):
@@ -322,11 +329,12 @@ class DemoDatasetFileObservation:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DemoClusterResults:
-    """The exact four direct-worker launches whose exits enter the audit."""
+    """The exact five direct-worker launches whose exits enter the audit."""
 
     w4_cold: LocalClusterResult
     w4_step2: LocalClusterResult
     w4_step3: LocalClusterResult
+    w4_recovered: LocalClusterResult
     w3_continuation: LocalClusterResult
 
     def __post_init__(self) -> None:
@@ -620,14 +628,23 @@ def _cluster_state_and_workers(
         StepEventCounts,
     )
     from shardlift.local_cluster import LocalClusterResult, WorkerEvidence
+    from shardlift.protocol import SessionFence
 
     if type(result) is not LocalClusterResult:
         raise DemoAuditBuilderError(f"{group.value} must be an exact LocalClusterResult")
     try:
         result.__post_init__()
+        fence = result.authenticated_fence
         state = result.checkpoint_state(expectations)
     except (AttributeError, RuntimeError, TypeError, ValueError) as error:
         raise DemoAuditBuilderError(f"{group.value} failed committed-state validation") from error
+    if (
+        type(fence) is not SessionFence
+        or fence.run_id != expectations.run_id
+        or fence.membership_epoch != _GROUP_MEMBERSHIP_EPOCHS[group]
+        or fence.world_size != world_size
+    ):
+        raise DemoAuditBuilderError(f"{group.value} launch fence is inconsistent")
     if (
         type(result.distributed_step) is not DistributedStepResult
         or type(result.workers) is not tuple
@@ -700,6 +717,9 @@ def _cluster_state_and_workers(
             AuditWorkerExit(
                 group=group,
                 rank=rank,
+                run_id=fence.run_id,
+                session_id=fence.session_id,
+                membership_epoch=fence.membership_epoch,
                 pid=worker.pid,
                 peer_pid=worker.pid,
                 peer_uid=worker.peer_uid,
@@ -1091,6 +1111,12 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
         AuditWorkerGroup.W4_STEP3,
         world_size=DEMO_WORLD_SIZE,
     )
+    recovered_w4_state, recovered_w4_workers = _cluster_state_and_workers(
+        clusters.w4_recovered,
+        expectations,
+        AuditWorkerGroup.W4_RECOVERED,
+        world_size=DEMO_WORLD_SIZE,
+    )
     continued_state, continued_workers = _cluster_state_and_workers(
         clusters.w3_continuation,
         expectations,
@@ -1118,6 +1144,8 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
     if (
         clusters.w4_step2.initial_logical_root != genesis.manifest.roots.logical_state_sha256
         or clusters.w4_step3.initial_logical_root != candidate_manifest.roots.logical_state_sha256
+        or clusters.w4_recovered.initial_logical_root
+        != recovered.manifest.roots.logical_state_sha256
         or clusters.w3_continuation.initial_logical_root
         != reshard_head.manifest.roots.logical_state_sha256
     ):
@@ -1144,6 +1172,15 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
             "the uninterrupted W4 plans failed trusted ledger reconstruction"
         ) from error
     _require_state_matches(
+        recovered_w4_state,
+        world_size=DEMO_WORLD_SIZE,
+        global_step=reference.manifest.global_step,
+        cursor=reference.manifest.data_cursor.cursor,
+        object_state=reference.object_state,
+        roots=reference.manifest.roots,
+        name="w4_recovered",
+    )
+    _require_state_matches(
         continued_state,
         world_size=DEMO_RECOVERY_WORLD_SIZE,
         global_step=final_head.manifest.global_step,
@@ -1162,6 +1199,15 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
             clusters.w4_step3.committed_plan,
         )
     )
+    recovered_plans = (
+        (clusters.w4_cold.committed_plan, clusters.w4_recovered.committed_plan)
+        if not candidate_installed
+        else (
+            clusters.w4_cold.committed_plan,
+            clusters.w4_step2.committed_plan,
+            clusters.w4_recovered.committed_plan,
+        )
+    )
     continuation_plans = (
         (clusters.w4_cold.committed_plan, clusters.w3_continuation.committed_plan)
         if not candidate_installed
@@ -1174,7 +1220,7 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
     paths = inputs.ledger_paths
     if (
         paths.baseline != baseline_plans
-        or paths.recovered != continuation_plans
+        or paths.recovered != recovered_plans
         or paths.continued != continuation_plans
     ):
         raise DemoAuditBuilderError("ledger path tuples do not match the exact crash branch")
@@ -1262,7 +1308,13 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
             stderr_complete=recovery_observation.stderr_complete,
             output_closed=recovery_observation.output_closed,
         ),
-        workers=(*cold_workers, *step2_workers, *step3_workers, *continued_workers),
+        workers=(
+            *cold_workers,
+            *step2_workers,
+            *step3_workers,
+            *recovered_w4_workers,
+            *continued_workers,
+        ),
     )
     fault = AuditFaultEvidence(
         transcript=crash.transcript,
@@ -1331,6 +1383,10 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
                 resharded_w3=_state_identity(
                     reshard_head.manifest.roots,
                     world_size=DEMO_RECOVERY_WORLD_SIZE,
+                ),
+                recovered_w4=_state_identity(
+                    recovered_w4_state.roots,
+                    world_size=DEMO_WORLD_SIZE,
                 ),
                 final_w3=_state_identity(
                     final_head.manifest.roots,

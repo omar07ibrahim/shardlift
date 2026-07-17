@@ -12,6 +12,7 @@ import shardlift.demo_orchestrator as orchestrator
 from shardlift.demo_artifacts import (
     AUDIT_FILENAME,
     RECOVERED_EVALUATION_FILENAME,
+    RECOVERY_EVIDENCE_FILENAME,
     REFERENCE_EVALUATION_FILENAME,
     DemoArtifactBundle,
     verify_bundle,
@@ -323,6 +324,12 @@ def test_real_fashion_mnist_killer_demo_publishes_verified_bundle(
             bundle.audit.body.checkpoints.reference.logical_state_sha256
             == bundle.audit.body.checkpoints.final.logical_state_sha256
         )
+        assert bundle.audit.body.states.recovered_w4.world_size == 4
+        assert (
+            bundle.audit.body.states.recovered_w4.logical_state_sha256
+            == bundle.audit.body.states.final_w3.logical_state_sha256
+        )
+        assert len(bundle.audit.body.processes.workers) == 19
         assert bundle.audit.body.processes.recovery.returncode == 0
         assert bundle.audit.body.processes.recovery.reaped is True
         assert bundle.audit.body.processes.recovery.evidence_bytes_seen > 0
@@ -332,6 +339,7 @@ def test_real_fashion_mnist_killer_demo_publishes_verified_bundle(
         for name in (
             REFERENCE_EVALUATION_FILENAME,
             RECOVERED_EVALUATION_FILENAME,
+            RECOVERY_EVIDENCE_FILENAME,
             AUDIT_FILENAME,
         ):
             metadata = (run_directory / name).stat()

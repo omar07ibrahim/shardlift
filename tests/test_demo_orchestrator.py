@@ -9,6 +9,8 @@ import pytest
 from helpers.fashion_mnist_fixture import deterministic_fashion_mnist_workload
 
 import shardlift.demo_orchestrator as orchestrator
+from shardlift.checkpoint_authority import RollbackAnchors, VerifiedCheckpointHead
+from shardlift.checkpoint_store import CheckpointStore
 from shardlift.demo_artifacts import (
     AUDIT_FILENAME,
     RECOVERED_EVALUATION_FILENAME,
@@ -17,7 +19,7 @@ from shardlift.demo_artifacts import (
     DemoArtifactBundle,
     verify_bundle,
 )
-from shardlift.killer_demo import DemoCrashBarrier, KillerDemoConfig
+from shardlift.killer_demo import DEMO_SCAN_LIMITS, DemoCrashBarrier, KillerDemoConfig
 from shardlift.tensor_runtime import configure_deterministic_torch
 
 _REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
@@ -328,6 +330,32 @@ def test_real_fashion_mnist_killer_demo_publishes_verified_bundle(
         assert (
             bundle.audit.body.states.recovered_w4.logical_state_sha256
             == bundle.audit.body.states.final_w3.logical_state_sha256
+        )
+        _, trusted_workload = orchestrator._load_workload(config)
+        trusted_expectations = orchestrator._expectations(
+            trusted_workload,
+            bundle.audit.body.inputs.run_id,
+        )
+        reference_identity = bundle.audit.body.checkpoints.reference
+        with CheckpointStore.open(run_directory / "reference-checkpoint") as store:
+            retained_reference = store.recover(
+                trusted_expectations,
+                limits=DEMO_SCAN_LIMITS,
+                anchors=RollbackAnchors(
+                    minimum_generation=reference_identity.generation,
+                    required_ancestor_commit_sha256=reference_identity.commit_sha256,
+                ),
+            )
+        assert type(retained_reference) is VerifiedCheckpointHead
+        assert retained_reference.head.commit_sha256 == reference_identity.commit_sha256
+        assert (
+            retained_reference.head.verified_manifest.manifest_sha256
+            == reference_identity.manifest_sha256
+        )
+        assert retained_reference.manifest.generation == reference_identity.generation
+        assert retained_reference.manifest.global_step == reference_identity.global_step
+        assert len(retained_reference.chain) == (
+            3 if barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME else 2
         )
         assert len(bundle.audit.body.processes.workers) == 19
         assert bundle.audit.body.processes.recovery.returncode == 0

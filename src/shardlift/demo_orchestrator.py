@@ -1070,27 +1070,34 @@ def run_killer_demo(
         timeout_seconds=config.timeout_seconds,
         recovery_head=reference_step2,
     )
-    reference_step3_publication = prepare_training_publication(
-        w4_step3.checkpoint_state(expectations),
-        reference_step2,
-        expectations,
-    )
-    reference_step3_result = _publish(
-        layout,
-        layout.reference_checkpoint,
-        reference_step3_publication,
-        expectations,
-        anchors=_anchors(reference_step2),
-        timeout_seconds=config.timeout_seconds,
-    )
-    reference_step3 = _recover(
-        layout,
-        layout.reference_checkpoint,
-        expectations,
-        _anchors(reference_step3_result.head),
-        timeout_seconds=config.timeout_seconds,
-    )
-    _require_current(reference_step3, name="reference step three")
+    # Retain exactly the W4 head that is evaluated and recorded in the bundle.
+    # The file-fsync branch stops at step two; advancing this store to step three
+    # would leave only a historical evaluation target while recovery selects the
+    # newer sole authority head.  The rename branch needs the third step and
+    # therefore publishes it normally.
+    reference_head = reference_step2
+    if config.barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME:
+        reference_step3_publication = prepare_training_publication(
+            w4_step3.checkpoint_state(expectations),
+            reference_step2,
+            expectations,
+        )
+        reference_step3_result = _publish(
+            layout,
+            layout.reference_checkpoint,
+            reference_step3_publication,
+            expectations,
+            anchors=_anchors(reference_step2),
+            timeout_seconds=config.timeout_seconds,
+        )
+        reference_head = _recover(
+            layout,
+            layout.reference_checkpoint,
+            expectations,
+            _anchors(reference_step3_result.head),
+            timeout_seconds=config.timeout_seconds,
+        )
+        _require_current(reference_head, name="reference step three")
 
     candidate = prepare_training_publication(
         w4_step2.checkpoint_state(expectations),
@@ -1247,11 +1254,6 @@ def run_killer_demo(
     # W4 recovery proof and the W3 reshard proof.  Recovery and reshard time are
     # measured separately and therefore do not include either optimizer step.
     continuation_seconds = recovered_continuation_seconds + _duration(continuation_started)
-    reference_head = (
-        reference_step3
-        if config.barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME
-        else reference_step2
-    )
     reference_evaluation: EvaluationEvidence = evaluate_verified_checkpoint(
         reference_head,
         expectations,

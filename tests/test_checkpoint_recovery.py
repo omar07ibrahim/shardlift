@@ -12,6 +12,7 @@ from typing import cast
 import pytest
 from helpers.checkpoint_fixture import make_candidate, make_expectations, make_latest
 
+import shardlift.checkpoint_recovery as checkpoint_recovery
 from shardlift.checkpoint_authority import (
     CheckpointCandidate,
     CheckpointExpectations,
@@ -26,6 +27,7 @@ from shardlift.checkpoint_recovery import (
     coordinator_recovery_anchor,
     validate_worker_recovery_assignment,
     worker_recovery_assignment,
+    worker_recovery_assignment_from_stream,
     worker_recovery_assignments,
 )
 from shardlift.checkpoint_schema import (
@@ -85,6 +87,21 @@ def _head(
     recovered = finalize_recovery(authority, make_latest(candidates[-1]))
     assert type(recovered) is VerifiedCheckpointHead
     return recovered
+
+
+@pytest.fixture(scope="module")
+def streamed_rank_zero() -> tuple[
+    CheckpointExpectations,
+    WorkerRecoveryAssignment,
+    WorkerRecoveryAnchor,
+]:
+    expectations = make_expectations()
+    assignment = worker_recovery_assignment(
+        _head(expectations, _genesis(expectations)),
+        expectations,
+        rank=0,
+    )
+    return expectations, assignment, coordinator_recovery_anchor(assignment)
 
 
 def test_world_four_assignments_replicate_model_and_partition_only_owned_state() -> None:
@@ -198,6 +215,148 @@ def test_assignment_validator_returns_an_independent_local_semantic_copy() -> No
     assert copied.next_cursor is not assignment.next_cursor
     assert copied.model_chunks is not assignment.model_chunks
     assert copied.owned_states is not assignment.owned_states
+
+
+def test_stream_factory_uses_separate_anchor_without_coordinator_helper(
+    monkeypatch: pytest.MonkeyPatch,
+    streamed_rank_zero: tuple[
+        CheckpointExpectations,
+        WorkerRecoveryAssignment,
+        WorkerRecoveryAnchor,
+    ],
+) -> None:
+    expectations, assignment, anchor = streamed_rank_zero
+
+    def forbidden_helper(_: WorkerRecoveryAssignment) -> WorkerRecoveryAnchor:
+        raise AssertionError("worker stream assembly called the coordinator-only helper")
+
+    monkeypatch.setattr(checkpoint_recovery, "coordinator_recovery_anchor", forbidden_helper)
+    assembled = worker_recovery_assignment_from_stream(
+        anchor=anchor,
+        next_cursor=assignment.next_cursor,
+        model_chunks=assignment.model_chunks,
+        owned_states=assignment.owned_states,
+        expectations=expectations,
+        expected_rank=0,
+        expected_world_size=4,
+    )
+
+    assert assembled == assignment
+    assert assembled is not assignment
+    assert assembled.next_cursor is not assignment.next_cursor
+    assert assembled.model_chunks is not assignment.model_chunks
+    assert assembled.model_chunks[0] is not assignment.model_chunks[0]
+    assert assembled.owned_states is not assignment.owned_states
+    assert assembled.owned_states[0] is not assignment.owned_states[0]
+
+
+def test_stream_factory_rejects_wrong_coverage_order_types_and_tampering(
+    streamed_rank_zero: tuple[
+        CheckpointExpectations,
+        WorkerRecoveryAssignment,
+        WorkerRecoveryAnchor,
+    ],
+) -> None:
+    expectations, assignment, anchor = streamed_rank_zero
+
+    def assemble(
+        *,
+        model_chunks: tuple[ChunkPayload, ...] = assignment.model_chunks,
+        owned_states: tuple[TensorAdamWChunkState, ...] = assignment.owned_states,
+    ) -> WorkerRecoveryAssignment:
+        return worker_recovery_assignment_from_stream(
+            anchor=anchor,
+            next_cursor=assignment.next_cursor,
+            model_chunks=model_chunks,
+            owned_states=owned_states,
+            expectations=expectations,
+            expected_rank=0,
+            expected_world_size=4,
+        )
+
+    with pytest.raises(CheckpointRecoveryError, match="bounded registry"):
+        assemble(model_chunks=assignment.model_chunks[:-1])
+    with pytest.raises(CheckpointRecoveryError, match="bounded registry"):
+        assemble(model_chunks=cast(tuple[ChunkPayload, ...], list(assignment.model_chunks)))
+    with pytest.raises(CheckpointRecoveryError):
+        assemble(
+            model_chunks=(
+                assignment.model_chunks[1],
+                assignment.model_chunks[0],
+                *assignment.model_chunks[2:],
+            )
+        )
+    with pytest.raises(CheckpointRecoveryError, match="expected chunk range"):
+        assemble(owned_states=assignment.owned_states[:-1])
+    with pytest.raises(CheckpointRecoveryError, match="independently copied"):
+        assemble(
+            owned_states=cast(
+                tuple[TensorAdamWChunkState, ...],
+                (*assignment.owned_states[:-1], object()),
+            )
+        )
+    with pytest.raises(CheckpointRecoveryError, match="registry order"):
+        assemble(
+            owned_states=(
+                assignment.owned_states[1],
+                assignment.owned_states[0],
+                *assignment.owned_states[2:],
+            )
+        )
+    first = assignment.owned_states[0]
+    changed_moment = bytes([first.first_moment[0] ^ 1]) + first.first_moment[1:]
+    with pytest.raises(CheckpointRecoveryError, match="state does not match recovery anchor"):
+        assemble(
+            owned_states=(
+                replace(first, first_moment=changed_moment),
+                *assignment.owned_states[1:],
+            )
+        )
+
+
+def test_stream_factory_rejects_bad_anchor_cursor_expectations_and_topology(
+    streamed_rank_zero: tuple[
+        CheckpointExpectations,
+        WorkerRecoveryAssignment,
+        WorkerRecoveryAnchor,
+    ],
+) -> None:
+    expectations, assignment, anchor = streamed_rank_zero
+
+    def assemble(
+        *,
+        selected_anchor: WorkerRecoveryAnchor = anchor,
+        cursor: LedgerCursor = assignment.next_cursor,
+        selected_expectations: CheckpointExpectations = expectations,
+        rank: int = 0,
+        world_size: int = 4,
+    ) -> WorkerRecoveryAssignment:
+        return worker_recovery_assignment_from_stream(
+            anchor=selected_anchor,
+            next_cursor=cursor,
+            model_chunks=assignment.model_chunks,
+            owned_states=assignment.owned_states,
+            expectations=selected_expectations,
+            expected_rank=rank,
+            expected_world_size=world_size,
+        )
+
+    with pytest.raises(CheckpointRecoveryError, match="exact WorkerRecoveryAnchor"):
+        assemble(selected_anchor=cast(WorkerRecoveryAnchor, object()))
+    with pytest.raises(CheckpointRecoveryError, match="recovery anchor"):
+        assemble(selected_anchor=replace(anchor, owner_root="f" * 64))
+    with pytest.raises(CheckpointRecoveryError, match="exact LedgerCursor"):
+        assemble(cursor=cast(LedgerCursor, object()))
+    with pytest.raises(CheckpointRecoveryError, match="next-work cursor"):
+        assemble(cursor=LedgerCursor(1, 0))
+    with pytest.raises(CheckpointRecoveryError, match="authenticated recovery anchor"):
+        assemble(rank=1)
+    with pytest.raises(CheckpointRecoveryError, match="authenticated recovery anchor"):
+        assemble(world_size=3)
+    with pytest.raises(CheckpointRecoveryError, match="plain integer"):
+        assemble(rank=cast(int, True))
+    with pytest.raises(CheckpointRecoveryError, match="state does not match recovery anchor"):
+        assemble(selected_expectations=replace(expectations, run_id="f" * 64))
 
 
 @pytest.mark.parametrize(

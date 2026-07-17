@@ -554,6 +554,92 @@ def validate_worker_recovery_assignment(
         raise CheckpointRecoveryError("worker assignment validation failed") from error
 
 
+def worker_recovery_assignment_from_stream(
+    *,
+    anchor: WorkerRecoveryAnchor,
+    next_cursor: LedgerCursor,
+    model_chunks: tuple[ChunkPayload, ...],
+    owned_states: tuple[TensorAdamWChunkState, ...],
+    expectations: CheckpointExpectations,
+    expected_rank: int,
+    expected_world_size: int,
+) -> WorkerRecoveryAssignment:
+    """Assemble and validate one worker assignment from untrusted stream values.
+
+    ``anchor`` must have arrived in separately authenticated coordinator control
+    metadata before any state frames.  The streamed values supply no source or
+    root claims: those come only from the copied anchor, while local identities
+    and ownership come only from copied expectations and expected topology.
+    """
+    selected_expectations = _snapshot_expectations(expectations)
+    try:
+        trusted = _copy_anchor(anchor)
+        world_size = _plain_integer(
+            expected_world_size,
+            name="expected_world_size",
+            minimum=1,
+            maximum=CHECKPOINT_MAX_WORLD_SIZE,
+        )
+        rank = _plain_integer(
+            expected_rank,
+            name="expected_rank",
+            minimum=0,
+            maximum=world_size - 1,
+        )
+        if trusted.rank != rank or trusted.world_size != world_size:
+            raise CheckpointRecoveryError(
+                "worker stream topology does not match the authenticated recovery anchor"
+            )
+        registry = StateRootRegistry(
+            model_spec=selected_expectations.model_spec,
+            chunk_elements=DEFAULT_CHUNK_ELEMENTS,
+        )
+        ownership = balanced_ownership(len(registry.chunks), world_size)[rank]
+        cursor = _validate_cursor(
+            next_cursor,
+            global_step=trusted.global_step,
+            expectations=selected_expectations,
+        )
+        copied_model = _copy_model_chunks(model_chunks, registry)
+        copied_states = _copy_optimizer_states(
+            owned_states,
+            expected_count=ownership.count,
+        )
+        candidate = _new_assignment(
+            source_generation=trusted.source_generation,
+            source_commit_sha256=trusted.source_commit_sha256,
+            source_manifest_sha256=trusted.source_manifest_sha256,
+            rank=rank,
+            world_size=world_size,
+            ownership=ownership,
+            run_id=selected_expectations.run_id,
+            config_sha256=selected_expectations.config_sha256,
+            dataset_sha256=selected_expectations.dataset_sha256,
+            ledger_sha256=selected_expectations.ledger.ledger_sha256,
+            model_schema_sha256=registry.model_schema_sha256,
+            global_step=trusted.global_step,
+            next_cursor=cursor,
+            model_chunks=copied_model,
+            owned_states=copied_states,
+            model_root=trusted.model_root,
+            optimizer_root=trusted.optimizer_root,
+            training_root=trusted.training_root,
+            logical_root=trusted.logical_root,
+            owner_root=trusted.owner_root,
+        )
+        return validate_worker_recovery_assignment(
+            candidate,
+            selected_expectations,
+            anchor=trusted,
+            expected_rank=rank,
+            expected_world_size=world_size,
+        )
+    except CheckpointRecoveryError:
+        raise
+    except (AttributeError, TypeError, ValueError) as error:
+        raise CheckpointRecoveryError("worker stream assembly failed") from error
+
+
 def worker_recovery_assignments(
     head: VerifiedCheckpointHead,
     expectations: CheckpointExpectations,
@@ -708,5 +794,6 @@ __all__ = [
     "coordinator_recovery_anchor",
     "validate_worker_recovery_assignment",
     "worker_recovery_assignment",
+    "worker_recovery_assignment_from_stream",
     "worker_recovery_assignments",
 ]

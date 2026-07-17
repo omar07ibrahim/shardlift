@@ -32,6 +32,7 @@ from shardlift.audit import (
     AuditLedgerEvidence,
     AuditProcessEvidence,
     AuditPublisherExit,
+    AuditRecoveryExit,
     AuditResources,
     AuditResult,
     AuditSchemaError,
@@ -77,11 +78,11 @@ from shardlift.demo_checkpoint_process import (
 from shardlift.demo_ledger import build_committed_ledger_trace
 from shardlift.demo_recovery_process import (
     DemoRecoveryConfig,
-    DemoRecoveryEvidence,
     encode_recovery_config,
     encode_recovery_evidence,
     validate_recovery_evidence,
 )
+from shardlift.demo_recovery_supervisor import FreshRecoveryObservation
 from shardlift.demo_supervisor import (
     PublisherCrashEvidence,
     publication_fault_events,
@@ -92,7 +93,13 @@ from shardlift.killer_demo import (
     DEMO_WORLD_SIZE,
     DemoCrashBarrier,
 )
-from shardlift.ledger import BatchPlan, DataLedger, LedgerCursor, step_cursor_sha256
+from shardlift.ledger import (
+    LOGICAL_SLOT_COUNT,
+    BatchPlan,
+    DataLedger,
+    LedgerCursor,
+    step_cursor_sha256,
+)
 
 if TYPE_CHECKING:
     from shardlift.evaluation import EvaluationEvidence
@@ -108,6 +115,7 @@ _LOWER_HEX: Final = frozenset("0123456789abcdef")
 _EMPTY_SHA256: Final = hashlib.sha256(b"").hexdigest()
 _MAX_INTEGER: Final = (1 << 63) - 1
 _EXPECTED_FINAL_OBJECTS: Final = 84
+_OWNER_UPDATE_TENSORS_PER_CHUNK: Final = 3
 
 
 class DemoAuditBuilderError(ValueError):
@@ -331,10 +339,11 @@ class DemoCheckpointArtifacts:
 
     genesis_head: VerifiedCheckpointHead
     candidate_publication: PreparedCheckpointPublication
+    reference_head: VerifiedCheckpointHead
     publisher_config: DemoPublisherConfig
     publisher_crash: PublisherCrashEvidence
     recovery_config: DemoRecoveryConfig
-    recovery_evidence: DemoRecoveryEvidence
+    recovery_observation: FreshRecoveryObservation
     latest_before_crash: LatestPointer
     recovered_head: VerifiedCheckpointHead
     reshard_publication: PreparedCheckpointPublication
@@ -605,7 +614,11 @@ def _cluster_state_and_workers(
     *,
     world_size: int,
 ) -> tuple[CommittedCheckpointState, tuple[AuditWorkerExit, ...]]:
-    from shardlift.distributed_step import ChannelByteDelta, DistributedStepResult
+    from shardlift.distributed_step import (
+        ChannelByteDelta,
+        DistributedStepResult,
+        StepEventCounts,
+    )
     from shardlift.local_cluster import LocalClusterResult, WorkerEvidence
 
     if type(result) is not LocalClusterResult:
@@ -623,6 +636,25 @@ def _cluster_state_and_workers(
         or state.world_size != world_size
     ):
         raise DemoAuditBuilderError(f"{group.value} topology is inconsistent")
+    chunk_count = len(state.object_state.model_chunks)
+    expected_events = StepEventCounts(
+        step_plans=world_size,
+        gradient_ready=world_size,
+        gradient_pulls=chunk_count * LOGICAL_SLOT_COUNT,
+        gradient_chunks_received=chunk_count * LOGICAL_SLOT_COUNT,
+        gradient_relays=chunk_count * LOGICAL_SLOT_COUNT,
+        owner_update_tensors=chunk_count * _OWNER_UPDATE_TENSORS_PER_CHUNK,
+        install_chunks=chunk_count * world_size,
+        install_acks=chunk_count * world_size,
+        step_ready=world_size,
+        step_commits=world_size,
+        step_commit_acks=world_size,
+    )
+    if (
+        type(result.distributed_step.events) is not StepEventCounts
+        or result.distributed_step.events != expected_events
+    ):
+        raise DemoAuditBuilderError(f"{group.value} semantic event counts are incomplete")
     deltas = result.distributed_step.channel_bytes
     if type(deltas) is not tuple or len(deltas) != world_size:
         raise DemoAuditBuilderError(f"{group.value} channel evidence is incomplete")
@@ -730,6 +762,9 @@ def _validate_dataset_files(
 def _evaluation_state_binding(evidence: object) -> tuple[object, ...]:
     return (
         getattr(evidence, "run_id", None),
+        getattr(evidence, "source_generation", None),
+        getattr(evidence, "source_commit_sha256", None),
+        getattr(evidence, "source_manifest_sha256", None),
         getattr(evidence, "global_step", None),
         getattr(evidence, "config_sha256", None),
         getattr(evidence, "dataset_sha256", None),
@@ -744,19 +779,22 @@ def _evaluation_state_binding(evidence: object) -> tuple[object, ...]:
 def _state_evaluation_binding(
     expectations: CheckpointExpectations,
     *,
-    global_step: int,
-    roots: ManifestRoots,
+    head: VerifiedCheckpointHead,
 ) -> tuple[object, ...]:
+    manifest = head.manifest
     return (
         expectations.run_id,
-        global_step,
+        manifest.generation,
+        head.head.commit_sha256,
+        head.head.verified_manifest.manifest_sha256,
+        manifest.global_step,
         expectations.config_sha256,
         expectations.dataset_sha256,
         expectations.model_spec.sha256,
-        roots.model_state_sha256,
-        roots.optimizer_state_sha256,
-        roots.training_state_sha256,
-        roots.logical_state_sha256,
+        manifest.roots.model_state_sha256,
+        manifest.roots.optimizer_state_sha256,
+        manifest.roots.training_state_sha256,
+        manifest.roots.logical_state_sha256,
     )
 
 
@@ -815,6 +853,20 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
     ):
         raise DemoAuditBuilderError("candidate_publication is not the fixed W4 step-two commit")
 
+    reference = _validated_head(
+        checkpoints.reference_head,
+        expectations,
+        name="reference_head",
+    )
+    if (
+        reference.pointer_status is not PointerStatus.CURRENT
+        or reference.latest is None
+        or reference.manifest.topology.world_size != DEMO_WORLD_SIZE
+        or reference.manifest.lineage.operation != "training_checkpoint"
+        or len(reference.chain) != reference.manifest.generation + 1
+    ):
+        raise DemoAuditBuilderError("reference_head is not one complete current W4 lineage")
+
     publisher_config = checkpoints.publisher_config
     if type(publisher_config) is not DemoPublisherConfig:
         raise DemoAuditBuilderError("publisher_config must use the exact DemoPublisherConfig type")
@@ -855,24 +907,29 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
         raise DemoAuditBuilderError("publisher_config does not bind the exact candidate")
 
     recovery_config = checkpoints.recovery_config
-    recovery_evidence = checkpoints.recovery_evidence
-    if type(recovery_config) is not DemoRecoveryConfig or type(recovery_evidence) is not (
-        DemoRecoveryEvidence
+    recovery_observation = checkpoints.recovery_observation
+    if type(recovery_config) is not DemoRecoveryConfig or type(recovery_observation) is not (
+        FreshRecoveryObservation
     ):
-        raise DemoAuditBuilderError("recovery config/evidence use invalid exact types")
+        raise DemoAuditBuilderError("recovery config/observation use invalid exact types")
     try:
         recovery_config.__post_init__()
+        recovery_observation.__post_init__()
+        recovery_evidence = recovery_observation.evidence
         recovery_evidence.__post_init__()
         encode_recovery_config(recovery_config)
-        encode_recovery_evidence(recovery_evidence)
+        if encode_recovery_evidence(recovery_evidence) != recovery_observation.stdout:
+            raise DemoAuditBuilderError("recovery observation stdout is not exact evidence")
         validate_recovery_evidence(
             recovery_evidence,
             recovery_config,
-            recovery_evidence.process_pid,
+            recovery_observation.process_pid,
         )
+    except DemoAuditBuilderError:
+        raise
     except (AttributeError, TypeError, ValueError) as error:
         raise DemoAuditBuilderError(
-            "recovery config/evidence failed their trusted binding"
+            "recovery config/observation failed their trusted binding"
         ) from error
     if (
         recovery_config.checkpoint_root != publisher_config.checkpoint_root
@@ -904,6 +961,25 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
 
     barrier = recovery_config.barrier
     candidate_installed = barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME
+    expected_reference_generation = 2 if candidate_installed else 1
+    expected_reference_step = 3 if candidate_installed else 2
+    if (
+        reference.manifest.generation != expected_reference_generation
+        or reference.manifest.global_step != expected_reference_step
+        or len(reference.chain) <= 1
+        or reference.chain[1].commit != candidate_commit
+        or reference.chain[1].verified_manifest.manifest != candidate_manifest
+        or reference.chain[1].verified_manifest.object_state != candidate_state
+        or (
+            not candidate_installed
+            and (
+                reference.head.commit != candidate_commit
+                or reference.manifest != candidate_manifest
+                or reference.object_state != candidate_state
+            )
+        )
+    ):
+        raise DemoAuditBuilderError("reference_head does not extend the exact W4 candidate")
     crash = checkpoints.publisher_crash
     if type(crash) is not PublisherCrashEvidence:
         raise DemoAuditBuilderError("publisher_crash must use the exact evidence type")
@@ -1138,18 +1214,23 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
     except (AttributeError, TypeError, ValueError) as error:
         raise DemoAuditBuilderError("evaluation records failed canonical validation") from error
     reference_state = step3_state if candidate_installed else step2_state
-    reference_roots = reference_state.roots
-    reference_step = reference_state.global_step
+    _require_state_matches(
+        reference_state,
+        world_size=DEMO_WORLD_SIZE,
+        global_step=reference.manifest.global_step,
+        cursor=reference.manifest.data_cursor.cursor,
+        object_state=reference.object_state,
+        roots=reference.manifest.roots,
+        name="reference_head",
+    )
     if _evaluation_state_binding(inputs.reference_evaluation) != _state_evaluation_binding(
         expectations,
-        global_step=reference_step,
-        roots=reference_roots,
+        head=reference,
     ):
-        raise DemoAuditBuilderError("reference evaluation does not bind the W4 baseline state")
+        raise DemoAuditBuilderError("reference evaluation does not bind its exact W4 checkpoint")
     if _evaluation_state_binding(inputs.recovered_evaluation) != _state_evaluation_binding(
         expectations,
-        global_step=final_head.manifest.global_step,
-        roots=final_head.manifest.roots,
+        head=final_head,
     ):
         raise DemoAuditBuilderError("recovered evaluation does not bind the final W3 state")
     try:
@@ -1166,6 +1247,20 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
             pid=publisher.pid,
             stderr_sha256=_EMPTY_SHA256,
             stderr_bytes_seen=0,
+        ),
+        recovery=AuditRecoveryExit(
+            pid=recovery_observation.process_pid,
+            returncode=recovery_observation.returncode,
+            reaped=recovery_observation.reaped,
+            evidence_sha256=hashlib.sha256(recovery_observation.stdout).hexdigest(),
+            evidence_bytes_seen=len(recovery_observation.stdout),
+            evidence_truncated=recovery_observation.stdout_truncated,
+            evidence_complete=recovery_observation.stdout_complete,
+            stderr_sha256=hashlib.sha256(recovery_observation.stderr).hexdigest(),
+            stderr_bytes_seen=len(recovery_observation.stderr),
+            stderr_truncated=recovery_observation.stderr_truncated,
+            stderr_complete=recovery_observation.stderr_complete,
+            output_closed=recovery_observation.output_closed,
         ),
         workers=(*cold_workers, *step2_workers, *step3_workers, *continued_workers),
     )
@@ -1207,6 +1302,7 @@ def _build(inputs: DemoAuditBuilderInputs) -> KillerDemoAudit:
                     world_size=candidate_manifest.topology.world_size,
                     global_step=candidate_manifest.global_step,
                 ),
+                reference=_checkpoint_identity(reference),
                 candidate_installed=candidate_installed,
                 selected=_checkpoint_identity(recovered),
                 recovery_source=recovered.pointer_status.value,

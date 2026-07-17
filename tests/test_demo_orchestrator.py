@@ -245,6 +245,38 @@ def test_invalid_public_inputs_fail_before_creating_a_run_directory(tmp_path: Pa
     assert not config.run_directory.exists()
 
 
+def test_invocation_vector_is_semantically_bound_to_the_validated_config(
+    tmp_path: Path,
+) -> None:
+    config = _config(tmp_path)
+    valid = (
+        "shardlift",
+        "killer-demo",
+        "--barrier",
+        config.barrier.value,
+        "--cache-directory",
+        os.fspath(config.cache_directory),
+        "--run-directory",
+        os.fspath(config.run_directory),
+    )
+    orchestrator._validate_invocation_semantics(config, valid)
+    orchestrator._validate_invocation_semantics(
+        config,
+        (*valid, "--timeout-seconds", "60.0"),
+    )
+
+    invalid = (
+        (*valid[:-1], "/tmp/different-run"),
+        (*valid[:3], "commit-after-rename", *valid[4:]),
+        (*valid, "--timeout-seconds", "30"),
+        valid[:-2],
+        (*valid[:-2], "--cache-directory", os.fspath(config.cache_directory)),
+    )
+    for argv in invalid:
+        with pytest.raises(orchestrator.DemoOrchestratorError, match="invocation_argv"):
+            orchestrator._validate_invocation_semantics(config, argv)
+
+
 @pytest.mark.ml
 @pytest.mark.process
 @pytest.mark.slow
@@ -282,6 +314,19 @@ def test_real_fashion_mnist_killer_demo_publishes_verified_bundle(
         assert bundle.audit.body.checkpoints.final.global_step == (
             3 if barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME else 2
         )
+        assert bundle.audit.body.checkpoints.reference.world_size == 4
+        assert (
+            bundle.audit.body.checkpoints.reference.global_step
+            == bundle.audit.body.checkpoints.final.global_step
+        )
+        assert (
+            bundle.audit.body.checkpoints.reference.logical_state_sha256
+            == bundle.audit.body.checkpoints.final.logical_state_sha256
+        )
+        assert bundle.audit.body.processes.recovery.returncode == 0
+        assert bundle.audit.body.processes.recovery.reaped is True
+        assert bundle.audit.body.processes.recovery.evidence_bytes_seen > 0
+        assert bundle.audit.body.processes.recovery.output_closed is True
         assert bundle.audit.body.evaluation.exact_logits_match is True
         assert not tuple(config.runtime_directory.iterdir())
         for name in (

@@ -48,7 +48,7 @@ from shardlift.checkpoint_plans import (
 from shardlift.checkpoint_schema import CheckpointCommit, LatestPointer, manifest_sha256
 from shardlift.checkpoint_store import CheckpointStore
 from shardlift.checkpoint_writer import CheckpointPublishResult, CheckpointWriter
-from shardlift.demo_artifacts import DemoArtifactBundle, publish_bundle, verify_bundle
+from shardlift.demo_artifacts import DemoArtifactBundle, publish_bundle
 from shardlift.demo_audit_builder import (
     DemoAuditBuilderInputs,
     DemoCheckpointArtifacts,
@@ -63,8 +63,11 @@ from shardlift.demo_audit_builder import (
     invocation_argv_sha256,
 )
 from shardlift.demo_checkpoint_process import DemoPublisherConfig
-from shardlift.demo_recovery_process import DemoRecoveryConfig, DemoRecoveryEvidence
-from shardlift.demo_recovery_supervisor import run_fresh_recovery
+from shardlift.demo_recovery_process import DemoRecoveryConfig
+from shardlift.demo_recovery_supervisor import (
+    FreshRecoveryObservation,
+    run_fresh_recovery_observed,
+)
 from shardlift.demo_supervisor import PublisherCrashEvidence, kill_checkpoint_publisher
 from shardlift.evaluation import (
     EvaluationEvidence,
@@ -87,6 +90,7 @@ from shardlift.killer_demo import (
 )
 from shardlift.ledger import BatchPlan, DataLedger
 from shardlift.local_cluster import LocalClusterResult, LocalProcessCluster
+from shardlift.processes import MAX_TERMINATE_GRACE_SECONDS
 from shardlift.tensor_runtime import configure_deterministic_torch
 from shardlift.workload import FashionMNISTWorkload
 
@@ -135,6 +139,49 @@ class _RunLayout:
 
 def _utc_timestamp() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _validate_invocation_semantics(
+    config: KillerDemoConfig,
+    argv: tuple[str, ...],
+) -> None:
+    invocation_argv_sha256(argv)
+    if len(argv) not in (8, 10) or argv[:2] != ("shardlift", "killer-demo"):
+        raise DemoOrchestratorError("invocation_argv does not name one exact killer-demo")
+    allowed = {
+        "--run-directory",
+        "--cache-directory",
+        "--barrier",
+        "--timeout-seconds",
+    }
+    values: dict[str, str] = {}
+    for index in range(2, len(argv), 2):
+        flag, value = argv[index : index + 2]
+        if flag not in allowed or flag in values:
+            raise DemoOrchestratorError("invocation_argv contains an unknown or duplicate option")
+        values[flag] = value
+    if set(values) not in (
+        {"--run-directory", "--cache-directory", "--barrier"},
+        allowed,
+    ):
+        raise DemoOrchestratorError("invocation_argv omits a required killer-demo option")
+    expected = {
+        "--run-directory": os.fspath(config.run_directory),
+        "--cache-directory": os.fspath(config.cache_directory),
+        "--barrier": config.barrier.value,
+    }
+    if any(values[name] != value for name, value in expected.items()):
+        raise DemoOrchestratorError("invocation_argv disagrees with the validated demo config")
+    timeout_text = values.get("--timeout-seconds")
+    if timeout_text is None:
+        timeout_matches = config.timeout_seconds == MAX_TERMINATE_GRACE_SECONDS
+    else:
+        try:
+            timeout_matches = float(timeout_text) == config.timeout_seconds
+        except ValueError:
+            timeout_matches = False
+    if not timeout_matches:
+        raise DemoOrchestratorError("invocation_argv timeout disagrees with the demo config")
 
 
 def _duration(started: float) -> float:
@@ -872,7 +919,7 @@ def run_killer_demo(
     config.__post_init__()
     if type(invocation_argv) is not tuple:
         raise DemoOrchestratorError("invocation_argv must be an exact tuple")
-    invocation_argv_sha256(invocation_argv)
+    _validate_invocation_semantics(config, invocation_argv)
 
     started_at = _utc_timestamp()
     invocation_id = secrets.token_hex(16)
@@ -897,6 +944,8 @@ def run_killer_demo(
         label="cache_directory",
     )
     environment_start = _environment_snapshot(repository)
+    if environment_start.git_dirty:
+        raise DemoOrchestratorError("source checkout must be clean before the killer demo")
     layout = _create_run_layout(config)
     _dataset, workload = _load_workload(config)
     dataset_files = _observe_dataset_files(config.cache_directory)
@@ -1076,7 +1125,7 @@ def run_killer_demo(
     # The isolated child is intentionally the first checkpoint reader after the
     # publisher has been reaped.  Do not insert parent-side store inspection here.
     recovery_started = time.monotonic()
-    recovery_evidence: DemoRecoveryEvidence = run_fresh_recovery(
+    recovery_observation: FreshRecoveryObservation = run_fresh_recovery_observed(
         recovery_config,
         timeout_seconds=config.timeout_seconds,
     )
@@ -1208,10 +1257,11 @@ def run_killer_demo(
             checkpoints=DemoCheckpointArtifacts(
                 genesis_head=precrash,
                 candidate_publication=candidate,
+                reference_head=reference_head,
                 publisher_config=publisher_config,
                 publisher_crash=publisher_crash,
                 recovery_config=recovery_config,
-                recovery_evidence=recovery_evidence,
+                recovery_observation=recovery_observation,
                 latest_before_crash=latest_before_crash,
                 recovered_head=recovered,
                 reshard_publication=reshard_publication,
@@ -1231,26 +1281,22 @@ def run_killer_demo(
         recovered_evaluation=recovered_evaluation,
         audit=audit,
     )
-    _validate_layout(layout)
-    publish_bundle(layout.root, bundle)
-    persisted = verify_bundle(layout.root)
-    _validate_layout(layout)
     trusted_reference = verify_evaluation_evidence(
-        persisted.reference_evaluation,
+        bundle.reference_evaluation,
         reference_head,
         expectations,
         workload,
         config.cache_directory,
     )
     trusted_recovered = verify_evaluation_evidence(
-        persisted.recovered_evaluation,
+        bundle.recovered_evaluation,
         final_head,
         expectations,
         workload,
         config.cache_directory,
     )
     verify_audit_evaluation_binding(
-        persisted.audit,
+        bundle.audit,
         trusted_reference,
         trusted_recovered,
     )
@@ -1258,7 +1304,10 @@ def run_killer_demo(
         raise DemoOrchestratorError("environment changed during artifact verification")
     _require_empty_runtime(layout.runtime)
     _validate_layout(layout)
-    return persisted
+    # ``audit.json`` is the durable commit marker.  Everything that can fail
+    # under the caller's trust model must finish before publication installs it.
+    publish_bundle(layout.root, bundle)
+    return bundle
 
 
 __all__ = [

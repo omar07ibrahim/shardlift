@@ -28,6 +28,7 @@ from shardlift.audit import (
     AuditLedgerEvidence,
     AuditProcessEvidence,
     AuditPublisherExit,
+    AuditRecoveryExit,
     AuditResources,
     AuditResult,
     AuditStateIdentity,
@@ -197,7 +198,7 @@ def _evaluation_record(
         "fixed_probes": {
             "logits": {
                 "encoding": "ieee754-f32le-row-major",
-                "float_hex": [[0.0.hex()] * 10 for _ in range(FIXED_PROBE_COUNT)],
+                "float_hex": [[(0.0).hex()] * 10 for _ in range(FIXED_PROBE_COUNT)],
                 "sha256": hashlib.sha256(zero_logits).hexdigest(),
                 "shape": [FIXED_PROBE_COUNT, 10],
             },
@@ -275,7 +276,7 @@ def _bundle() -> DemoArtifactBundle:
         generation=1,
         commit=_hex("2"),
         manifest=_hex("6"),
-        logical_root=_hex("6"),
+        logical_root=final_logical,
         world_size=4,
         global_step=2,
     )
@@ -315,9 +316,9 @@ def _bundle() -> DemoArtifactBundle:
         encode_canonical_json(
             _evaluation_record(
                 run_id=run_id,
-                generation=20,
-                commit_sha256=_hex("f"),
-                manifest_sha256=_hex("0"),
+                generation=candidate.generation,
+                commit_sha256=candidate.commit_sha256,
+                manifest_sha256=candidate.manifest_sha256,
                 global_step=final.global_step,
                 config_sha256=config_sha256,
                 dataset_sha256=dataset_sha256,
@@ -401,11 +402,17 @@ def _bundle() -> DemoArtifactBundle:
                 stderr_sha256=_EMPTY_SHA256,
                 stderr_bytes_seen=0,
             ),
+            recovery=AuditRecoveryExit(
+                pid=901,
+                evidence_sha256=_hex("9"),
+                evidence_bytes_seen=1,
+            ),
             workers=workers,
         ),
         checkpoints=AuditCheckpointEvidence(
             genesis=genesis,
             candidate=candidate,
+            reference=candidate,
             candidate_installed=False,
             selected=genesis,
             recovery_source="current",
@@ -505,7 +512,9 @@ def test_round_trip_uses_exact_names_private_modes_and_immutable_marker(
         publish_bundle(directory, bundle)
 
 
-def test_audit_is_installed_last(tmp_path: Path, bundle: DemoArtifactBundle, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_audit_is_installed_last(
+    tmp_path: Path, bundle: DemoArtifactBundle, monkeypatch: pytest.MonkeyPatch
+) -> None:
     directory = _private_directory(tmp_path)
     installed: list[str] = []
     real_install = production_install_immutable
@@ -1185,7 +1194,9 @@ def test_invalid_canonical_audit_is_reported_as_bundle_validation_error(
     audit = directory / AUDIT_FILENAME
     audit.write_bytes(b"{}")
     audit.chmod(0o600)
-    with pytest.raises(DemoArtifactValidationError, match="persisted demo artifact bundle is invalid"):
+    with pytest.raises(
+        DemoArtifactValidationError, match="persisted demo artifact bundle is invalid"
+    ):
         verify_bundle(directory)
 
 
@@ -1332,7 +1343,9 @@ def test_root_inspection_and_same_inode_directory_change_are_rejected(
                 "stat",
                 lambda *args, **kwargs: (_ for _ in ()).throw(OSError("injected root stat")),
             )
-            with pytest.raises(DemoArtifactFilesystemError, match="cannot inspect bundle directory"):
+            with pytest.raises(
+                DemoArtifactFilesystemError, match="cannot inspect bundle directory"
+            ):
                 artifacts_module._root_snapshot(root)
 
     changed_directory = _private_directory(tmp_path / "changed")

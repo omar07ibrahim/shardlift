@@ -62,8 +62,10 @@ from shardlift.demo_checkpoint_process import DemoPublisherConfig
 from shardlift.demo_recovery_process import (
     DemoRecoveryConfig,
     DemoRecoveryEvidence,
+    encode_recovery_evidence,
     recovery_config_sha256,
 )
+from shardlift.demo_recovery_supervisor import FreshRecoveryObservation
 from shardlift.demo_supervisor import PublisherCrashEvidence, publication_fault_events
 from shardlift.distributed_step import (
     ChannelByteDelta,
@@ -84,7 +86,7 @@ from shardlift.killer_demo import (
     DEMO_SUBSET_COUNT,
     DemoCrashBarrier,
 )
-from shardlift.ledger import BatchPlan, DataLedger, step_cursor_sha256
+from shardlift.ledger import LOGICAL_SLOT_COUNT, BatchPlan, DataLedger, step_cursor_sha256
 from shardlift.local_cluster import LocalClusterResult, WorkerEvidence
 from shardlift.processes import WorkerStatus
 from shardlift.workload import FashionMNISTWorkload
@@ -163,6 +165,7 @@ def _cluster(
     initial_logical_root: str,
     pid_base: int,
 ) -> LocalClusterResult:
+    chunk_count = len(state.object_state.model_chunks)
     workers = tuple(
         WorkerEvidence(
             rank=rank,
@@ -201,7 +204,19 @@ def _cluster(
             optimizer_root=state.roots.optimizer_state_sha256,
             training_root=state.roots.training_state_sha256,
             logical_root=state.roots.logical_state_sha256,
-            events=StepEventCounts(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            events=StepEventCounts(
+                step_plans=plan.world_size,
+                gradient_ready=plan.world_size,
+                gradient_pulls=chunk_count * LOGICAL_SLOT_COUNT,
+                gradient_chunks_received=chunk_count * LOGICAL_SLOT_COUNT,
+                gradient_relays=chunk_count * LOGICAL_SLOT_COUNT,
+                owner_update_tensors=chunk_count * 3,
+                install_chunks=chunk_count * plan.world_size,
+                install_acks=chunk_count * plan.world_size,
+                step_ready=plan.world_size,
+                step_commits=plan.world_size,
+                step_commit_acks=plan.world_size,
+            ),
             channel_bytes=deltas,
         ),
         committed_plan=plan,
@@ -306,6 +321,27 @@ def _recovery_evidence(config: DemoRecoveryConfig, *, process_pid: int) -> DemoR
     )
 
 
+def _recovery_observation(
+    config: DemoRecoveryConfig,
+    *,
+    process_pid: int,
+) -> FreshRecoveryObservation:
+    evidence = _recovery_evidence(config, process_pid=process_pid)
+    return FreshRecoveryObservation(
+        evidence=evidence,
+        process_pid=process_pid,
+        returncode=0,
+        stdout=encode_recovery_evidence(evidence),
+        stderr=b"",
+        reaped=True,
+        stdout_truncated=False,
+        stdout_complete=True,
+        stderr_truncated=False,
+        stderr_complete=True,
+        output_closed=True,
+    )
+
+
 @pytest.fixture(scope="module")
 def workload_case() -> tuple[FashionMNISTWorkload, CheckpointExpectations]:
     split = FashionMNISTSplit(
@@ -390,6 +426,17 @@ def _inputs(
         parent=published_candidate,
     )
     installed = barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME
+    reference_candidate = step3_candidate if installed else published_candidate
+    reference_candidates = (
+        (genesis_candidate, published_candidate, step3_candidate)
+        if installed
+        else (genesis_candidate, published_candidate)
+    )
+    reference_head = _head(
+        expectations,
+        reference_candidates,
+        reference_candidate,
+    )
     selected_candidates = (
         (genesis_candidate, published_candidate) if installed else (genesis_candidate,)
     )
@@ -533,8 +580,7 @@ def _inputs(
         expected_latest_manifest_sha256=manifest_sha256(genesis_candidate.manifest),
         expected_replayed_batches=0 if installed else 1,
     )
-    recovery_evidence = _recovery_evidence(recovery_config, process_pid=1_002)
-    reference_candidate = step3_candidate if installed else published_candidate
+    recovery_observation = _recovery_observation(recovery_config, process_pid=1_002)
     reference_evaluation = _evaluated_evidence(
         run_id=expectations.run_id,
         generation=reference_candidate.manifest.generation,
@@ -613,10 +659,11 @@ def _inputs(
         checkpoints=DemoCheckpointArtifacts(
             genesis_head=genesis_head,
             candidate_publication=candidate_publication,
+            reference_head=reference_head,
             publisher_config=publisher_config,
             publisher_crash=crash,
             recovery_config=recovery_config,
-            recovery_evidence=recovery_evidence,
+            recovery_observation=recovery_observation,
             latest_before_crash=cast(LatestPointer, genesis_head.latest),
             recovered_head=selected_head,
             reshard_publication=reshard_publication,
@@ -655,6 +702,17 @@ def test_builder_constructs_exact_canonical_audit_for_both_crash_outcomes(
     assert audit.body.checkpoints.candidate_installed is installed
     assert audit.body.checkpoints.replayed_steps == (0 if installed else 1)
     assert audit.body.checkpoints.final.global_step == (3 if installed else 2)
+    assert audit.body.checkpoints.reference == builder_module._checkpoint_identity(
+        inputs.checkpoints.reference_head
+    )
+    assert audit.body.checkpoints.reference.world_size == 4
+    observation = inputs.checkpoints.recovery_observation
+    assert audit.body.processes.recovery.pid == observation.process_pid
+    assert (
+        audit.body.processes.recovery.evidence_sha256
+        == hashlib.sha256(observation.stdout).hexdigest()
+    )
+    assert audit.body.processes.recovery.evidence_bytes_seen == len(observation.stdout)
     assert audit.body.resources.checkpoint_object_count == 84
     final = inputs.checkpoints.final_publication
     manifest = final.plan.manifest
@@ -703,6 +761,15 @@ def test_builder_rejects_cross_artifact_tampering(
     inputs = _inputs(DemoCrashBarrier.COMMIT_AFTER_FILE_FSYNC, workload_case)
     mutations: list[DemoAuditBuilderInputs] = []
     mutations.append(replace(inputs, dataset_files=tuple(reversed(inputs.dataset_files))))
+    mutations.append(
+        replace(
+            inputs,
+            checkpoints=replace(
+                inputs.checkpoints,
+                reference_head=inputs.checkpoints.genesis_head,
+            ),
+        )
+    )
     mutations.append(
         replace(
             inputs,
@@ -767,6 +834,27 @@ def test_file_fsync_rejects_forged_step3_sample_sequence(
 
     with pytest.raises(DemoAuditBuilderError, match="uninterrupted W4 plans"):
         build_killer_demo_audit(changed)
+
+
+def test_builder_rejects_reference_evaluation_source_crossbinding(
+    workload_case: tuple[FashionMNISTWorkload, CheckpointExpectations],
+) -> None:
+    inputs = _inputs(DemoCrashBarrier.COMMIT_AFTER_RENAME, workload_case)
+    head = inputs.checkpoints.reference_head
+    wrong_source = _evaluated_evidence(
+        run_id=inputs.expectations.run_id,
+        generation=head.manifest.generation,
+        commit="f" * 64,
+        manifest=head.head.verified_manifest.manifest_sha256,
+        global_step=head.manifest.global_step,
+        config_sha256=inputs.expectations.config_sha256,
+        dataset_sha256=inputs.expectations.dataset_sha256,
+        model_schema_sha256=inputs.expectations.model_spec.sha256,
+        roots=head.manifest.roots,
+    )
+
+    with pytest.raises(DemoAuditBuilderError, match="exact W4 checkpoint"):
+        build_killer_demo_audit(replace(inputs, reference_evaluation=wrong_source))
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), -1.0, -0.0, 1])
@@ -1052,6 +1140,17 @@ def test_cluster_helper_rejects_protocol_topology_channel_and_worker_tampering(
                 short_workers, expectations, AuditWorkerGroup.W4_COLD, world_size=4
             )
 
+        bad_events = replace(result.distributed_step.events, step_plans=0)
+        event_step = replace(result.distributed_step, events=bad_events)
+        incomplete_events = _unsafe_replace(result, distributed_step=event_step)
+        with pytest.raises(DemoAuditBuilderError, match="semantic event counts"):
+            builder_module._cluster_state_and_workers(
+                incomplete_events,
+                expectations,
+                AuditWorkerGroup.W4_COLD,
+                world_size=4,
+            )
+
         short_step = _unsafe_replace(
             result.distributed_step,
             channel_bytes=result.distributed_step.channel_bytes[:-1],
@@ -1206,12 +1305,18 @@ def _install_fast_checkpoint_prefix(
         *,
         name: str,
     ) -> tuple[PreparedCheckpointPublication, CheckpointCommit, ManifestObjectState]:
-        del name
         selected = cast(PreparedCheckpointPublication, value)
+        object_states = {
+            "candidate_publication": (
+                inputs.checkpoints.reference_head.chain[1].verified_manifest.object_state
+            ),
+            "reshard_publication": inputs.checkpoints.reshard_head.object_state,
+            "final_publication": inputs.checkpoints.final_head.object_state,
+        }
         return (
             selected,
             builder_module._publication_commit(selected),
-            inputs.checkpoints.genesis_head.object_state,
+            object_states[name],
         )
 
     monkeypatch.setattr(builder_module, "_snapshot_workload_and_expectations", snapshot)
@@ -1234,7 +1339,7 @@ def test_build_exact_type_and_canonical_failure_gates(
         ),
         replace(
             checkpoints,
-            recovery_evidence=cast(DemoRecoveryEvidence, object()),
+            recovery_observation=cast(FreshRecoveryObservation, object()),
         ),
         replace(
             checkpoints,
@@ -1426,5 +1531,5 @@ def test_golden_audit_bytes_are_stable(
     )
     assert (
         hashlib.sha256(encode_audit(audit)).hexdigest()
-        == "7a6342c7914002961759db7845ecd67225dda78210b5b8dd0a2ecac102b407b9"
+        == "399c204b590b2a780171337edb5df060c341e4b5544086ee50b2965857f4199f"
     )

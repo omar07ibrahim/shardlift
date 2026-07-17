@@ -12,6 +12,7 @@ import os
 import sys
 import warnings
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Literal, NoReturn, cast
 
@@ -48,6 +49,7 @@ from shardlift.checkpoint_plans import (  # noqa: E402
 )
 from shardlift.checkpoint_schema import (  # noqa: E402
     CheckpointCommit,
+    CheckpointManifest,
     ManifestObjectState,
     ManifestRoots,
     manifest_sha256,
@@ -61,6 +63,7 @@ from shardlift.tensor_runtime import logical_run_state_root  # noqa: E402
 from shardlift.workload import FashionMNISTWorkload  # noqa: E402
 
 Mode = Literal["publish", "recover"]
+RecoveryOutcome = Literal["precommit-current", "postrename-stale"]
 
 FIXTURE_SEED: Final = 101
 RUN_SEED: Final = 211
@@ -78,18 +81,40 @@ _GATE_SCAN_LIMITS: Final = CheckpointScanLimits(
     max_commit_entries=4,
     max_manifest_entries=8,
     max_object_fanout_entries=256,
-    max_object_entries_per_fanout=256,
-    max_total_object_entries=256,
+    max_object_entries_per_fanout=512,
+    max_total_object_entries=512,
     max_staging_entries=4,
     max_staged_entries_per_transaction=8,
     max_total_staged_entries=16,
     max_ref_entries=4,
     max_total_content_read_bytes=16 * 1024 * 1024,
 )
+_PUBLISH_OPTIONS: Final = frozenset(("--mode", "--root", "--genesis-commit-sha256", "--control-fd"))
+_RECOVER_OPTIONS: Final = frozenset(
+    (
+        "--mode",
+        "--root",
+        "--recovery-outcome",
+        "--minimum-generation",
+        "--required-ancestor-commit-sha256",
+    )
+)
+_ALL_OPTIONS: Final = _PUBLISH_OPTIONS | _RECOVER_OPTIONS
 
 
 class _UsageError(ValueError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class _Invocation:
+    mode: Mode
+    root: Path
+    genesis_commit_sha256: str | None
+    control_fd: int | None
+    recovery_outcome: RecoveryOutcome | None
+    minimum_generation: int | None
+    required_ancestor_commit_sha256: str | None
 
 
 class _Parser(argparse.ArgumentParser):
@@ -106,8 +131,11 @@ def _parser() -> _Parser:
     )
     parser.add_argument("--mode", required=True)
     parser.add_argument("--root", required=True)
-    parser.add_argument("--genesis-commit-sha256", required=True)
+    parser.add_argument("--genesis-commit-sha256")
     parser.add_argument("--control-fd")
+    parser.add_argument("--recovery-outcome")
+    parser.add_argument("--minimum-generation")
+    parser.add_argument("--required-ancestor-commit-sha256")
     return parser
 
 
@@ -128,8 +156,22 @@ def _root_path(raw: object) -> Path:
 
 def _digest(raw: object) -> str:
     if type(raw) is not str or len(raw) != 64 or not set(raw) <= _LOWER_HEX:
-        raise _UsageError("invalid genesis commit digest")
+        raise _UsageError("invalid commit digest")
     return raw
+
+
+def _minimum_generation(raw: object) -> int:
+    if type(raw) is not str or not raw or not raw.isascii() or not raw.isdecimal():
+        raise _UsageError("invalid minimum generation")
+    if len(raw) > 19 or (raw != "0" and raw.startswith("0")):
+        raise _UsageError("minimum generation is not canonical")
+    try:
+        value = int(raw)
+    except ValueError as error:
+        raise _UsageError("invalid minimum generation") from error
+    if value < 0 or value > (1 << 63) - 1:
+        raise _UsageError("minimum generation is out of range")
+    return value
 
 
 def _control_fd(raw: object) -> int:
@@ -206,14 +248,72 @@ def _logical_root(
     )
 
 
-def _recover_genesis(
+def _require_checkpoint_state(
+    manifest: CheckpointManifest,
+    object_state: ManifestObjectState,
+    oracle: OracleStepResult,
+    expectations: CheckpointExpectations,
+    *,
+    label: str,
+) -> None:
+    _require(manifest.global_step == oracle.global_step, f"{label} global step differs")
+    _require(
+        manifest.data_cursor.cursor == oracle.next_cursor,
+        f"{label} cursor differs",
+    )
+    _require(object_state.model_chunks == oracle.model_chunks, f"{label} model bytes differ")
+    _require(object_state.optimizer_states == oracle.states, f"{label} optimizer bytes differ")
+    _require(
+        manifest.roots.model_state_sha256 == oracle.model_root,
+        f"{label} model root differs",
+    )
+    _require(
+        manifest.roots.optimizer_state_sha256 == oracle.optimizer_root,
+        f"{label} optimizer root differs",
+    )
+    _require(
+        manifest.roots.training_state_sha256 == oracle.training_root,
+        f"{label} training root differs",
+    )
+    _require(
+        manifest.roots.logical_state_sha256 == _logical_root(expectations, oracle),
+        f"{label} logical root differs",
+    )
+
+
+def _require_latest_points_to(
+    head: VerifiedCheckpointHead,
+    *,
+    generation: int,
+    commit_sha256: str,
+    manifest_sha256_value: str,
+) -> None:
+    latest = head.latest
+    _require(latest is not None, "LATEST is missing")
+    if latest is None:
+        raise RuntimeError("LATEST is missing")
+    _require(latest.run_id == RUN_ID, "LATEST run ID differs")
+    _require(latest.generation == generation, "LATEST generation differs")
+    _require(latest.commit_sha256 == commit_sha256, "LATEST commit differs")
+    _require(latest.manifest_sha256 == manifest_sha256_value, "LATEST manifest differs")
+
+
+def _recover_and_verify(
     root: Path,
-    genesis_commit_sha256: str,
-) -> tuple[VerifiedCheckpointHead, FashionMNISTWorkload]:
+    *,
+    outcome: RecoveryOutcome,
+    minimum_generation: int,
+    required_ancestor_commit_sha256: str,
+) -> tuple[
+    VerifiedCheckpointHead,
+    CheckpointExpectations,
+    FashionMNISTWorkload,
+    DataLedger,
+]:
     expectations, workload, ledger = _context()
     anchors = RollbackAnchors(
-        minimum_generation=0,
-        required_ancestor_commit_sha256=genesis_commit_sha256,
+        minimum_generation=minimum_generation,
+        required_ancestor_commit_sha256=required_ancestor_commit_sha256,
     )
     with CheckpointStore.open(root) as store:
         recovered = store.recover(
@@ -224,35 +324,104 @@ def _recover_genesis(
         )
     _require(type(recovered) is VerifiedCheckpointHead, "recovery did not select a verified head")
     head = cast(VerifiedCheckpointHead, recovered)
-    _require(head.head.commit_sha256 == genesis_commit_sha256, "selected commit is not genesis")
-    _require(head.manifest.generation == 0, "selected generation is not zero")
-    _require(head.manifest.global_step == 1, "selected checkpoint is not step one")
-    _require(head.manifest.topology.world_size == WORLD_SIZE, "selected topology is not four")
-    _require(head.pointer_status is PointerStatus.CURRENT, "LATEST is not current at genesis")
-    _require(len(head.chain) == 1, "selected authority is not the single genesis node")
+    _require(
+        head.head.commit_sha256 == required_ancestor_commit_sha256,
+        "selected head differs from the external rollback anchor",
+    )
 
     initial_plan = ledger.plan(ledger.initial_cursor(), world_size=WORLD_SIZE)
-    oracle = run_oracle_step(workload, initial_plan)
-    logical_root = _logical_root(expectations, oracle)
-    _require(head.object_state.model_chunks == oracle.model_chunks, "genesis model bytes differ")
-    _require(head.object_state.optimizer_states == oracle.states, "genesis optimizer bytes differ")
-    _require(head.manifest.roots.model_state_sha256 == oracle.model_root, "model root differs")
-    _require(
-        head.manifest.roots.optimizer_state_sha256 == oracle.optimizer_root,
-        "optimizer root differs",
+    step_one = run_oracle_step(workload, initial_plan)
+    genesis_node = head.chain[0]
+    genesis_manifest = genesis_node.verified_manifest.manifest
+    _require(genesis_node.generation == 0, "authority does not begin at generation zero")
+    _require(genesis_node.parent_commit_sha256 is None, "genesis commit has a parent")
+    _require(genesis_manifest.parent_manifest_sha256 is None, "genesis manifest has a parent")
+    _require(genesis_manifest.topology.world_size == WORLD_SIZE, "genesis topology is not four")
+    _require(genesis_manifest.lineage.operation == "snapshot", "genesis is not a snapshot")
+    _require(genesis_manifest.lineage.source_world_size is None, "genesis has a source topology")
+    _require(genesis_manifest.lineage.target_world_size == WORLD_SIZE, "genesis target differs")
+    _require_checkpoint_state(
+        genesis_manifest,
+        genesis_node.verified_manifest.object_state,
+        step_one,
+        expectations,
+        label="genesis",
     )
-    _require(
-        head.manifest.roots.training_state_sha256 == oracle.training_root,
-        "training root differs",
+    _require_latest_points_to(
+        head,
+        generation=0,
+        commit_sha256=genesis_node.commit_sha256,
+        manifest_sha256_value=genesis_node.verified_manifest.manifest_sha256,
     )
-    _require(head.manifest.roots.logical_state_sha256 == logical_root, "logical root differs")
-    return head, workload
+
+    if outcome == "precommit-current":
+        _require(minimum_generation == 0, "precommit recovery minimum is not zero")
+        _require(len(head.chain) == 1, "precommit authority is not exactly genesis")
+        _require(head.head is genesis_node, "precommit head is not genesis")
+        _require(head.pointer_status is PointerStatus.CURRENT, "genesis LATEST is not current")
+    else:
+        _require(outcome == "postrename-stale", "recovery outcome is invalid")
+        _require(minimum_generation == 1, "post-rename recovery minimum is not one")
+        _require(len(head.chain) == 2, "post-rename authority is not two generations")
+        training_node = head.chain[1]
+        training_manifest = training_node.verified_manifest.manifest
+        _require(training_node is head.head, "post-rename head is not generation one")
+        _require(training_node.generation == 1, "post-rename generation is not one")
+        _require(
+            training_node.parent_commit_sha256 == genesis_node.commit_sha256,
+            "training commit parent differs",
+        )
+        _require(
+            training_node.commit.parent_manifest_sha256
+            == genesis_node.verified_manifest.manifest_sha256,
+            "training commit parent manifest differs",
+        )
+        _require(
+            training_manifest.parent_manifest_sha256
+            == genesis_node.verified_manifest.manifest_sha256,
+            "training manifest parent differs",
+        )
+        _require(
+            training_manifest.topology.world_size == WORLD_SIZE,
+            "training topology is not four",
+        )
+        _require(
+            training_manifest.lineage.operation == "training_checkpoint",
+            "generation one is not a training checkpoint",
+        )
+        _require(
+            training_manifest.lineage.source_world_size == WORLD_SIZE,
+            "training source topology differs",
+        )
+        _require(
+            training_manifest.lineage.target_world_size == WORLD_SIZE,
+            "training target topology differs",
+        )
+        step_two_plan = ledger.plan(step_one.next_cursor, world_size=WORLD_SIZE)
+        step_two = run_oracle_step(
+            workload,
+            step_two_plan,
+            prior_states=step_one.states,
+        )
+        _require_checkpoint_state(
+            training_manifest,
+            training_node.verified_manifest.object_state,
+            step_two,
+            expectations,
+            label="training checkpoint",
+        )
+        _require(head.pointer_status is PointerStatus.STALE, "post-rename LATEST is not stale")
+    return head, expectations, workload, ledger
 
 
 def _publish(root: Path, genesis_commit_sha256: str, control_fd: int) -> None:
     with CheckpointFaultControl.adopt(control_fd, timeout_seconds=300.0) as control:
-        expectations, _workload, ledger = _context()
-        parent, workload = _recover_genesis(root, genesis_commit_sha256)
+        parent, expectations, workload, ledger = _recover_and_verify(
+            root,
+            outcome="precommit-current",
+            minimum_generation=0,
+            required_ancestor_commit_sha256=genesis_commit_sha256,
+        )
         plan = ledger.plan(parent.manifest.data_cursor.cursor, world_size=WORLD_SIZE)
         oracle = run_oracle_step(
             workload,
@@ -313,39 +482,95 @@ def _publish(root: Path, genesis_commit_sha256: str, control_fd: int) -> None:
         )
 
 
-def _arguments(argv: Sequence[str] | None) -> tuple[Mode, Path, str, int | None]:
-    namespace = _parser().parse_args(None if argv is None else list(argv))
+def _closed_argv(argv: Sequence[str] | None) -> tuple[str, ...]:
+    source = sys.argv[1:] if argv is None else argv
+    raw = tuple(source)
+    if not raw or len(raw) > 10 or len(raw) % 2 != 0 or any(type(item) is not str for item in raw):
+        raise _UsageError("invalid helper argument vector")
+    options = raw[::2]
+    if any(option not in _ALL_OPTIONS for option in options):
+        raise _UsageError("invalid helper option")
+    if len(set(options)) != len(options):
+        raise _UsageError("duplicate helper option")
+    return raw
+
+
+def _arguments(argv: Sequence[str] | None) -> _Invocation:
+    raw = _closed_argv(argv)
+    namespace = _parser().parse_args(list(raw))
     raw_mode = namespace.mode
     if type(raw_mode) is not str or raw_mode not in ("publish", "recover"):
         raise _UsageError("invalid mode")
     mode = cast(Mode, raw_mode)
     root = _root_path(namespace.root)
-    genesis_commit_sha256 = _digest(namespace.genesis_commit_sha256)
-    raw_control_fd = namespace.control_fd
+    options = frozenset(raw[::2])
     if mode == "publish":
-        if raw_control_fd is None:
-            raise _UsageError("publication requires a control fd")
-        return mode, root, genesis_commit_sha256, _control_fd(raw_control_fd)
-    if raw_control_fd is not None:
-        raise _UsageError("recovery does not accept a control fd")
-    return mode, root, genesis_commit_sha256, None
+        if options != _PUBLISH_OPTIONS:
+            raise _UsageError("publication options are incomplete or mixed")
+        return _Invocation(
+            mode=mode,
+            root=root,
+            genesis_commit_sha256=_digest(namespace.genesis_commit_sha256),
+            control_fd=_control_fd(namespace.control_fd),
+            recovery_outcome=None,
+            minimum_generation=None,
+            required_ancestor_commit_sha256=None,
+        )
+
+    if options != _RECOVER_OPTIONS:
+        raise _UsageError("recovery options are incomplete or mixed")
+    raw_outcome = namespace.recovery_outcome
+    if type(raw_outcome) is not str or raw_outcome not in (
+        "precommit-current",
+        "postrename-stale",
+    ):
+        raise _UsageError("invalid recovery outcome")
+    outcome = cast(RecoveryOutcome, raw_outcome)
+    minimum_generation = _minimum_generation(namespace.minimum_generation)
+    expected_minimum = 0 if outcome == "precommit-current" else 1
+    if minimum_generation != expected_minimum:
+        raise _UsageError("recovery outcome and minimum generation disagree")
+    return _Invocation(
+        mode=mode,
+        root=root,
+        genesis_commit_sha256=None,
+        control_fd=None,
+        recovery_outcome=outcome,
+        minimum_generation=minimum_generation,
+        required_ancestor_commit_sha256=_digest(namespace.required_ancestor_commit_sha256),
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         _require_isolated_invocation()
-        mode, root, genesis_commit_sha256, control_fd = _arguments(argv)
+        invocation = _arguments(argv)
     except (_UsageError, SystemExit):
         _stderr("invalid invocation")
         return EXIT_USAGE_ERROR
 
     try:
-        if mode == "publish":
-            if control_fd is None:
+        if invocation.mode == "publish":
+            if invocation.control_fd is None or invocation.genesis_commit_sha256 is None:
                 raise _UsageError("publication control fd is missing")
-            _publish(root, genesis_commit_sha256, control_fd)
+            _publish(
+                invocation.root,
+                invocation.genesis_commit_sha256,
+                invocation.control_fd,
+            )
         else:
-            _recover_genesis(root, genesis_commit_sha256)
+            if (
+                invocation.recovery_outcome is None
+                or invocation.minimum_generation is None
+                or invocation.required_ancestor_commit_sha256 is None
+            ):
+                raise _UsageError("recovery contract is missing")
+            _recover_and_verify(
+                invocation.root,
+                outcome=invocation.recovery_outcome,
+                minimum_generation=invocation.minimum_generation,
+                required_ancestor_commit_sha256=invocation.required_ancestor_commit_sha256,
+            )
     except Exception as error:
         _stderr(f"runtime failure: {type(error).__name__}")
         return EXIT_RUNTIME_FAILURE

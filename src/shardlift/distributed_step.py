@@ -155,6 +155,76 @@ class PreparedStepCandidate:
     logical_root: str
 
 
+def _copy_chunk_state(state: TensorAdamWChunkState) -> TensorAdamWChunkState:
+    return TensorAdamWChunkState(
+        chunk_id=state.chunk_id,
+        parameter=state.parameter,
+        first_moment=state.first_moment,
+        second_moment=state.second_moment,
+        step=state.step,
+    )
+
+
+def _copy_prepared_candidate(candidate: PreparedStepCandidate) -> PreparedStepCandidate:
+    """Return a callback-owned snapshot with no shared mutable dataclass objects."""
+
+    return PreparedStepCandidate(
+        global_step=candidate.global_step,
+        next_cursor=LedgerCursor(
+            epoch=candidate.next_cursor.epoch,
+            batch=candidate.next_cursor.batch,
+        ),
+        states=tuple(_copy_chunk_state(state) for state in candidate.states),
+        model_root=candidate.model_root,
+        optimizer_root=candidate.optimizer_root,
+        training_root=candidate.training_root,
+        logical_root=candidate.logical_root,
+    )
+
+
+def _copy_step_result(result: DistributedStepResult) -> DistributedStepResult:
+    """Return an isolated callback view of one already committed result."""
+
+    events = result.events
+    return DistributedStepResult(
+        global_step=result.global_step,
+        next_cursor=LedgerCursor(
+            epoch=result.next_cursor.epoch,
+            batch=result.next_cursor.batch,
+        ),
+        states=tuple(_copy_chunk_state(state) for state in result.states),
+        model_chunks=tuple(
+            ChunkPayload(chunk_id=chunk.chunk_id, payload=chunk.payload)
+            for chunk in result.model_chunks
+        ),
+        model_root=result.model_root,
+        optimizer_root=result.optimizer_root,
+        training_root=result.training_root,
+        logical_root=result.logical_root,
+        events=StepEventCounts(
+            step_plans=events.step_plans,
+            gradient_ready=events.gradient_ready,
+            gradient_pulls=events.gradient_pulls,
+            gradient_chunks_received=events.gradient_chunks_received,
+            gradient_relays=events.gradient_relays,
+            owner_update_tensors=events.owner_update_tensors,
+            install_chunks=events.install_chunks,
+            install_acks=events.install_acks,
+            step_ready=events.step_ready,
+            step_commits=events.step_commits,
+            step_commit_acks=events.step_commit_acks,
+        ),
+        channel_bytes=tuple(
+            ChannelByteDelta(
+                rank=delta.rank,
+                sent_frame_bytes=delta.sent_frame_bytes,
+                received_frame_bytes=delta.received_frame_bytes,
+            )
+            for delta in result.channel_bytes
+        ),
+    )
+
+
 @dataclass(slots=True)
 class _MutableCounts:
     step_plans: int = 0
@@ -669,7 +739,7 @@ def _run_distributed_step(
     )
     if on_prepared is not None:
         try:
-            on_prepared(prepared_candidate)
+            on_prepared(_copy_prepared_candidate(prepared_candidate))
         except BaseException as error:
             raise DistributedStepError(
                 "prepared step callback failed before the first commit frame"
@@ -733,7 +803,7 @@ def _run_distributed_step(
     )
     try:
         if on_commit is not None:
-            on_commit(committed_result)
+            on_commit(_copy_step_result(committed_result))
     except BaseException:
         return committed_result
     try:

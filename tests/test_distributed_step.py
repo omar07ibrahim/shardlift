@@ -697,6 +697,28 @@ def test_prepared_candidate_is_complete_and_precedes_every_commit_frame() -> Non
     assert candidate.logical_root == result.logical_root == scenario.expected_logical_root
 
 
+def test_prepared_callback_cannot_mutate_the_authoritative_commit_candidate() -> None:
+    scenario = build_scenario()
+
+    def corrupt_callback_view(candidate: PreparedStepCandidate) -> None:
+        object.__setattr__(candidate, "logical_root", "f" * 64)
+        object.__setattr__(candidate.next_cursor, "epoch", 99)
+        object.__setattr__(candidate.states[0], "parameter", b"corrupt")
+
+    result = run_scenario(scenario, on_prepared=corrupt_callback_view)
+
+    assert result.logical_root == scenario.expected_logical_root
+    assert result.next_cursor == LedgerCursor(epoch=1, batch=0)
+    assert result.states == scenario.pending_states
+    for channel in scenario.channels:
+        commit = next(
+            message
+            for message_type, message, _ in channel.sent_controls
+            if message_type is MessageType.STEP_COMMIT
+        )
+        assert commit.body["state_root"] == scenario.expected_logical_root
+
+
 @pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt, SystemExit])
 def test_prepared_callback_failure_is_precommit_and_closes_every_channel(
     error_type: type[BaseException],
@@ -1085,6 +1107,27 @@ def test_commit_callback_runs_once_only_after_every_exact_ack() -> None:
     assert uncertain_observed == []
 
 
+def test_commit_callback_cannot_mutate_the_returned_committed_result() -> None:
+    scenario = build_scenario()
+    observed: list[DistributedStepResult] = []
+
+    def corrupt_callback_view(result: DistributedStepResult) -> None:
+        observed.append(result)
+        object.__setattr__(result, "logical_root", "f" * 64)
+        object.__setattr__(result.next_cursor, "epoch", 99)
+        object.__setattr__(result.states[0], "parameter", b"corrupt")
+        object.__setattr__(result.model_chunks[0], "payload", b"corrupt")
+
+    result = run_scenario(scenario, on_commit=corrupt_callback_view)
+
+    assert len(observed) == 1
+    assert result is not observed[0]
+    assert result.logical_root == scenario.expected_logical_root
+    assert result.next_cursor == LedgerCursor(epoch=1, batch=0)
+    assert result.states == scenario.pending_states
+    assert result.model_chunks[0].payload == scenario.pending_states[0].parameter
+
+
 @pytest.mark.parametrize(
     "error_type",
     [RuntimeError, KeyboardInterrupt, SystemExit],
@@ -1106,7 +1149,8 @@ def test_commit_callback_base_exception_cannot_reverse_committed_result(
     result = run_scenario(scenario, on_commit=fail_after_observing_commit)
 
     assert callback_calls == 1
-    assert result is observed[0]
+    assert result is not observed[0]
+    assert result == observed[0]
     assert result.logical_root == scenario.expected_logical_root
     assert all(
         delta.sent_frame_bytes is None and delta.received_frame_bytes is None

@@ -38,6 +38,7 @@ def _config(**changes: object) -> WorkerSessionConfig:
         "model_seed": MODEL_SEED,
         "max_steps": 7,
         "timeout_seconds": 2.5,
+        "restore_required": False,
     }
     values.update(changes)
     return WorkerSessionConfig(**cast(Any, values))
@@ -68,8 +69,11 @@ def workload() -> FashionMNISTWorkload:
     )
 
 
-def test_config_has_deterministic_bounded_canonical_round_trip() -> None:
-    config = _config(timeout_seconds=1)
+@pytest.mark.parametrize("restore_required", [False, True])
+def test_config_has_deterministic_bounded_canonical_round_trip(
+    restore_required: bool,
+) -> None:
+    config = _config(timeout_seconds=1, restore_required=restore_required)
 
     first = config.encode()
     second = config.encode()
@@ -79,6 +83,7 @@ def test_config_has_deterministic_bounded_canonical_round_trip() -> None:
     assert WorkerSessionConfig.decode(first) == config
     assert config.timeout_seconds == 1.0
     assert _document(config)["schema"] == WORKER_SESSION_SCHEMA
+    assert _document(config)["restore_required"] is restore_required
     with pytest.raises(FrozenInstanceError):
         config.rank = 0  # type: ignore[misc]
 
@@ -113,6 +118,9 @@ def test_config_has_deterministic_bounded_canonical_round_trip() -> None:
         ("model_seed", 1 << 63),
         ("max_steps", -1),
         ("max_steps", 1 << 64),
+        ("restore_required", 0),
+        ("restore_required", 1),
+        ("restore_required", None),
         ("timeout_seconds", False),
         ("timeout_seconds", "2"),
         ("timeout_seconds", 0.0),
@@ -150,13 +158,14 @@ def test_decode_rejects_non_bytes_and_empty_input() -> None:
 @pytest.mark.parametrize(
     ("field", "replacement"),
     [
-        ("schema", "shardlift.worker-session.v2"),
+        ("schema", "shardlift.worker-session.v1"),
         ("schema", 1),
         ("timeout_seconds_binary64", "0x1p+0"),
         ("timeout_seconds_binary64", "inf"),
         ("timeout_seconds_binary64", "0x1p+999999999999999999"),
         ("coordinator_pid", True),
         ("world_size", "3"),
+        ("restore_required", 1),
     ],
 )
 def test_decode_rejects_wrong_schema_types_and_timeout_spellings(
@@ -173,14 +182,50 @@ def test_decode_rejects_wrong_schema_types_and_timeout_spellings(
 
 def test_decode_rejects_missing_and_unknown_fields() -> None:
     missing = _document(_config())
-    del missing["rank"]
+    del missing["restore_required"]
     unknown = _document(_config())
-    unknown["future"] = 1
+    unknown["checkpoint_state"] = "f" * 64
 
     with pytest.raises(WorkerSessionConfigError):
         WorkerSessionConfig.decode(encode_canonical_json(missing))
     with pytest.raises(WorkerSessionConfigError):
         WorkerSessionConfig.decode(encode_canonical_json(unknown))
+
+
+def test_decode_rejects_complete_legacy_v1_document() -> None:
+    legacy = _document(_config())
+    del legacy["restore_required"]
+    legacy["schema"] = "shardlift.worker-session.v1"
+
+    with pytest.raises(WorkerSessionConfigError):
+        WorkerSessionConfig.decode(encode_canonical_json(legacy))
+
+
+def test_restore_negotiation_adds_no_checkpoint_payload_to_bounded_config() -> None:
+    expected_keys = {
+        "coordinator_gid",
+        "coordinator_pid",
+        "coordinator_uid",
+        "max_steps",
+        "membership_epoch",
+        "model_seed",
+        "rank",
+        "restore_required",
+        "run_id",
+        "schema",
+        "session_id",
+        "socket_path",
+        "timeout_seconds_binary64",
+        "world_size",
+    }
+    cold = _config(restore_required=False)
+    restore = _config(restore_required=True)
+
+    assert set(_document(cold)) == expected_keys
+    assert set(_document(restore)) == expected_keys
+    assert len(cold.encode()) < MAX_WORKER_SESSION_CONFIG_BYTES
+    assert len(restore.encode()) < MAX_WORKER_SESSION_CONFIG_BYTES
+    assert len(restore.encode()) <= len(cold.encode())
 
 
 class _FakeTransport:

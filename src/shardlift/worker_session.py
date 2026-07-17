@@ -20,7 +20,7 @@ from shardlift.worker_loop import WorkerLoopResult, run_worker_loop
 from shardlift.worker_runtime import WorkerRuntime
 from shardlift.workload import MAX_MODEL_SEED, FashionMNISTWorkload
 
-WORKER_SESSION_SCHEMA = "shardlift.worker-session.v1"
+WORKER_SESSION_SCHEMA = "shardlift.worker-session.v2"
 MAX_WORKER_SESSION_CONFIG_BYTES = 4096
 _MAX_SIGNED_CREDENTIAL = (1 << 31) - 1
 _MAX_U64 = (1 << 64) - 1
@@ -32,6 +32,7 @@ _CONFIG_KEYS = {
     "membership_epoch",
     "model_seed",
     "rank",
+    "restore_required",
     "run_id",
     "schema",
     "session_id",
@@ -77,6 +78,13 @@ def _exact_integer(document: dict[str, JSONValue], name: str) -> int:
     return value
 
 
+def _exact_boolean(document: dict[str, JSONValue], name: str) -> bool:
+    value = document[name]
+    if type(value) is not bool:
+        raise WorkerSessionConfigError(f"{name} must be a boolean")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class WorkerSessionConfig:
     """Closed, bounded identity passed from a coordinator to one spawned rank."""
@@ -93,6 +101,7 @@ class WorkerSessionConfig:
     model_seed: int
     max_steps: int
     timeout_seconds: float
+    restore_required: bool = False
 
     def __post_init__(self) -> None:
         if type(self.socket_path) is not str:
@@ -152,6 +161,8 @@ class WorkerSessionConfig:
             maximum=MAX_MODEL_SEED,
         )
         _plain_integer("max_steps", self.max_steps, minimum=0, maximum=_MAX_U64)
+        if type(self.restore_required) is not bool:
+            raise WorkerSessionConfigError("restore_required must be an exact boolean")
 
         timeout = self.timeout_seconds
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
@@ -174,6 +185,7 @@ class WorkerSessionConfig:
             "membership_epoch": self.membership_epoch,
             "model_seed": self.model_seed,
             "rank": self.rank,
+            "restore_required": self.restore_required,
             "run_id": self.run_id,
             "schema": WORKER_SESSION_SCHEMA,
             "session_id": self.session_id,
@@ -229,6 +241,7 @@ class WorkerSessionConfig:
                 model_seed=_exact_integer(document, "model_seed"),
                 max_steps=_exact_integer(document, "max_steps"),
                 timeout_seconds=timeout,
+                restore_required=_exact_boolean(document, "restore_required"),
             )
         except (CanonicalJSONError, KeyError, OverflowError, TypeError, ValueError) as error:
             if isinstance(error, WorkerSessionConfigError):

@@ -1,15 +1,16 @@
 """Durable adjacent evidence bundle for one completed killer-demo run.
 
-The two canonical evaluation records are installed first.  The canonical audit
-is installed last and is therefore the bundle's commit marker.  Publication is
-immutable and no-replace: an orphan evaluation left by an interrupted attempt
-may be reused only when its exact bytes and private-file metadata match.  An
-exceptional random staging file is deliberately left for a trusted janitor;
-publication never performs race-prone pathname cleanup after failure.
+The two canonical evaluation records and isolated recovery record are installed
+first.  The canonical audit is installed last and is therefore the bundle's
+commit marker.  Publication is immutable and no-replace: orphan evidence left
+by an interrupted attempt may be reused only when its exact bytes and
+private-file metadata match.  An exceptional random staging file is deliberately
+left for a trusted janitor; publication never performs race-prone pathname
+cleanup after failure.
 
 Bundle verification is deliberately structural.  It proves canonical codecs,
-safe local file identities, stored evidence hashes, and the audit/evaluation
-binding.  A caller that trusts persisted ML results must additionally invoke
+safe local file identities, stored evidence hashes, and the audit/evidence
+bindings.  A caller that trusts persisted ML results must additionally invoke
 ``verify_evaluation_evidence`` with trusted checkpoint, workload, and dataset
 inputs; this module does not perform that recomputation.
 """
@@ -50,10 +51,12 @@ from shardlift.checkpoint_write_io import (
 )
 
 if TYPE_CHECKING:
+    from shardlift.demo_recovery_process import DemoRecoveryEvidence
     from shardlift.evaluation import EvaluationEvidence
 
 REFERENCE_EVALUATION_FILENAME: Final = "reference-evaluation.json"
 RECOVERED_EVALUATION_FILENAME: Final = "recovered-evaluation.json"
+RECOVERY_EVIDENCE_FILENAME: Final = "recovery-evidence.json"
 AUDIT_FILENAME: Final = "audit.json"
 
 _READ_FLAGS: Final = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
@@ -81,17 +84,116 @@ class DemoArtifactPublicationUncertainError(DemoArtifactFilesystemError):
     """The audit marker may exist but final bytes or durability were not confirmed."""
 
 
+def _verify_audit_recovery_binding(
+    audit: KillerDemoAudit,
+    recovery_evidence: DemoRecoveryEvidence,
+    recovery_bytes: bytes,
+) -> None:
+    """Bind one canonical child record to every reconstructible audit fact."""
+
+    from shardlift.demo_recovery_process import DemoRecoveryEvidence
+    from shardlift.killer_demo import DemoCrashBarrier
+
+    if (
+        type(audit) is not KillerDemoAudit
+        or type(recovery_evidence) is not DemoRecoveryEvidence
+        or type(recovery_bytes) is not bytes
+        or not recovery_bytes
+    ):
+        raise DemoArtifactValidationError(
+            "recovery binding requires exact audit, evidence, and canonical bytes"
+        )
+
+    body = audit.body
+    process = body.processes.recovery
+    inputs = body.inputs
+    checkpoints = body.checkpoints
+    selected = checkpoints.selected
+    genesis = checkpoints.genesis
+    ledger = body.ledger
+    evidence_sha256 = hashlib.sha256(recovery_bytes).hexdigest()
+    if not hmac.compare_digest(evidence_sha256, process.evidence_sha256):
+        raise DemoArtifactValidationError("recovery evidence digest differs from audit")
+    if len(recovery_bytes) != process.evidence_bytes_seen:
+        raise DemoArtifactValidationError("recovery evidence byte count differs from audit")
+    if recovery_evidence.process_pid != process.pid:
+        raise DemoArtifactValidationError("recovery evidence PID differs from audit")
+    if recovery_evidence.barrier.checkpoint_barrier is not body.fault.event.barrier:
+        raise DemoArtifactValidationError("recovery evidence barrier differs from audit")
+
+    exact_bindings = (
+        ("run ID", recovery_evidence.run_id, inputs.run_id),
+        ("dataset", recovery_evidence.dataset_sha256, inputs.dataset_sha256),
+        ("configuration", recovery_evidence.config_sha256, inputs.configuration_sha256),
+        ("workload", recovery_evidence.workload_sha256, inputs.workload_sha256),
+        ("minimum generation", recovery_evidence.minimum_generation, selected.generation),
+        (
+            "required ancestor",
+            recovery_evidence.required_ancestor_commit_sha256,
+            selected.commit_sha256,
+        ),
+        ("selected generation", recovery_evidence.generation, selected.generation),
+        ("selected global step", recovery_evidence.global_step, selected.global_step),
+        ("selected world size", recovery_evidence.world_size, selected.world_size),
+        ("selected commit", recovery_evidence.commit_sha256, selected.commit_sha256),
+        ("selected manifest", recovery_evidence.manifest_sha256, selected.manifest_sha256),
+        (
+            "selected logical state",
+            recovery_evidence.logical_state_sha256,
+            selected.logical_state_sha256,
+        ),
+        ("recovery source", recovery_evidence.pointer_status, checkpoints.recovery_source),
+        ("genesis commit", recovery_evidence.genesis_commit_sha256, genesis.commit_sha256),
+        (
+            "genesis manifest",
+            recovery_evidence.genesis_manifest_sha256,
+            genesis.manifest_sha256,
+        ),
+        ("chain length", recovery_evidence.chain_length, selected.generation + 1),
+        ("LATEST generation", recovery_evidence.latest_generation, genesis.generation),
+        (
+            "LATEST commit",
+            recovery_evidence.latest_commit_sha256,
+            checkpoints.latest_at_recovery_commit_sha256,
+        ),
+        (
+            "LATEST manifest",
+            recovery_evidence.latest_manifest_sha256,
+            genesis.manifest_sha256,
+        ),
+        ("checkpoint replay count", recovery_evidence.replayed_batches, checkpoints.replayed_steps),
+        ("ledger replay count", recovery_evidence.replayed_batches, ledger.replayed_batches),
+    )
+    for label, actual, expected in exact_bindings:
+        if actual != expected:
+            raise DemoArtifactValidationError(f"recovery evidence {label} differs from audit")
+
+    candidate_installed = recovery_evidence.barrier is DemoCrashBarrier.COMMIT_AFTER_RENAME
+    if checkpoints.candidate_installed is not candidate_installed:
+        raise DemoArtifactValidationError("recovery evidence outcome differs from audit")
+    if not hmac.compare_digest(
+        recovery_evidence.latest_commit_sha256,
+        checkpoints.latest_before_crash_commit_sha256,
+    ):
+        raise DemoArtifactValidationError("recovery evidence pre-crash LATEST differs from audit")
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DemoArtifactBundle:
     """Exact canonical DTO for one structurally verified adjacent bundle."""
 
     reference_evaluation: EvaluationEvidence
     recovered_evaluation: EvaluationEvidence
+    recovery_evidence: DemoRecoveryEvidence
     audit: KillerDemoAudit
 
     def __post_init__(self) -> None:
         if type(self) is not DemoArtifactBundle:
             raise DemoArtifactValidationError("bundle must use the exact DemoArtifactBundle type")
+        from shardlift.demo_recovery_process import (
+            DemoRecoveryEvidence,
+            encode_recovery_evidence,
+        )
         from shardlift.evaluation import (
             EvaluationError,
             EvaluationEvidence,
@@ -101,21 +203,28 @@ class DemoArtifactBundle:
         if (
             type(self.reference_evaluation) is not EvaluationEvidence
             or type(self.recovered_evaluation) is not EvaluationEvidence
+            or type(self.recovery_evidence) is not DemoRecoveryEvidence
             or type(self.audit) is not KillerDemoAudit
         ):
             raise DemoArtifactValidationError("bundle members must use their exact DTO types")
         try:
             encode_evaluation_evidence(self.reference_evaluation)
             encode_evaluation_evidence(self.recovered_evaluation)
+            recovery_bytes = encode_recovery_evidence(self.recovery_evidence)
             encode_audit(self.audit)
             verify_audit_evaluation_binding(
                 self.audit,
                 self.reference_evaluation,
                 self.recovered_evaluation,
             )
+            _verify_audit_recovery_binding(
+                self.audit,
+                self.recovery_evidence,
+                recovery_bytes,
+            )
         except (AuditSchemaError, EvaluationError, TypeError, ValueError) as error:
             raise DemoArtifactValidationError(
-                "bundle evaluation records do not match the canonical audit"
+                "bundle evidence records do not match the canonical audit"
             ) from error
 
 
@@ -165,7 +274,9 @@ def _publish_immutable_file(
         except FileExistsError as error:
             # O_EXCL means this process did not create the colliding name.  It
             # must never be unlinked by our cleanup path.
-            raise DemoArtifactCollisionError("exclusive temporary artifact name already exists") from error
+            raise DemoArtifactCollisionError(
+                "exclusive temporary artifact name already exists"
+            ) from error
         os.fstat(descriptor)
         write_all(descriptor, encoded, label="staged demo artifact")
         fsync_descriptor(descriptor, label="staged demo artifact")
@@ -223,7 +334,7 @@ def _publish_immutable_file(
                     "audit marker was installed but its durable bytes could not be confirmed"
                 ) from error
             raise DemoArtifactFilesystemError(
-                "evaluation artifact installation could not be durably confirmed"
+                "evidence artifact installation could not be durably confirmed"
             ) from error
     except BaseException:
         if descriptor >= 0:
@@ -256,21 +367,26 @@ def publish_bundle(
     directory: str | os.PathLike[str],
     bundle: DemoArtifactBundle,
 ) -> None:
-    """Durably publish two evaluations and then the immutable audit commit marker.
+    """Durably publish three evidence records, then the immutable audit marker.
 
     The directory must already exist, be owned by the effective user, and have
     mode 0700.  A failure before audit installation can leave byte-identical
-    orphan evaluations or a private random staging file, but cannot create
+    orphan evidence or a private random staging file, but cannot create
     ``audit.json``.
     """
 
     if type(bundle) is not DemoArtifactBundle:
         raise DemoArtifactValidationError("publish_bundle requires an exact bundle DTO")
     bundle.__post_init__()
+    from shardlift.demo_recovery_process import (
+        RECOVERY_EVIDENCE_MAX_BYTES,
+        encode_recovery_evidence,
+    )
     from shardlift.evaluation import MAX_EVALUATION_EVIDENCE_BYTES, encode_evaluation_evidence
 
     reference_bytes = encode_evaluation_evidence(bundle.reference_evaluation)
     recovered_bytes = encode_evaluation_evidence(bundle.recovered_evaluation)
+    recovery_bytes = encode_recovery_evidence(bundle.recovery_evidence)
     audit_bytes = encode_audit(bundle.audit)
     marker_installed = False
     try:
@@ -293,8 +409,16 @@ def publish_bundle(
                 maximum_bytes=MAX_EVALUATION_EVIDENCE_BYTES,
                 commit_marker=False,
             )
-            # Revalidate both durable evidence records immediately before the
-            # audit commit marker.  A same-UID peer may have changed either
+            _publish_immutable_file(
+                directory_fd,
+                root.device,
+                RECOVERY_EVIDENCE_FILENAME,
+                recovery_bytes,
+                maximum_bytes=RECOVERY_EVIDENCE_MAX_BYTES,
+                commit_marker=False,
+            )
+            # Revalidate all three durable evidence records immediately before
+            # the audit commit marker.  A same-UID peer may have changed any
             # pathname after its individual publication returned.
             exact_regular_exists(
                 directory_fd,
@@ -311,6 +435,14 @@ def publish_bundle(
                 expected_uid=os.geteuid(),
                 root_device=root.device,
                 label=RECOVERED_EVALUATION_FILENAME,
+            )
+            exact_regular_exists(
+                directory_fd,
+                RECOVERY_EVIDENCE_FILENAME,
+                recovery_bytes,
+                expected_uid=os.geteuid(),
+                root_device=root.device,
+                label=RECOVERY_EVIDENCE_FILENAME,
             )
             _publish_immutable_file(
                 directory_fd,
@@ -334,7 +466,9 @@ def publish_bundle(
             raise DemoArtifactPublicationUncertainError(
                 "audit marker exists but bundle publication did not finish cleanly"
             ) from error
-        raise DemoArtifactFilesystemError("cannot publish the private demo artifact bundle") from error
+        raise DemoArtifactFilesystemError(
+            "cannot publish the private demo artifact bundle"
+        ) from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -437,9 +571,7 @@ def _revalidate_pinned_artifact(directory_fd: int, artifact: _PinnedArtifact) ->
         _metadata_identity(descriptor_metadata) != expected
         or _metadata_identity(pathname_metadata) != expected
     ):
-        raise DemoArtifactFilesystemError(
-            f"artifact {artifact.name} changed during verification"
-        )
+        raise DemoArtifactFilesystemError(f"artifact {artifact.name} changed during verification")
 
 
 def _read_pinned_artifact(directory_fd: int, artifact: _PinnedArtifact) -> bytes:
@@ -515,6 +647,12 @@ def verify_bundle(directory: str | os.PathLike[str]) -> DemoArtifactBundle:
     :func:`shardlift.evaluation.verify_evaluation_evidence` with trusted inputs.
     """
 
+    from shardlift.demo_recovery_process import (
+        RECOVERY_EVIDENCE_MAX_BYTES,
+        DemoRecoveryProcessError,
+        DemoRecoveryProcessUsageError,
+        decode_recovery_evidence,
+    )
     from shardlift.evaluation import (
         MAX_EVALUATION_EVIDENCE_BYTES,
         EvaluationError,
@@ -535,6 +673,7 @@ def verify_bundle(directory: str | os.PathLike[str]) -> DemoArtifactBundle:
                     (AUDIT_FILENAME, AUDIT_MAX_BYTES),
                     (REFERENCE_EVALUATION_FILENAME, MAX_EVALUATION_EVIDENCE_BYTES),
                     (RECOVERED_EVALUATION_FILENAME, MAX_EVALUATION_EVIDENCE_BYTES),
+                    (RECOVERY_EVIDENCE_FILENAME, RECOVERY_EVIDENCE_MAX_BYTES),
                 ):
                     opened.append(
                         _open_pinned_artifact(
@@ -544,7 +683,7 @@ def verify_bundle(directory: str | os.PathLike[str]) -> DemoArtifactBundle:
                             maximum_bytes=maximum_bytes,
                         )
                     )
-                audit_bytes, reference_bytes, recovered_bytes = (
+                audit_bytes, reference_bytes, recovered_bytes, recovery_bytes = (
                     _read_pinned_artifact(directory_fd, artifact) for artifact in opened
                 )
                 try:
@@ -552,6 +691,7 @@ def verify_bundle(directory: str | os.PathLike[str]) -> DemoArtifactBundle:
                     expected = audit.body.evaluation
                     reference_sha256 = hashlib.sha256(reference_bytes).hexdigest()
                     recovered_sha256 = hashlib.sha256(recovered_bytes).hexdigest()
+                    recovery_sha256 = hashlib.sha256(recovery_bytes).hexdigest()
                     if not hmac.compare_digest(
                         reference_sha256,
                         expected.reference_evidence_sha256,
@@ -566,17 +706,39 @@ def verify_bundle(directory: str | os.PathLike[str]) -> DemoArtifactBundle:
                         raise DemoArtifactValidationError(
                             "recovered evaluation digest differs from audit"
                         )
+                    recovery_process = audit.body.processes.recovery
+                    if not hmac.compare_digest(
+                        recovery_sha256,
+                        recovery_process.evidence_sha256,
+                    ):
+                        raise DemoArtifactValidationError(
+                            "recovery evidence digest differs from audit"
+                        )
+                    if len(recovery_bytes) != recovery_process.evidence_bytes_seen:
+                        raise DemoArtifactValidationError(
+                            "recovery evidence byte count differs from audit"
+                        )
                     reference = decode_evaluation_evidence(reference_bytes)
                     recovered = decode_evaluation_evidence(recovered_bytes)
+                    recovery_evidence = decode_recovery_evidence(recovery_bytes)
                     verify_audit_evaluation_binding(audit, reference, recovered)
+                    _verify_audit_recovery_binding(audit, recovery_evidence, recovery_bytes)
                     result = DemoArtifactBundle(
                         reference_evaluation=reference,
                         recovered_evaluation=recovered,
+                        recovery_evidence=recovery_evidence,
                         audit=audit,
                     )
                 except DemoArtifactValidationError:
                     raise
-                except (AuditSchemaError, EvaluationError, TypeError, ValueError) as error:
+                except (
+                    AuditSchemaError,
+                    DemoRecoveryProcessError,
+                    DemoRecoveryProcessUsageError,
+                    EvaluationError,
+                    TypeError,
+                    ValueError,
+                ) as error:
                     raise DemoArtifactValidationError(
                         "persisted demo artifact bundle is invalid"
                     ) from error
@@ -607,6 +769,7 @@ def verify_bundle(directory: str | os.PathLike[str]) -> DemoArtifactBundle:
 __all__ = [
     "AUDIT_FILENAME",
     "RECOVERED_EVALUATION_FILENAME",
+    "RECOVERY_EVIDENCE_FILENAME",
     "REFERENCE_EVALUATION_FILENAME",
     "DemoArtifactBundle",
     "DemoArtifactCollisionError",

@@ -61,6 +61,7 @@ from shardlift.checkpoint_write_io import (
 from shardlift.demo_artifacts import (
     AUDIT_FILENAME,
     RECOVERED_EVALUATION_FILENAME,
+    RECOVERY_EVIDENCE_FILENAME,
     REFERENCE_EVALUATION_FILENAME,
     DemoArtifactBundle,
     DemoArtifactCollisionError,
@@ -69,6 +70,11 @@ from shardlift.demo_artifacts import (
     DemoArtifactValidationError,
     publish_bundle,
     verify_bundle,
+)
+from shardlift.demo_recovery_process import (
+    RECOVERY_EVIDENCE_MAX_BYTES,
+    DemoRecoveryEvidence,
+    encode_recovery_evidence,
 )
 from shardlift.evaluation import (
     EVALUATION_BATCH_SIZE,
@@ -88,6 +94,7 @@ from shardlift.fashion_mnist import (
     TEST_IMAGES_RESOURCE,
     TEST_LABELS_RESOURCE,
 )
+from shardlift.killer_demo import DemoCrashBarrier
 from shardlift.model_spec import ModelSpec
 from shardlift.state_roots import (
     StateRootRegistry,
@@ -264,6 +271,7 @@ def _bundle() -> DemoArtifactBundle:
         optimizer_root=final_optimizer,
         logical_root=final_logical,
     )
+    recovered_w4_state = replace(final_state, world_size=4)
     genesis = _checkpoint(
         generation=0,
         commit=_hex("1"),
@@ -355,6 +363,7 @@ def _bundle() -> DemoArtifactBundle:
             (AuditWorkerGroup.W4_COLD, 4),
             (AuditWorkerGroup.W4_STEP2, 4),
             (AuditWorkerGroup.W4_STEP3, 4),
+            (AuditWorkerGroup.W4_RECOVERED, 4),
             (AuditWorkerGroup.W3_CONTINUATION, 3),
         )
         for rank in range(world_size)
@@ -374,6 +383,36 @@ def _bundle() -> DemoArtifactBundle:
         )
         for index, (group, rank) in enumerate(worker_ranks)
     )
+    workload_sha256 = _hex("3")
+    recovery_evidence = DemoRecoveryEvidence(
+        process_pid=901,
+        barrier=DemoCrashBarrier.COMMIT_AFTER_FILE_FSYNC,
+        recovery_config_sha256=_hex("6"),
+        run_id=run_id,
+        dataset_sha256=dataset_sha256,
+        config_sha256=config_sha256,
+        workload_sha256=workload_sha256,
+        minimum_generation=genesis.generation,
+        required_ancestor_commit_sha256=genesis.commit_sha256,
+        genesis_commit_sha256=genesis.commit_sha256,
+        genesis_manifest_sha256=genesis.manifest_sha256,
+        generation=genesis.generation,
+        global_step=genesis.global_step,
+        world_size=genesis.world_size,
+        pointer_status="current",
+        commit_sha256=genesis.commit_sha256,
+        manifest_sha256=genesis.manifest_sha256,
+        logical_state_sha256=genesis.logical_state_sha256,
+        cursor_epoch=0,
+        cursor_batch=1,
+        cursor_sha256=_hex("9"),
+        replayed_batches=1,
+        chain_length=1,
+        latest_generation=genesis.generation,
+        latest_commit_sha256=genesis.commit_sha256,
+        latest_manifest_sha256=genesis.manifest_sha256,
+    )
+    recovery_bytes = encode_recovery_evidence(recovery_evidence)
     body = KillerDemoAuditBody(
         contract=AuditContractEvidence(),
         invocation=AuditInvocation(
@@ -387,7 +426,7 @@ def _bundle() -> DemoArtifactBundle:
             run_id=run_id,
             dataset_sha256=dataset_sha256,
             configuration_sha256=config_sha256,
-            workload_sha256=_hex("3"),
+            workload_sha256=workload_sha256,
             model_schema_sha256=_STATE_ROOTS.model_schema_sha256,
         ),
         fault=AuditFaultEvidence(
@@ -404,8 +443,8 @@ def _bundle() -> DemoArtifactBundle:
             ),
             recovery=AuditRecoveryExit(
                 pid=901,
-                evidence_sha256=_hex("9"),
-                evidence_bytes_seen=1,
+                evidence_sha256=hashlib.sha256(recovery_bytes).hexdigest(),
+                evidence_bytes_seen=len(recovery_bytes),
             ),
             workers=workers,
         ),
@@ -433,6 +472,7 @@ def _bundle() -> DemoArtifactBundle:
         states=AuditStates(
             selected_w4=selected_state,
             resharded_w3=resharded_state,
+            recovered_w4=recovered_w4_state,
             final_w3=final_state,
         ),
         evaluation=evaluation,
@@ -474,6 +514,7 @@ def _bundle() -> DemoArtifactBundle:
     return DemoArtifactBundle(
         reference_evaluation=reference,
         recovered_evaluation=recovered,
+        recovery_evidence=recovery_evidence,
         audit=KillerDemoAudit(body=body),
     )
 
@@ -481,6 +522,56 @@ def _bundle() -> DemoArtifactBundle:
 @pytest.fixture
 def bundle() -> DemoArtifactBundle:
     return _bundle()
+
+
+def _audit_with_recovery_record(
+    audit: KillerDemoAudit,
+    evidence: DemoRecoveryEvidence,
+    *,
+    evidence_bytes_seen: int | None = None,
+) -> KillerDemoAudit:
+    encoded = encode_recovery_evidence(evidence)
+    recovery = replace(
+        audit.body.processes.recovery,
+        evidence_sha256=hashlib.sha256(encoded).hexdigest(),
+        evidence_bytes_seen=(len(encoded) if evidence_bytes_seen is None else evidence_bytes_seen),
+    )
+    processes = replace(audit.body.processes, recovery=recovery)
+    return KillerDemoAudit(body=replace(audit.body, processes=processes))
+
+
+def _rename_recovery_evidence(bundle: DemoArtifactBundle) -> DemoRecoveryEvidence:
+    checkpoints = bundle.audit.body.checkpoints
+    selected = checkpoints.candidate
+    original = bundle.recovery_evidence
+    return DemoRecoveryEvidence(
+        process_pid=original.process_pid,
+        barrier=DemoCrashBarrier.COMMIT_AFTER_RENAME,
+        recovery_config_sha256=original.recovery_config_sha256,
+        run_id=original.run_id,
+        dataset_sha256=original.dataset_sha256,
+        config_sha256=original.config_sha256,
+        workload_sha256=original.workload_sha256,
+        minimum_generation=selected.generation,
+        required_ancestor_commit_sha256=selected.commit_sha256,
+        genesis_commit_sha256=checkpoints.genesis.commit_sha256,
+        genesis_manifest_sha256=checkpoints.genesis.manifest_sha256,
+        generation=selected.generation,
+        global_step=selected.global_step,
+        world_size=selected.world_size,
+        pointer_status="stale",
+        commit_sha256=selected.commit_sha256,
+        manifest_sha256=selected.manifest_sha256,
+        logical_state_sha256=selected.logical_state_sha256,
+        cursor_epoch=0,
+        cursor_batch=2,
+        cursor_sha256=_hex("a"),
+        replayed_batches=0,
+        chain_length=2,
+        latest_generation=checkpoints.genesis.generation,
+        latest_commit_sha256=checkpoints.genesis.commit_sha256,
+        latest_manifest_sha256=checkpoints.genesis.manifest_sha256,
+    )
 
 
 def test_round_trip_uses_exact_names_private_modes_and_immutable_marker(
@@ -492,7 +583,12 @@ def test_round_trip_uses_exact_names_private_modes_and_immutable_marker(
     publish_bundle(directory, bundle)
 
     assert sorted(item.name for item in directory.iterdir()) == sorted(
-        (REFERENCE_EVALUATION_FILENAME, RECOVERED_EVALUATION_FILENAME, AUDIT_FILENAME)
+        (
+            REFERENCE_EVALUATION_FILENAME,
+            RECOVERED_EVALUATION_FILENAME,
+            RECOVERY_EVIDENCE_FILENAME,
+            AUDIT_FILENAME,
+        )
     )
     for path in directory.iterdir():
         metadata = path.stat()
@@ -505,6 +601,9 @@ def test_round_trip_uses_exact_names_private_modes_and_immutable_marker(
     )
     assert (directory / RECOVERED_EVALUATION_FILENAME).read_bytes() == (
         encode_evaluation_evidence(bundle.recovered_evaluation)
+    )
+    assert (directory / RECOVERY_EVIDENCE_FILENAME).read_bytes() == (
+        encode_recovery_evidence(bundle.recovery_evidence)
     )
     assert (directory / AUDIT_FILENAME).read_bytes() == encode_audit(bundle.audit)
     assert verify_bundle(directory) == bundle
@@ -528,6 +627,7 @@ def test_audit_is_installed_last(
     assert installed == [
         REFERENCE_EVALUATION_FILENAME,
         RECOVERED_EVALUATION_FILENAME,
+        RECOVERY_EVIDENCE_FILENAME,
         AUDIT_FILENAME,
     ]
 
@@ -583,10 +683,19 @@ def test_reused_evaluation_is_reverified_after_install_helper_returns(
     assert not (directory / AUDIT_FILENAME).exists()
 
 
-def test_evaluations_are_reverified_together_immediately_before_audit(
+@pytest.mark.parametrize(
+    "mutated_filename",
+    (
+        REFERENCE_EVALUATION_FILENAME,
+        RECOVERED_EVALUATION_FILENAME,
+        RECOVERY_EVIDENCE_FILENAME,
+    ),
+)
+def test_all_evidence_is_reverified_together_immediately_before_audit(
     tmp_path: Path,
     bundle: DemoArtifactBundle,
     monkeypatch: pytest.MonkeyPatch,
+    mutated_filename: str,
 ) -> None:
     directory = _private_directory(tmp_path)
     real_publish_file = artifacts_module._publish_immutable_file
@@ -608,10 +717,10 @@ def test_evaluations_are_reverified_together_immediately_before_audit(
             maximum_bytes=maximum_bytes,
             commit_marker=commit_marker,
         )
-        if destination == RECOVERED_EVALUATION_FILENAME:
+        if destination == RECOVERY_EVIDENCE_FILENAME:
             _rewrite_relative(
                 directory_fd,
-                REFERENCE_EVALUATION_FILENAME,
+                mutated_filename,
                 b"changed-before-audit",
             )
 
@@ -736,7 +845,7 @@ def test_commit_marker_fsync_failure_is_explicitly_uncertain(
         nonlocal directory_fsyncs
         if label == "demo artifact directory":
             directory_fsyncs += 1
-            if directory_fsyncs == 3:
+            if directory_fsyncs == 4:
                 raise CheckpointOperationError("injected directory fsync failure")
         real_fsync(file_fd, label=label)
 
@@ -762,6 +871,40 @@ def test_swapped_evaluations_fail_the_audit_hash_binding(
 
     with pytest.raises(DemoArtifactValidationError, match="reference evaluation digest"):
         verify_bundle(directory)
+
+
+def test_missing_swapped_and_tampered_recovery_evidence_are_rejected(
+    tmp_path: Path,
+    bundle: DemoArtifactBundle,
+) -> None:
+    missing_directory = _private_directory(tmp_path / "missing")
+    publish_bundle(missing_directory, bundle)
+    (missing_directory / RECOVERY_EVIDENCE_FILENAME).unlink()
+    with pytest.raises(
+        DemoArtifactFilesystemError,
+        match="cannot open required artifact recovery-evidence",
+    ):
+        verify_bundle(missing_directory)
+
+    swapped_directory = _private_directory(tmp_path / "swapped")
+    publish_bundle(swapped_directory, bundle)
+    recovery = swapped_directory / RECOVERY_EVIDENCE_FILENAME
+    reference = swapped_directory / REFERENCE_EVALUATION_FILENAME
+    temporary = swapped_directory / "swap.tmp"
+    recovery.rename(temporary)
+    reference.rename(recovery)
+    temporary.rename(reference)
+    with pytest.raises(DemoArtifactFilesystemError, match=r"recovery-evidence.*byte budget"):
+        verify_bundle(swapped_directory)
+
+    tampered_directory = _private_directory(tmp_path / "tampered")
+    publish_bundle(tampered_directory, bundle)
+    tampered = replace(bundle.recovery_evidence, run_id=_hex("f"))
+    (tampered_directory / RECOVERY_EVIDENCE_FILENAME).write_bytes(
+        encode_recovery_evidence(tampered)
+    )
+    with pytest.raises(DemoArtifactValidationError, match="recovery evidence digest"):
+        verify_bundle(tampered_directory)
 
 
 def test_verify_rejects_symlink_mode_oversize_and_hard_link(
@@ -790,6 +933,15 @@ def test_verify_rejects_symlink_mode_oversize_and_hard_link(
     oversized_audit.chmod(0o600)
     with pytest.raises(DemoArtifactFilesystemError, match="byte budget"):
         verify_bundle(oversized_directory)
+
+    oversized_recovery_directory = _private_directory(tmp_path / "oversized-recovery")
+    publish_bundle(oversized_recovery_directory, bundle)
+    oversized_recovery = oversized_recovery_directory / RECOVERY_EVIDENCE_FILENAME
+    oversized_recovery.unlink()
+    oversized_recovery.write_bytes(b"x" * (RECOVERY_EVIDENCE_MAX_BYTES + 1))
+    oversized_recovery.chmod(0o600)
+    with pytest.raises(DemoArtifactFilesystemError, match="byte budget"):
+        verify_bundle(oversized_recovery_directory)
 
     hard_link_directory = _private_directory(tmp_path / "hard-link")
     publish_bundle(hard_link_directory, bundle)
@@ -828,7 +980,12 @@ def test_verify_detects_path_identity_race(
 
 @pytest.mark.parametrize(
     "filename",
-    (AUDIT_FILENAME, REFERENCE_EVALUATION_FILENAME, RECOVERED_EVALUATION_FILENAME),
+    (
+        AUDIT_FILENAME,
+        REFERENCE_EVALUATION_FILENAME,
+        RECOVERED_EVALUATION_FILENAME,
+        RECOVERY_EVIDENCE_FILENAME,
+    ),
 )
 @pytest.mark.parametrize("action", ("remove", "replace"))
 def test_verify_rejects_removal_or_replacement_of_every_path_after_read(
@@ -900,6 +1057,14 @@ def test_missing_marker_and_invalid_dto_are_rejected(
         DemoArtifactBundle(
             reference_evaluation=cast(Any, object()),
             recovered_evaluation=bundle.recovered_evaluation,
+            recovery_evidence=bundle.recovery_evidence,
+            audit=bundle.audit,
+        )
+    with pytest.raises(DemoArtifactValidationError, match="exact DTO types"):
+        DemoArtifactBundle(
+            reference_evaluation=bundle.reference_evaluation,
+            recovered_evaluation=bundle.recovered_evaluation,
+            recovery_evidence=cast(Any, object()),
             audit=bundle.audit,
         )
 
@@ -918,8 +1083,217 @@ def test_bundle_dto_rejects_an_audit_with_different_evidence_digest(
         DemoArtifactBundle(
             reference_evaluation=bundle.reference_evaluation,
             recovered_evaluation=bundle.recovered_evaluation,
+            recovery_evidence=bundle.recovery_evidence,
             audit=mismatched_audit,
         )
+
+
+def test_recovery_binding_rejects_wrong_exact_argument_types(
+    bundle: DemoArtifactBundle,
+) -> None:
+    encoded = encode_recovery_evidence(bundle.recovery_evidence)
+    cases = (
+        (cast(Any, object()), bundle.recovery_evidence, encoded),
+        (bundle.audit, cast(Any, object()), encoded),
+        (bundle.audit, bundle.recovery_evidence, cast(Any, bytearray(encoded))),
+        (bundle.audit, bundle.recovery_evidence, b""),
+    )
+    for audit, evidence, recovery_bytes in cases:
+        with pytest.raises(DemoArtifactValidationError, match="requires exact"):
+            artifacts_module._verify_audit_recovery_binding(
+                audit,
+                evidence,
+                recovery_bytes,
+            )
+
+
+def test_recovery_binding_rejects_process_digest_length_pid_and_barrier(
+    bundle: DemoArtifactBundle,
+) -> None:
+    encoded = encode_recovery_evidence(bundle.recovery_evidence)
+    with pytest.raises(DemoArtifactValidationError, match="digest"):
+        artifacts_module._verify_audit_recovery_binding(
+            bundle.audit,
+            bundle.recovery_evidence,
+            b"different",
+        )
+
+    wrong_length_audit = _audit_with_recovery_record(
+        bundle.audit,
+        bundle.recovery_evidence,
+        evidence_bytes_seen=len(encoded) + 1,
+    )
+    with pytest.raises(DemoArtifactValidationError, match="byte count"):
+        artifacts_module._verify_audit_recovery_binding(
+            wrong_length_audit,
+            bundle.recovery_evidence,
+            encoded,
+        )
+
+    wrong_pid = replace(bundle.recovery_evidence, process_pid=902)
+    wrong_pid_audit = _audit_with_recovery_record(bundle.audit, wrong_pid)
+    with pytest.raises(DemoArtifactValidationError, match="PID"):
+        artifacts_module._verify_audit_recovery_binding(
+            wrong_pid_audit,
+            wrong_pid,
+            encode_recovery_evidence(wrong_pid),
+        )
+
+    wrong_barrier = _rename_recovery_evidence(bundle)
+    wrong_barrier_audit = _audit_with_recovery_record(bundle.audit, wrong_barrier)
+    with pytest.raises(DemoArtifactValidationError, match="barrier"):
+        artifacts_module._verify_audit_recovery_binding(
+            wrong_barrier_audit,
+            wrong_barrier,
+            encode_recovery_evidence(wrong_barrier),
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "different"),
+    (
+        ("run_id", _hex("f")),
+        ("dataset_sha256", _hex("f")),
+        ("config_sha256", _hex("f")),
+        ("workload_sha256", _hex("f")),
+        ("minimum_generation", 1),
+        ("required_ancestor_commit_sha256", _hex("f")),
+        ("generation", 1),
+        ("global_step", 2),
+        ("world_size", 3),
+        ("commit_sha256", _hex("f")),
+        ("manifest_sha256", _hex("f")),
+        ("logical_state_sha256", _hex("f")),
+        ("pointer_status", "stale"),
+        ("genesis_commit_sha256", _hex("f")),
+        ("genesis_manifest_sha256", _hex("f")),
+        ("chain_length", 2),
+        ("latest_generation", 1),
+        ("latest_commit_sha256", _hex("f")),
+        ("latest_manifest_sha256", _hex("f")),
+        ("replayed_batches", 0),
+    ),
+)
+def test_recovery_binding_checks_every_reconstructible_semantic_field(
+    bundle: DemoArtifactBundle,
+    field: str,
+    different: object,
+) -> None:
+    # The binding helper is called only after canonical decoding/encoding.  An
+    # unsafe exact-type clone lets this unit test isolate each individual audit
+    # comparison, including combinations the recovery DTO itself rejects first.
+    mismatched = replace(bundle.recovery_evidence)
+    object.__setattr__(mismatched, field, different)
+    with pytest.raises(DemoArtifactValidationError, match="differs from audit"):
+        artifacts_module._verify_audit_recovery_binding(
+            bundle.audit,
+            mismatched,
+            encode_recovery_evidence(bundle.recovery_evidence),
+        )
+
+
+def test_recovery_binding_checks_outcome_precrash_latest_and_both_replay_views(
+    bundle: DemoArtifactBundle,
+) -> None:
+    rename_evidence = _rename_recovery_evidence(bundle)
+    rename_audit = _audit_with_recovery_record(bundle.audit, rename_evidence)
+    transcript = killer_demo_fault_transcript(CheckpointBarrier.COMMIT_AFTER_RENAME)
+    rename_fault = AuditFaultEvidence(
+        transcript=transcript,
+        transcript_sha256=fault_transcript_sha256(transcript),
+        acknowledged_events=len(transcript) - 1,
+        target_index=len(transcript) - 1,
+    )
+    inconsistent_checkpoints = replace(rename_audit.body.checkpoints)
+    object.__setattr__(
+        inconsistent_checkpoints,
+        "selected",
+        inconsistent_checkpoints.candidate,
+    )
+    object.__setattr__(inconsistent_checkpoints, "recovery_source", "stale")
+    object.__setattr__(inconsistent_checkpoints, "replayed_steps", 0)
+    zero_replay_ledger = replace(rename_audit.body.ledger, replayed_batches=0)
+    inconsistent_body = replace(rename_audit.body)
+    object.__setattr__(inconsistent_body, "fault", rename_fault)
+    object.__setattr__(inconsistent_body, "checkpoints", inconsistent_checkpoints)
+    object.__setattr__(inconsistent_body, "ledger", zero_replay_ledger)
+    inconsistent_audit = replace(rename_audit)
+    object.__setattr__(inconsistent_audit, "body", inconsistent_body)
+    with pytest.raises(DemoArtifactValidationError, match="outcome"):
+        artifacts_module._verify_audit_recovery_binding(
+            inconsistent_audit,
+            rename_evidence,
+            encode_recovery_evidence(rename_evidence),
+        )
+
+    precrash_checkpoints = replace(bundle.audit.body.checkpoints)
+    object.__setattr__(
+        precrash_checkpoints,
+        "latest_before_crash_commit_sha256",
+        _hex("f"),
+    )
+    precrash_body = replace(bundle.audit.body)
+    object.__setattr__(precrash_body, "checkpoints", precrash_checkpoints)
+    precrash_audit = replace(bundle.audit)
+    object.__setattr__(precrash_audit, "body", precrash_body)
+    with pytest.raises(DemoArtifactValidationError, match="pre-crash LATEST"):
+        artifacts_module._verify_audit_recovery_binding(
+            precrash_audit,
+            bundle.recovery_evidence,
+            encode_recovery_evidence(bundle.recovery_evidence),
+        )
+
+    mismatched_ledger = replace(bundle.audit.body.ledger, replayed_batches=0)
+    ledger_body = replace(bundle.audit.body)
+    object.__setattr__(ledger_body, "ledger", mismatched_ledger)
+    ledger_audit = replace(bundle.audit)
+    object.__setattr__(ledger_audit, "body", ledger_body)
+    with pytest.raises(DemoArtifactValidationError, match="ledger replay count"):
+        artifacts_module._verify_audit_recovery_binding(
+            ledger_audit,
+            bundle.recovery_evidence,
+            encode_recovery_evidence(bundle.recovery_evidence),
+        )
+
+
+def test_recovery_config_digest_and_cursor_remain_opaque_but_are_persisted(
+    bundle: DemoArtifactBundle,
+) -> None:
+    opaque = replace(
+        bundle.recovery_evidence,
+        recovery_config_sha256=_hex("f"),
+        cursor_epoch=1,
+        cursor_batch=0,
+        cursor_sha256=_hex("e"),
+    )
+    rebound_audit = _audit_with_recovery_record(bundle.audit, opaque)
+    rebound = DemoArtifactBundle(
+        reference_evaluation=bundle.reference_evaluation,
+        recovered_evaluation=bundle.recovered_evaluation,
+        recovery_evidence=opaque,
+        audit=rebound_audit,
+    )
+    assert encode_recovery_evidence(rebound.recovery_evidence) != encode_recovery_evidence(
+        bundle.recovery_evidence
+    )
+
+
+def test_verify_checks_recovery_byte_count_before_decoding(
+    tmp_path: Path,
+    bundle: DemoArtifactBundle,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    directory = _private_directory(tmp_path)
+    publish_bundle(directory, bundle)
+    encoded = encode_recovery_evidence(bundle.recovery_evidence)
+    wrong_length_audit = _audit_with_recovery_record(
+        bundle.audit,
+        bundle.recovery_evidence,
+        evidence_bytes_seen=len(encoded) + 1,
+    )
+    monkeypatch.setattr(artifacts_module, "decode_audit", lambda _: wrong_length_audit)
+    with pytest.raises(DemoArtifactValidationError, match="byte count"):
+        verify_bundle(directory)
 
 
 def test_oversized_internal_publication_input_is_rejected(tmp_path: Path) -> None:
@@ -950,6 +1324,7 @@ def test_exact_bundle_type_and_recovered_digest_are_enforced(
         BundleSubclass(
             reference_evaluation=bundle.reference_evaluation,
             recovered_evaluation=bundle.recovered_evaluation,
+            recovery_evidence=bundle.recovery_evidence,
             audit=bundle.audit,
         )
 

@@ -26,6 +26,7 @@ MAX_TERMINATE_GRACE_SECONDS: Final = 60.0
 MAX_ARG_COUNT: Final = 1024
 MAX_ARG_BYTES: Final = 1 * 1024 * 1024
 MAX_RANK: Final = (1 << 31) - 1
+_MAX_FILE_DESCRIPTOR: Final = (1 << 31) - 1
 _STDERR_READ_BYTES: Final = 8 * 1024
 _KILL_REAP_SECONDS: Final = 1.0
 _DRAIN_STOP_SECONDS: Final = 1.0
@@ -79,6 +80,30 @@ def _argv(value: object) -> tuple[str, ...]:
         if encoded_bytes > MAX_ARG_BYTES:
             raise WorkerValidationError(f"argv encoded size cannot exceed {MAX_ARG_BYTES} bytes")
         result.append(argument)
+    return tuple(result)
+
+
+def _pass_fds(value: object) -> tuple[int, ...]:
+    """Snapshot and validate the exact descriptors a child may inherit."""
+
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise WorkerValidationError("pass_fds must be a sequence of integers")
+
+    result: list[int] = []
+    seen: set[int] = set()
+    for index, descriptor in enumerate(value):
+        if type(descriptor) is not int:
+            raise WorkerValidationError(f"pass_fds[{index}] must be an integer")
+        if descriptor < 3 or descriptor > _MAX_FILE_DESCRIPTOR:
+            raise WorkerValidationError(f"pass_fds[{index}] must be in [3, {_MAX_FILE_DESCRIPTOR}]")
+        if descriptor in seen:
+            raise WorkerValidationError("pass_fds must not contain duplicate descriptors")
+        try:
+            os.fstat(descriptor)
+        except OSError as error:
+            raise WorkerValidationError(f"pass_fds[{index}] must be open") from error
+        seen.add(descriptor)
+        result.append(descriptor)
     return tuple(result)
 
 
@@ -414,7 +439,12 @@ class _WorkerProcess:
         return self._process.returncode is not None
 
 
-def _spawn(spec: WorkerSpec, *, stderr_limit_bytes: int) -> _WorkerProcess:
+def _spawn(
+    spec: WorkerSpec,
+    *,
+    pass_fds: tuple[int, ...],
+    stderr_limit_bytes: int,
+) -> _WorkerProcess:
     process = subprocess.Popen(
         spec.argv,
         shell=False,
@@ -422,6 +452,7 @@ def _spawn(spec: WorkerSpec, *, stderr_limit_bytes: int) -> _WorkerProcess:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
         close_fds=True,
+        pass_fds=pass_fds,
         bufsize=0,
     )
     try:
@@ -492,17 +523,28 @@ class WorkerProcessSet:
                 raise WorkerValidationError(f"rank {validated_rank} was not launched") from error
             return worker.status()
 
-    def launch(self, rank: int, argv: Sequence[str]) -> WorkerStatus:
-        """Launch one rank exactly once, rolling back prior children on spawn failure."""
+    def launch(
+        self,
+        rank: int,
+        argv: Sequence[str],
+        *,
+        pass_fds: Sequence[int] = (),
+    ) -> WorkerStatus:
+        """Launch one rank with only ``pass_fds`` inherited; roll back on failure."""
 
         spec = WorkerSpec(rank, argv)
+        validated_pass_fds = _pass_fds(pass_fds)
         with self._lock:
             if self._shutdown_started:
                 raise WorkerValidationError("worker process set is closed")
             if spec.rank in self._workers:
                 raise WorkerValidationError(f"rank {spec.rank} was already launched")
             try:
-                worker = _spawn(spec, stderr_limit_bytes=self._stderr_limit_bytes)
+                worker = _spawn(
+                    spec,
+                    pass_fds=validated_pass_fds,
+                    stderr_limit_bytes=self._stderr_limit_bytes,
+                )
             except Exception as error:
                 try:
                     self._abort_locked()

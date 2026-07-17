@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -160,6 +161,128 @@ print('discarded stdout')
     finally:
         os.close(read_fd)
         os.close(write_fd)
+
+
+@pytest.mark.parametrize("inheritable", [False, True])
+def test_launch_snapshots_only_supplied_open_descriptors_and_preserves_ownership(
+    inheritable: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent_socket, child_socket = socket.socketpair()
+    sentinel_read_fd, sentinel_write_fd = os.pipe()
+    passed_fd = child_socket.fileno()
+    os.set_inheritable(passed_fd, inheritable)
+    os.set_inheritable(sentinel_read_fd, True)
+    supplied_fds = [passed_fd]
+    retained_bytes = 128
+    emitted_bytes = 4 * 1024
+    workers: WorkerProcessSet | None = None
+    real_spawn = processes_module._spawn
+
+    def mutate_source_then_spawn(
+        spec: WorkerSpec,
+        *,
+        pass_fds: tuple[int, ...],
+        stderr_limit_bytes: int,
+    ) -> processes_module._WorkerProcess:
+        supplied_fds.clear()
+        assert pass_fds == (passed_fd,)
+        return real_spawn(
+            spec,
+            pass_fds=pass_fds,
+            stderr_limit_bytes=stderr_limit_bytes,
+        )
+
+    monkeypatch.setattr(processes_module, "_spawn", mutate_source_then_spawn)
+    code = """
+import os
+import sys
+passed_fd = int(sys.argv[1])
+sentinel_fd = int(sys.argv[2])
+os.fstat(passed_fd)
+try:
+    os.fstat(sentinel_fd)
+except OSError:
+    pass
+else:
+    raise SystemExit(41)
+os.write(passed_fd, b'passed-fd-visible')
+os.write(2, b'x' * int(sys.argv[3]))
+"""
+    try:
+        parent_socket.settimeout(2.0)
+        workers = WorkerProcessSet(stderr_limit_bytes=retained_bytes)
+        launched = workers.launch(
+            0,
+            _python(code, str(passed_fd), str(sentinel_read_fd), str(emitted_bytes)),
+            pass_fds=supplied_fds,
+        )
+        assert supplied_fds == []
+        status = workers.wait(0, timeout_seconds=2.0)
+
+        assert parent_socket.recv(64) == b"passed-fd-visible"
+        assert os.get_inheritable(passed_fd) is inheritable
+        os.fstat(passed_fd)
+        assert launched.pid == status.pid
+        assert launched.rank == status.rank == 0
+        assert status.returncode == 0
+        assert not status.running
+        assert status.stderr == b"x" * retained_bytes
+        assert status.stderr_bytes_seen == emitted_bytes
+        assert status.stderr_truncated
+        assert status.stderr_complete
+        assert status.stderr_drain_error is None
+
+        closed_status = workers.close()[0]
+        assert closed_status == status
+        _assert_reaped(status.pid)
+        os.fstat(passed_fd)
+    finally:
+        if workers is not None and not workers.closed:
+            workers.close()
+        parent_socket.close()
+        child_socket.close()
+        os.close(sentinel_read_fd)
+        os.close(sentinel_write_fd)
+
+
+@pytest.mark.parametrize(
+    ("pass_fds", "message"),
+    [
+        ((True,), r"pass_fds\[0\].*integer"),
+        ((0,), r"pass_fds\[0\].*\[3"),
+        ((1,), r"pass_fds\[0\].*\[3"),
+        ((2,), r"pass_fds\[0\].*\[3"),
+        (((1 << 31),), r"pass_fds\[0\].*\[3"),
+    ],
+)
+def test_launch_rejects_non_integer_stdio_and_oversized_pass_fds(
+    pass_fds: object,
+    message: str,
+) -> None:
+    with pytest.raises(WorkerValidationError, match=message):
+        WorkerProcessSet().launch(
+            0,
+            _python("pass"),
+            pass_fds=cast(Sequence[int], pass_fds),
+        )
+
+
+def test_launch_rejects_duplicate_and_closed_pass_fds() -> None:
+    read_fd, write_fd = os.pipe()
+    try:
+        with pytest.raises(WorkerValidationError, match="duplicate"):
+            WorkerProcessSet().launch(
+                0,
+                _python("pass"),
+                pass_fds=(read_fd, read_fd),
+            )
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+
+    with pytest.raises(WorkerValidationError, match=r"pass_fds\[0\].*open"):
+        WorkerProcessSet().launch(0, _python("pass"), pass_fds=(read_fd,))
 
 
 def test_multiple_ranks_have_distinct_exact_pids_and_sorted_evidence() -> None:
@@ -826,8 +949,13 @@ while True:
 def test_launch_preserves_spawn_or_cancellation_when_rollback_also_faults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail_regular_spawn(spec: WorkerSpec, *, stderr_limit_bytes: int) -> NoReturn:
-        del spec, stderr_limit_bytes
+    def fail_regular_spawn(
+        spec: WorkerSpec,
+        *,
+        pass_fds: tuple[int, ...],
+        stderr_limit_bytes: int,
+    ) -> NoReturn:
+        del spec, pass_fds, stderr_limit_bytes
         raise OSError("injected spawn failure")
 
     def interrupt_cleanup(workers: WorkerProcessSet) -> NoReturn:
@@ -842,8 +970,13 @@ def test_launch_preserves_spawn_or_cancellation_when_rollback_also_faults(
     assert isinstance(cause, OSError)
     assert "KeyboardInterrupt" in " ".join(getattr(cause, "__notes__", ()))
 
-    def interrupt_spawn(spec: WorkerSpec, *, stderr_limit_bytes: int) -> NoReturn:
-        del spec, stderr_limit_bytes
+    def interrupt_spawn(
+        spec: WorkerSpec,
+        *,
+        pass_fds: tuple[int, ...],
+        stderr_limit_bytes: int,
+    ) -> NoReturn:
+        del spec, pass_fds, stderr_limit_bytes
         raise KeyboardInterrupt("injected spawn cancellation")
 
     def fail_cleanup(workers: WorkerProcessSet) -> NoReturn:
@@ -903,8 +1036,13 @@ while True:
     launched = workers.launch(0, _python(code))
     _wait_for_stderr(workers, 0, b"ready")
 
-    def interrupt_spawn(spec: WorkerSpec, *, stderr_limit_bytes: int) -> NoReturn:
-        del spec, stderr_limit_bytes
+    def interrupt_spawn(
+        spec: WorkerSpec,
+        *,
+        pass_fds: tuple[int, ...],
+        stderr_limit_bytes: int,
+    ) -> NoReturn:
+        del spec, pass_fds, stderr_limit_bytes
         raise KeyboardInterrupt
 
     monkeypatch.setattr(processes_module, "_spawn", interrupt_spawn)

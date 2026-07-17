@@ -195,6 +195,7 @@ def _audit(*, candidate_installed: bool = False) -> KillerDemoAudit:
         (AuditWorkerGroup.W4_COLD, 4),
         (AuditWorkerGroup.W4_STEP2, 4),
         (AuditWorkerGroup.W4_STEP3, 4),
+        (AuditWorkerGroup.W4_RECOVERED, 4),
         (AuditWorkerGroup.W3_CONTINUATION, 3),
     )
     worker_pid = 1002
@@ -275,6 +276,11 @@ def _audit(*, candidate_installed: bool = False) -> KillerDemoAudit:
                 resharded_w3=_state(
                     world_size=3,
                     logical_sha256=selected_logical,
+                ),
+                recovered_w4=_state(
+                    world_size=4,
+                    logical_sha256=final_logical,
+                    final=True,
                 ),
                 final_w3=_state(
                     world_size=3,
@@ -409,6 +415,37 @@ def test_canonical_round_trip_and_both_crash_visibility_outcomes(
         "output_closed": True,
     }
     assert set(document["body"]["processes"]) == {"publisher", "recovery", "workers"}
+    assert [worker["group"] for worker in document["body"]["processes"]["workers"]] == [
+        *("w4-cold" for _ in range(4)),
+        *("w4-step2" for _ in range(4)),
+        *("w4-step3" for _ in range(4)),
+        *("w4-recovered" for _ in range(4)),
+        *("w3-continuation" for _ in range(3)),
+    ]
+    assert [worker["rank"] for worker in document["body"]["processes"]["workers"]] == [
+        *range(4),
+        *range(4),
+        *range(4),
+        *range(4),
+        *range(3),
+    ]
+    assert set(document["body"]["states"]) == {
+        "selected_w4",
+        "resharded_w3",
+        "recovered_w4",
+        "final_w3",
+    }
+    assert document["body"]["states"]["recovered_w4"]["world_size"] == 4
+    for root_name in (
+        "model_state_sha256",
+        "optimizer_state_sha256",
+        "training_state_sha256",
+        "logical_state_sha256",
+    ):
+        assert (
+            document["body"]["states"]["recovered_w4"][root_name]
+            == document["body"]["states"]["final_w3"][root_name]
+        )
     assert set(document["body"]["checkpoints"]) == {
         "genesis",
         "candidate",
@@ -518,6 +555,10 @@ def test_frozen_contract_digest_matches_the_tracked_rfc_bytes() -> None:
                 model_state_sha256=_hex("2")
             ),
             "preserve all semantic roots",
+        ),
+        (
+            lambda value: value["body"]["states"].pop("recovered_w4"),
+            "schema is closed",
         ),
     ],
 )
@@ -1123,6 +1164,8 @@ def test_process_evidence_rejects_exit_and_membership_inconsistencies() -> None:
         replace(worker, reaped=False)
     with pytest.raises(AuditSchemaError, match=r"worker\.rank"):
         replace(worker, group=AuditWorkerGroup.W3_CONTINUATION, rank=3)
+    with pytest.raises(AuditSchemaError, match=r"worker\.rank"):
+        replace(worker, group=AuditWorkerGroup.W4_RECOVERED, rank=4)
     with pytest.raises(AuditSchemaError, match="peer_pid"):
         replace(worker, peer_pid=worker.pid + 1)
     with pytest.raises(AuditSchemaError, match="stderr_truncated"):
@@ -1189,6 +1232,27 @@ def test_process_evidence_rejects_exit_and_membership_inconsistencies() -> None:
         == reused.workers[-1].pid
     )
 
+    # Worker groups are launched and fully reaped in temporal order.  PID
+    # recycling is therefore valid even at both boundaries of W4_RECOVERED.
+    temporal_reuse = list(complete)
+    recycled_pid = complete[8].pid
+    temporal_reuse[12] = replace(
+        temporal_reuse[12],
+        pid=recycled_pid,
+        peer_pid=recycled_pid,
+    )
+    temporal_reuse[16] = replace(
+        temporal_reuse[16],
+        pid=recycled_pid,
+        peer_pid=recycled_pid,
+    )
+    recycled = AuditProcessEvidence(
+        publisher=publisher,
+        recovery=recovery,
+        workers=tuple(temporal_reuse),
+    )
+    assert recycled.workers[8].pid == recycled.workers[12].pid == recycled.workers[16].pid
+
     duplicate_pid = replace(
         complete[1],
         pid=complete[0].pid,
@@ -1200,6 +1264,17 @@ def test_process_evidence_rejects_exit_and_membership_inconsistencies() -> None:
             recovery=recovery,
             workers=(complete[0], duplicate_pid, *complete[2:]),
         )
+    duplicate_recovered_pid = replace(
+        complete[13],
+        pid=complete[12].pid,
+        peer_pid=complete[12].pid,
+    )
+    with pytest.raises(AuditSchemaError, match="duplicate"):
+        AuditProcessEvidence(
+            publisher=publisher,
+            recovery=recovery,
+            workers=(*complete[:13], duplicate_recovered_pid, *complete[14:]),
+        )
     inconsistent_uid = replace(complete[-1], peer_uid=complete[-1].peer_uid + 1)
     with pytest.raises(AuditSchemaError, match="effective uid/gid"):
         AuditProcessEvidence(
@@ -1207,7 +1282,7 @@ def test_process_evidence_rejects_exit_and_membership_inconsistencies() -> None:
             recovery=recovery,
             workers=(*complete[:-1], inconsistent_uid),
         )
-    with pytest.raises(AuditSchemaError, match=r"15\.\.15"):
+    with pytest.raises(AuditSchemaError, match=r"19\.\.19"):
         AuditProcessEvidence(publisher=publisher, recovery=recovery, workers=complete[:2])
 
 
@@ -1442,8 +1517,24 @@ def test_state_evaluation_resource_environment_and_body_cross_checks() -> None:
     states = _audit().body.states
     with pytest.raises(AuditSchemaError, match="selected_w4"):
         replace(states, selected_w4=replace(states.selected_w4, world_size=3))
+    with pytest.raises(AuditSchemaError, match="recovered_w4"):
+        replace(states, recovered_w4=replace(states.recovered_w4, world_size=3))
     with pytest.raises(AuditSchemaError, match="W3"):
         replace(states, final_w3=replace(states.final_w3, world_size=4))
+    for field in (
+        "model_state_sha256",
+        "optimizer_state_sha256",
+        "training_state_sha256",
+        "logical_state_sha256",
+    ):
+        with pytest.raises(AuditSchemaError, match="identical semantic roots"):
+            replace(
+                states,
+                recovered_w4=replace(
+                    states.recovered_w4,
+                    **cast(Any, {field: _hex("1")}),
+                ),
+            )
 
     evaluation = _audit().body.evaluation
     with pytest.raises(AuditSchemaError, match="all 10,000"):
@@ -1495,11 +1586,13 @@ def test_state_evaluation_resource_environment_and_body_cross_checks() -> None:
             ),
         )
     with pytest.raises(AuditSchemaError, match="derived from its roots"):
+        invalid_final = replace(body.states.final_w3, training_state_sha256=_hex("f"))
         replace(
             body,
             states=replace(
                 body.states,
-                final_w3=replace(body.states.final_w3, training_state_sha256=_hex("f")),
+                recovered_w4=replace(invalid_final, world_size=4),
+                final_w3=invalid_final,
             ),
         )
     invalid_selected = replace(
@@ -1539,12 +1632,17 @@ def test_state_evaluation_resource_environment_and_body_cross_checks() -> None:
         with pytest.raises(AuditSchemaError, match="step, cursor, and roots"):
             replace(
                 body,
-                states=replace(body.states, final_w3=changed_final),
+                states=replace(
+                    body.states,
+                    recovered_w4=replace(changed_final, world_size=4),
+                    final_w3=changed_final,
+                ),
             )
     with pytest.raises(AuditSchemaError, match="frozen ModelSpec"):
         replace(body.inputs, model_schema_sha256=_hex("0"))
     with pytest.raises(AuditSchemaError, match="step, cursor, and roots"):
         object.__setattr__(body.states.final_w3, "logical_state_sha256", _hex("f"))
+        object.__setattr__(body.states.recovered_w4, "logical_state_sha256", _hex("f"))
         body.__post_init__()
 
 

@@ -71,7 +71,7 @@ AUDIT_MAX_BYTES: Final = 128 * 1_024
 # Envelope -> body section -> array -> item object -> scalar is depth five.
 AUDIT_MAX_DEPTH: Final = 5
 AUDIT_MAX_ITEMS: Final = 10_000
-AUDIT_MAX_PROCESSES: Final = 15
+AUDIT_MAX_PROCESSES: Final = 19
 AUDIT_MAX_FAULT_EVENTS: Final = 512
 AUDIT_MAX_RESOURCE_BYTES: Final = 64 * 1_024 * 1_024
 AUDIT_MAX_INTEGER: Final = (1 << 63) - 1
@@ -237,7 +237,7 @@ _LEDGER_FIELDS: Final = frozenset(
         "replayed_batches",
     )
 )
-_STATES_FIELDS: Final = frozenset(("selected_w4", "resharded_w3", "final_w3"))
+_STATES_FIELDS: Final = frozenset(("selected_w4", "resharded_w3", "recovered_w4", "final_w3"))
 _STATE_FIELDS: Final = frozenset(
     (
         "world_size",
@@ -321,6 +321,7 @@ class AuditWorkerGroup(StrEnum):
     W4_COLD = "w4-cold"
     W4_STEP2 = "w4-step2"
     W4_STEP3 = "w4-step3"
+    W4_RECOVERED = "w4-recovered"
     W3_CONTINUATION = "w3-continuation"
 
 
@@ -330,6 +331,7 @@ _CANONICAL_WORKER_ORDER: Final = tuple(
         (AuditWorkerGroup.W4_COLD, 4),
         (AuditWorkerGroup.W4_STEP2, 4),
         (AuditWorkerGroup.W4_STEP3, 4),
+        (AuditWorkerGroup.W4_RECOVERED, 4),
         (AuditWorkerGroup.W3_CONTINUATION, 3),
     )
     for rank in range(world_size)
@@ -855,7 +857,7 @@ class AuditWorkerExit:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AuditProcessEvidence:
-    """All three complete W4 launches and the complete W3 continuation."""
+    """All four complete W4 launches and the complete W3 continuation."""
 
     publisher: AuditPublisherExit
     recovery: AuditRecoveryExit
@@ -898,6 +900,7 @@ class AuditProcessEvidence:
             AuditWorkerGroup.W4_COLD: set(range(4)),
             AuditWorkerGroup.W4_STEP2: set(range(4)),
             AuditWorkerGroup.W4_STEP3: set(range(4)),
+            AuditWorkerGroup.W4_RECOVERED: set(range(4)),
             AuditWorkerGroup.W3_CONTINUATION: set(range(3)),
         }
         actual_ranks = {
@@ -1106,20 +1109,23 @@ class AuditStateIdentity:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AuditStates:
-    """W4 selection, byte-preserving W3 reshard, and continued W3 roots."""
+    """W4 selection, reshard, and independently continued W4/W3 roots."""
 
     selected_w4: AuditStateIdentity
     resharded_w3: AuditStateIdentity
+    recovered_w4: AuditStateIdentity
     final_w3: AuditStateIdentity
 
     def __post_init__(self) -> None:
         _exact_instance(self, AuditStates, name="states")
-        for name in ("selected_w4", "resharded_w3", "final_w3"):
+        for name in ("selected_w4", "resharded_w3", "recovered_w4", "final_w3"):
             state = getattr(self, name)
             _exact_instance(state, AuditStateIdentity, name=f"states.{name}")
             state.__post_init__()
         if self.selected_w4.world_size != 4:
             raise AuditSchemaError("states.selected_w4 must have world size 4")
+        if self.recovered_w4.world_size != 4:
+            raise AuditSchemaError("states.recovered_w4 must have world size 4")
         if self.resharded_w3.world_size != 3 or self.final_w3.world_size != 3:
             raise AuditSchemaError("states W3 records must have world size 3")
         if (
@@ -1129,6 +1135,15 @@ class AuditStates:
             or self.selected_w4.logical_state_sha256 != self.resharded_w3.logical_state_sha256
         ):
             raise AuditSchemaError("offline W4-to-W3 reshard must preserve all semantic roots")
+        if (
+            self.recovered_w4.model_state_sha256 != self.final_w3.model_state_sha256
+            or self.recovered_w4.optimizer_state_sha256 != self.final_w3.optimizer_state_sha256
+            or self.recovered_w4.training_state_sha256 != self.final_w3.training_state_sha256
+            or self.recovered_w4.logical_state_sha256 != self.final_w3.logical_state_sha256
+        ):
+            raise AuditSchemaError(
+                "independently recovered W4 and final W3 must have identical semantic roots"
+            )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1538,7 +1553,7 @@ class KillerDemoAuditBody:
             _exact_instance(section, expected, name=name)
             section.__post_init__()
 
-        for name in ("selected_w4", "resharded_w3", "final_w3"):
+        for name in ("selected_w4", "resharded_w3", "recovered_w4", "final_w3"):
             state = getattr(self.states, name)
             expected_training = training_state_root_from_roots(
                 state.model_state_sha256,
@@ -1771,6 +1786,7 @@ def _body_document(value: KillerDemoAuditBody) -> dict[str, JSONValue]:
         "states": {
             "selected_w4": _state_document(value.states.selected_w4),
             "resharded_w3": _state_document(value.states.resharded_w3),
+            "recovered_w4": _state_document(value.states.recovered_w4),
             "final_w3": _state_document(value.states.final_w3),
         },
         "evaluation": {
@@ -2276,6 +2292,10 @@ def _body_from_document(value: object) -> KillerDemoAuditBody:
             resharded_w3=_state_from_document(
                 states["resharded_w3"],
                 name="states.resharded_w3",
+            ),
+            recovered_w4=_state_from_document(
+                states["recovered_w4"],
+                name="states.recovered_w4",
             ),
             final_w3=_state_from_document(states["final_w3"], name="states.final_w3"),
         ),

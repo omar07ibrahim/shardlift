@@ -811,15 +811,19 @@ class AuditProcessEvidence:
         if actual_order != _CANONICAL_WORKER_ORDER:
             raise AuditSchemaError("process workers must use exact canonical group/rank order")
         seen_ranks: set[tuple[AuditWorkerGroup, int]] = set()
-        pids = {self.publisher.pid}
+        # Groups are fully reaped before the next launch, so the kernel may
+        # legally recycle a numeric PID between groups.
+        pids_by_group: dict[AuditWorkerGroup, set[int]] = {
+            group: set() for group in AuditWorkerGroup
+        }
         for raw_worker in workers:
             worker = cast(AuditWorkerExit, raw_worker)
             worker.__post_init__()
             rank_identity = (worker.group, worker.rank)
-            if rank_identity in seen_ranks or worker.pid in pids:
+            if rank_identity in seen_ranks or worker.pid in pids_by_group[worker.group]:
                 raise AuditSchemaError("process evidence contains a duplicate process identity")
             seen_ranks.add(rank_identity)
-            pids.add(worker.pid)
+            pids_by_group[worker.group].add(worker.pid)
         expected_ranks = {
             AuditWorkerGroup.W4_COLD: set(range(4)),
             AuditWorkerGroup.W4_STEP2: set(range(4)),

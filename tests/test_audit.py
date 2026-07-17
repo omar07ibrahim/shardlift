@@ -1025,13 +1025,27 @@ def test_process_evidence_rejects_exit_and_membership_inconsistencies() -> None:
             publisher=publisher,
             workers=(complete[1], complete[0], *complete[2:]),
         )
-    duplicate_pid = replace(
+    reused_pid = replace(
         complete[-1],
         pid=complete[0].pid,
         peer_pid=complete[0].pid,
     )
+    reused = AuditProcessEvidence(
+        publisher=replace(publisher, pid=complete[0].pid),
+        workers=(*complete[:-1], reused_pid),
+    )
+    assert reused.publisher.pid == reused.workers[0].pid == reused.workers[-1].pid
+
+    duplicate_pid = replace(
+        complete[1],
+        pid=complete[0].pid,
+        peer_pid=complete[0].pid,
+    )
     with pytest.raises(AuditSchemaError, match="duplicate"):
-        AuditProcessEvidence(publisher=publisher, workers=(*complete[:-1], duplicate_pid))
+        AuditProcessEvidence(
+            publisher=publisher,
+            workers=(complete[0], duplicate_pid, *complete[2:]),
+        )
     inconsistent_uid = replace(complete[-1], peer_uid=complete[-1].peer_uid + 1)
     with pytest.raises(AuditSchemaError, match="effective uid/gid"):
         AuditProcessEvidence(publisher=publisher, workers=(*complete[:-1], inconsistent_uid))

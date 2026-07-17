@@ -21,6 +21,7 @@ from shardlift.protocol import (
     FrameIntegrityError,
     MessageType,
     ProtocolError,
+    SessionFence,
     encode_frame,
 )
 from shardlift.transport import (
@@ -590,6 +591,126 @@ def test_listener_accept_validates_actual_spawned_pid(tmp_path: Path) -> None:
         child.join(timeout=2.0)
         assert not child.is_alive()
         assert child.exitcode == 0
+
+
+def test_accept_from_pending_matches_reversed_roster_before_framing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pid, uid, gid = _identity()
+    first = PeerCredentials(pid=pid + 100_000, uid=uid, gid=gid)
+    second = PeerCredentials(pid=pid + 200_000, uid=uid, gid=gid)
+    value = _frame(sequence=7, payload=b"pending-roster")
+    fence = SessionFence(
+        run_id=value.envelope.run_id,
+        session_id=value.envelope.session_id,
+        membership_epoch=value.envelope.membership_epoch,
+        world_size=value.envelope.world_size,
+    )
+    limits = TransportLimits(
+        max_send_bytes=4096,
+        max_receive_bytes=4096,
+        receive_chunk_bytes=HEADER_BYTES,
+        io_timeout_seconds=1.0,
+    )
+
+    with UnixFrameListener.bind(tmp_path / "runtime", "pending.sock") as listener:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(str(listener.socket_path))
+            monkeypatch.setattr(transport_module, "peer_credentials", lambda accepted: second)
+            with listener.accept_from_pending(
+                (first, second),
+                limits=limits,
+                expected_sequence=7,
+                fence=fence,
+            ) as accepted:
+                assert accepted.peer == second
+                assert not os.get_inheritable(accepted.fileno())
+                client.sendall(encode_frame(value))
+                assert accepted.recv_frame() == value
+
+
+def test_accept_from_pending_reads_real_peer_credentials_from_sequence(
+    tmp_path: Path,
+) -> None:
+    pid, uid, gid = _identity()
+    expected = PeerCredentials(pid=pid, uid=uid, gid=gid)
+    with UnixFrameListener.bind(tmp_path / "runtime", "real-pending.sock") as listener:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(str(listener.socket_path))
+            with listener.accept_from_pending([expected]) as accepted:
+                assert accepted.peer == expected
+
+
+def test_accept_from_pending_rejects_one_outsider_fail_closed(tmp_path: Path) -> None:
+    pid, uid, gid = _identity()
+    pending = (PeerCredentials(pid=pid + 100_000, uid=uid, gid=gid),)
+    with UnixFrameListener.bind(tmp_path / "runtime", "outsider.sock") as listener:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(str(listener.socket_path))
+            descriptors_before = _fd_count()
+            with pytest.raises(PeerCredentialError, match="exact member"):
+                listener.accept_from_pending(pending)
+            assert _fd_count() == descriptors_before
+            client.settimeout(1.0)
+            assert client.recv(1) == b""
+
+
+def test_accept_from_pending_rejects_reconnected_peer_not_remaining(
+    tmp_path: Path,
+) -> None:
+    pid, uid, gid = _identity()
+    expected = PeerCredentials(pid=pid, uid=uid, gid=gid)
+    other = PeerCredentials(pid=pid + 100_000, uid=uid, gid=gid)
+    with UnixFrameListener.bind(tmp_path / "runtime", "reconnected.sock") as listener:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as first_client:
+            first_client.connect(str(listener.socket_path))
+            listener.accept_from_pending((expected,)).close()
+
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as duplicate_client:
+            duplicate_client.connect(str(listener.socket_path))
+            with pytest.raises(PeerCredentialError, match="exact member"):
+                listener.accept_from_pending((other,))
+            duplicate_client.settimeout(1.0)
+            assert duplicate_client.recv(1) == b""
+
+
+@pytest.mark.parametrize("pending", [None, object(), {"not-a-sequence"}, "peer", b"peer"])
+def test_accept_from_pending_rejects_non_sequence_rosters(tmp_path: Path, pending: object) -> None:
+    with UnixFrameListener.bind(tmp_path / "runtime", "bad-type.sock") as listener:
+        with pytest.raises(TypeError, match="sequence"):
+            listener.accept_from_pending(pending)  # type: ignore[arg-type]
+
+
+def test_accept_from_pending_rejects_non_exact_peer_entries(tmp_path: Path) -> None:
+    class DerivedPeerCredentials(PeerCredentials):
+        pass
+
+    pid, uid, gid = _identity()
+    derived = DerivedPeerCredentials(pid=pid, uid=uid, gid=gid)
+    with UnixFrameListener.bind(tmp_path / "runtime", "bad-entry.sock") as listener:
+        for pending in ((object(),), (derived,)):
+            with pytest.raises(TypeError, match="exact PeerCredentials"):
+                listener.accept_from_pending(pending)  # type: ignore[arg-type]
+
+
+def test_accept_from_pending_rejects_empty_oversize_and_duplicate_rosters(
+    tmp_path: Path,
+) -> None:
+    pid, uid, gid = _identity()
+    oversized = tuple(PeerCredentials(pid=pid + index + 1, uid=uid, gid=gid) for index in range(13))
+    duplicate_pid = (
+        PeerCredentials(pid=pid + 1, uid=uid, gid=gid),
+        PeerCredentials(pid=pid + 1, uid=uid + 1, gid=gid + 1),
+    )
+    with UnixFrameListener.bind(tmp_path / "runtime", "bad-size.sock") as listener:
+        with pytest.raises(ValueError, match="must not be empty"):
+            listener.accept_from_pending(())
+        with pytest.raises(ValueError, match="must not be empty"):
+            listener.accept_from_pending([])
+        with pytest.raises(ValueError, match="more than 12"):
+            listener.accept_from_pending(oversized)
+        with pytest.raises(ValueError, match="unique PIDs"):
+            listener.accept_from_pending(duplicate_pid)
 
 
 def test_wrong_pid_is_rejected_before_accept_returns_and_fd_is_closed(tmp_path: Path) -> None:

@@ -10,6 +10,7 @@ import socket
 import stat
 import struct
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -30,6 +31,7 @@ DEFAULT_SOCKET_BACKLOG = 32
 _PEER_CREDENTIALS = struct.Struct("=3i")
 _LENGTHS = struct.Struct(">II")
 _LENGTHS_OFFSET = 8
+_MAX_PENDING_PEERS = 12
 
 
 class TransportError(Exception):
@@ -119,6 +121,29 @@ def _validate_expected_credentials(
         type(expected_peer_gid) is not int or expected_peer_gid < 0
     ):
         raise ValueError("expected_peer_gid must be a non-negative integer or None")
+
+
+def _validate_pending_peers(
+    pending_peers: object,
+) -> tuple[PeerCredentials, ...]:
+    if isinstance(pending_peers, (str, bytes, bytearray)) or not isinstance(
+        pending_peers, Sequence
+    ):
+        raise TypeError("pending_peers must be a sequence of PeerCredentials")
+    if not pending_peers:
+        raise ValueError("pending_peers must not be empty")
+    if len(pending_peers) > _MAX_PENDING_PEERS:
+        raise ValueError(f"pending_peers cannot contain more than {_MAX_PENDING_PEERS} entries")
+    peers: list[PeerCredentials] = []
+    seen_pids: set[int] = set()
+    for peer in pending_peers:
+        if type(peer) is not PeerCredentials:
+            raise TypeError("pending_peers entries must be exact PeerCredentials")
+        if peer.pid in seen_pids:
+            raise ValueError("pending_peers must contain unique PIDs")
+        seen_pids.add(peer.pid)
+        peers.append(peer)
+    return tuple(peers)
 
 
 def peer_credentials(connected_socket: socket.socket) -> PeerCredentials:
@@ -872,6 +897,61 @@ class UnixFrameListener:
                 expected_peer_uid=expected_peer_uid,
                 expected_peer_gid=expected_peer_gid,
             )
+            return UnixFrameTransport._from_verified_socket(
+                accepted,
+                observed,
+                limits=limits,
+                frame_limits=frame_limits,
+                expected_sequence=expected_sequence,
+                fence=fence,
+            )
+        except BaseException:
+            accepted.close()
+            raise
+
+    def accept_from_pending(
+        self,
+        pending_peers: Sequence[PeerCredentials],
+        *,
+        limits: TransportLimits = DEFAULT_TRANSPORT_LIMITS,
+        frame_limits: FrameLimits = DEFAULT_FRAME_LIMITS,
+        expected_sequence: int = 0,
+        fence: SessionFence | None = None,
+        timeout_seconds: float | None = None,
+    ) -> UnixFrameTransport:
+        """Accept one exact member of a bounded, closed pending-peer roster.
+
+        The matched immutable credentials are exposed through the returned
+        transport's :attr:`UnixFrameTransport.peer` property.  An outsider is
+        rejected after exactly one accept; this method never skips connections.
+        """
+
+        if self._closed:
+            raise TransportClosedError("listener is closed")
+        roster = _validate_pending_peers(pending_peers)
+        timeout = limits.io_timeout_seconds if timeout_seconds is None else timeout_seconds
+        deadline = _operation_deadline(timeout)
+        while True:
+            try:
+                accepted, _ = self._socket.accept()
+            except (BlockingIOError, InterruptedError):
+                _wait_for_socket(
+                    self._socket,
+                    readable=True,
+                    deadline=deadline,
+                    operation="accept",
+                )
+                continue
+            except OSError as error:
+                raise TransportClosedError("listener failed during accept") from error
+            break
+        try:
+            accepted.set_inheritable(False)
+            observed = peer_credentials(accepted)
+            if observed not in roster:
+                raise PeerCredentialError(
+                    "peer credentials are not an exact member of pending_peers"
+                )
             return UnixFrameTransport._from_verified_socket(
                 accepted,
                 observed,

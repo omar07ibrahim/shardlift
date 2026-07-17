@@ -12,6 +12,12 @@ import torch
 
 from shardlift.adamw import AdamWHyperparameters
 from shardlift.canonical import JSONValue
+from shardlift.checkpoint_authority import CheckpointExpectations
+from shardlift.checkpoint_recovery import (
+    WorkerRecoveryAnchor,
+    WorkerRecoveryAssignment,
+    validate_worker_recovery_assignment,
+)
 from shardlift.ledger import LOGICAL_SLOT_COUNT, BatchPlan, DataLedger, LedgerCursor
 from shardlift.messages import (
     ControlKind,
@@ -22,6 +28,7 @@ from shardlift.messages import (
     step_sample_ids_sha256,
 )
 from shardlift.placement import balanced_ownership
+from shardlift.runtime_policy import RuntimePolicy
 from shardlift.tensor_runtime import (
     ChunkPayload,
     FashionMLP,
@@ -197,6 +204,7 @@ class WorkerRuntime:
         self._pending_model_root: str | None = None
         self._pending_owner_state_root: str | None = None
         self._step_ready_produced = False
+        self._recovery_installed = False
 
     @property
     def rank(self) -> int:
@@ -257,6 +265,146 @@ class WorkerRuntime:
     @property
     def pending_step(self) -> int | None:
         return self._pending_step
+
+    def _require_pristine_recovery_target(self) -> None:
+        if self._recovery_installed:
+            raise WorkerRuntimeError("checkpoint recovery may be installed only once")
+        self._require_phase(WorkerPhase.IDLE)
+        pending = (
+            self._pending_plan,
+            self._pending_step,
+            self._pending_model,
+            self._pending_states,
+            self._pending_model_root,
+            self._pending_owner_state_root,
+        )
+        if any(value is not None for value in pending) or any(
+            (
+                self._slot_gradients,
+                self._served_pulls,
+                self._owner_contributions,
+                self._installed_chunks,
+            )
+        ):
+            raise WorkerRuntimeError("checkpoint recovery requires no pending worker state")
+        if self._owner_state_index != 0 or self._step_ready_produced:
+            raise WorkerRuntimeError("checkpoint recovery requires no pending worker state")
+        initial_cursor = self._ledger.initial_cursor()
+        if (
+            self._committed_step != 0
+            or self._committed_cursor != initial_cursor
+            or self._committed_state_root is not None
+        ):
+            raise WorkerRuntimeError("checkpoint recovery requires canonical step-zero state")
+
+        canonical_model = FashionMLP(seed=self._model_seed)
+        canonical_registry = TensorRegistry.from_model(canonical_model)
+        canonical_states = canonical_registry.initialize_owned_state(
+            canonical_model,
+            world_size=self._world_size,
+            rank=self._rank,
+        )
+        canonical_model_chunks = _chunk_payloads(canonical_model, canonical_registry)
+        canonical_model_root = model_state_root(canonical_model, canonical_registry)
+        canonical_owner_root = owner_state_root(
+            canonical_states,
+            canonical_registry,
+            self._hyperparameters,
+            world_size=self._world_size,
+            rank=self._rank,
+            expected_step=0,
+        )
+        if (
+            type(self._model) is not FashionMLP
+            or type(self._registry) is not TensorRegistry
+            or self._registry != canonical_registry
+            or _chunk_payloads(self._model, self._registry) != canonical_model_chunks
+            or self._owned_states != canonical_states
+            or not hmac.compare_digest(self._committed_model_root, canonical_model_root)
+            or not hmac.compare_digest(self._committed_owner_state_root, canonical_owner_root)
+        ):
+            raise WorkerRuntimeError("checkpoint recovery requires pristine step-zero state")
+
+    def install_recovery(
+        self,
+        assignment: WorkerRecoveryAssignment,
+        anchor: WorkerRecoveryAnchor,
+    ) -> None:
+        """Validate and atomically install one authenticated checkpoint assignment."""
+        self._require_pristine_recovery_target()
+        self._assert_frozen_ledger_identity()
+        try:
+            expectations = CheckpointExpectations(
+                run_id=self._run_id,
+                config_sha256=self._config_sha256,
+                dataset_sha256=self._dataset_sha256,
+                ledger=self._ledger,
+                model_spec=self._registry.model_spec,
+                optimizer=self._hyperparameters,
+                runtime_policy=RuntimePolicy(),
+            )
+            recovered = validate_worker_recovery_assignment(
+                assignment,
+                expectations,
+                anchor=anchor,
+                expected_rank=self._rank,
+                expected_world_size=self._world_size,
+            )
+            candidate_model = FashionMLP(seed=self._model_seed)
+            candidate_registry = TensorRegistry.from_model(
+                candidate_model,
+                model_spec=expectations.model_spec,
+            )
+            if candidate_registry != self._registry:
+                raise WorkerRuntimeError(
+                    "checkpoint recovery model registry differs from the worker"
+                )
+            load_model_chunks(candidate_model, candidate_registry, recovered.model_chunks)
+            candidate_model_root = model_state_root(candidate_model, candidate_registry)
+            candidate_states = tuple(recovered.owned_states)
+            candidate_owner_root = owner_state_root(
+                candidate_states,
+                candidate_registry,
+                self._hyperparameters,
+                world_size=self._world_size,
+                rank=self._rank,
+                expected_step=recovered.global_step,
+            )
+            candidate_state_root = logical_run_state_root(
+                run_id=self._run_id,
+                config_sha256=self._config_sha256,
+                dataset_sha256=self._dataset_sha256,
+                model_schema_sha256=candidate_registry.model_schema_sha256,
+                global_step=recovered.global_step,
+                next_cursor_sha256=step_cursor_sha256(
+                    epoch=recovered.next_cursor.epoch,
+                    batch=recovered.next_cursor.batch,
+                ),
+                model_root=candidate_model_root,
+                optimizer_root=recovered.optimizer_root,
+            )
+            if not (
+                hmac.compare_digest(candidate_model_root, recovered.model_root)
+                and hmac.compare_digest(candidate_owner_root, recovered.owner_root)
+                and hmac.compare_digest(candidate_state_root, recovered.logical_root)
+            ):
+                raise WorkerRuntimeError(
+                    "checkpoint recovery tensor state differs from authenticated roots"
+                )
+        except WorkerRuntimeError:
+            raise
+        except (AttributeError, TypeError, ValueError) as error:
+            raise WorkerRuntimeError("checkpoint recovery assignment is invalid") from error
+
+        self._model = candidate_model
+        self._registry = candidate_registry
+        self._owned_states = candidate_states
+        self._committed_cursor = recovered.next_cursor
+        self._committed_step = recovered.global_step
+        self._committed_model_root = candidate_model_root
+        self._committed_owner_state_root = candidate_owner_root
+        self._committed_state_root = candidate_state_root
+        self._recovery_installed = True
 
     def _require_phase(self, expected: WorkerPhase) -> None:
         if self._phase is not expected:

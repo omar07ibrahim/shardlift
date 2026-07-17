@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from subprocess import Popen as SubprocessPopen
 from types import SimpleNamespace
@@ -27,7 +28,9 @@ from shardlift.demo_recovery_supervisor import (
     DemoRecoverySupervisorProtocolError,
     DemoRecoverySupervisorTimeoutError,
     DemoRecoverySupervisorValidationError,
+    FreshRecoveryObservation,
     run_fresh_recovery,
+    run_fresh_recovery_observed,
 )
 from shardlift.killer_demo import DemoCrashBarrier
 from shardlift.ledger import DataLedger, step_cursor_sha256
@@ -98,6 +101,22 @@ def _bound_evidence(config: DemoRecoveryConfig, *, process_pid: int = 1) -> Demo
         latest_generation=0,
         latest_commit_sha256=config.expected_latest_commit_sha256,
         latest_manifest_sha256=config.expected_latest_manifest_sha256,
+    )
+
+
+def _observation(evidence: DemoRecoveryEvidence) -> FreshRecoveryObservation:
+    return FreshRecoveryObservation(
+        evidence=evidence,
+        process_pid=evidence.process_pid,
+        returncode=0,
+        stdout=encode_recovery_evidence(evidence),
+        stderr=b"",
+        reaped=True,
+        stdout_truncated=False,
+        stdout_complete=True,
+        stderr_truncated=False,
+        stderr_complete=True,
+        output_closed=True,
     )
 
 
@@ -194,7 +213,7 @@ def _record_processes(
 
 
 @pytest.mark.process
-def test_runner_direct_exec_contract_binds_observed_pid_and_reaps(
+def test_observed_runner_binds_exact_protocol_bytes_pid_exit_and_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -202,11 +221,19 @@ def test_runner_direct_exec_contract_binds_observed_pid_and_reaps(
     _install_command(monkeypatch, _evidence_command(_bound_evidence(config)))
     processes, options = _record_processes(monkeypatch)
 
-    evidence = run_fresh_recovery(config, timeout_seconds=10.0)
+    observation = run_fresh_recovery_observed(config, timeout_seconds=10.0)
 
     assert len(processes) == 1
     process = processes[0]
-    assert evidence.process_pid == process.pid
+    assert observation.evidence.process_pid == process.pid
+    assert observation.process_pid == process.pid
+    assert observation.returncode == 0
+    assert observation.stdout == encode_recovery_evidence(observation.evidence)
+    assert observation.stderr == b""
+    assert observation.reaped
+    assert observation.stdout_complete and observation.stderr_complete
+    assert not observation.stdout_truncated and not observation.stderr_truncated
+    assert observation.output_closed
     assert process.returncode == 0
     assert process.stdout is not None and process.stdout.closed
     assert process.stderr is not None and process.stderr.closed
@@ -220,6 +247,110 @@ def test_runner_direct_exec_contract_binds_observed_pid_and_reaps(
     }
     with pytest.raises(ChildProcessError):
         os.waitpid(process.pid, os.WNOHANG)
+
+
+def test_evidence_only_wrapper_returns_the_observed_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path)
+    observation = _observation(_bound_evidence(config))
+    calls: list[tuple[DemoRecoveryConfig, float, str | os.PathLike[str]]] = []
+
+    def observed(
+        selected: DemoRecoveryConfig,
+        *,
+        timeout_seconds: float,
+        executable: str | os.PathLike[str] = sys.executable,
+    ) -> FreshRecoveryObservation:
+        calls.append((selected, timeout_seconds, executable))
+        return observation
+
+    monkeypatch.setattr(supervisor_module, "run_fresh_recovery_observed", observed)
+    executable = Path("/absolute/python")
+
+    assert (
+        run_fresh_recovery(config, timeout_seconds=3.0, executable=executable)
+        is observation.evidence
+    )
+    assert calls == [(config, 3.0, executable)]
+
+
+@pytest.mark.parametrize(
+    ("field_name", "invalid", "message"),
+    [
+        ("process_pid", True, "PID binding"),
+        ("process_pid", 2, "PID binding"),
+        ("returncode", True, "return code"),
+        ("returncode", 1, "return code"),
+        ("stdout", bytearray(b"not-bytes"), "stdout"),
+        ("stdout", b"non-canonical", "stdout"),
+        ("stderr", bytearray(), "stderr"),
+        ("stderr", b"child detail", "stderr"),
+        ("reaped", 1, "reaped"),
+        ("reaped", False, "reaped"),
+        ("stdout_complete", 1, "complete"),
+        ("stdout_complete", False, "complete"),
+        ("stderr_complete", 1, "complete"),
+        ("stderr_complete", False, "complete"),
+        ("stdout_truncated", 0, "truncated"),
+        ("stdout_truncated", True, "truncated"),
+        ("stderr_truncated", 0, "truncated"),
+        ("stderr_truncated", True, "truncated"),
+        ("output_closed", 1, "closed"),
+        ("output_closed", False, "closed"),
+    ],
+)
+def test_observation_rejects_inexact_or_incomplete_process_proof(
+    tmp_path: Path,
+    field_name: str,
+    invalid: object,
+    message: str,
+) -> None:
+    observation = _observation(_bound_evidence(_config(tmp_path)))
+
+    with pytest.raises(DemoRecoverySupervisorValidationError, match=message):
+        replace(observation, **{field_name: invalid})
+
+
+def test_observation_requires_exact_valid_evidence_and_exact_record_type(
+    tmp_path: Path,
+) -> None:
+    evidence = _bound_evidence(_config(tmp_path))
+    values: dict[str, object] = {
+        "evidence": evidence,
+        "process_pid": evidence.process_pid,
+        "returncode": 0,
+        "stdout": encode_recovery_evidence(evidence),
+        "stderr": b"",
+        "reaped": True,
+        "stdout_complete": True,
+        "stdout_truncated": False,
+        "stderr_complete": True,
+        "stderr_truncated": False,
+        "output_closed": True,
+    }
+
+    with pytest.raises(DemoRecoverySupervisorValidationError, match=r"evidence.*exact"):
+        FreshRecoveryObservation(**cast(dict[str, Any], {**values, "evidence": object()}))
+
+    malformed = object.__new__(DemoRecoveryEvidence)
+    with pytest.raises(DemoRecoverySupervisorValidationError, match="evidence is invalid"):
+        FreshRecoveryObservation(**cast(dict[str, Any], {**values, "evidence": malformed}))
+
+    class DerivedObservation(FreshRecoveryObservation):
+        pass
+
+    with pytest.raises(DemoRecoverySupervisorValidationError, match="exact type"):
+        DerivedObservation(**cast(dict[str, Any], values))
+
+
+def test_observation_is_frozen_and_slotted(tmp_path: Path) -> None:
+    observation = _observation(_bound_evidence(_config(tmp_path)))
+
+    assert not hasattr(observation, "__dict__")
+    with pytest.raises(FrozenInstanceError):
+        observation.returncode = 1  # type: ignore[misc]
 
 
 @pytest.mark.parametrize(
@@ -446,11 +577,19 @@ class _PipeProbe:
         *,
         fileno_error: BaseException | None = None,
         close_error: BaseException | None = None,
+        closed_error: BaseException | None = None,
     ) -> None:
         self.descriptor = descriptor
         self.fileno_error = fileno_error
         self.close_error = close_error
-        self.closed = False
+        self.closed_error = closed_error
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        if self.closed_error is not None:
+            raise self.closed_error
+        return self._closed
 
     def fileno(self) -> int:
         if self.fileno_error is not None:
@@ -458,7 +597,7 @@ class _PipeProbe:
         return self.descriptor
 
     def close(self) -> None:
-        self.closed = True
+        self._closed = True
         if self.close_error is not None:
             raise self.close_error
 
@@ -687,6 +826,23 @@ def test_finish_attempts_every_cleanup_step_and_reports_any_failure() -> None:
     assert stdout.closed and stderr.closed
 
 
+def test_output_close_proof_requires_both_pipes_and_exact_closed_state() -> None:
+    missing = _stream_process(None, _PipeProbe(12))
+    assert not supervisor_module._outputs_closed(missing)
+
+    open_pipe = _PipeProbe(11)
+    assert not supervisor_module._outputs_closed(_stream_process(open_pipe, _PipeProbe(12)))
+
+    broken = _PipeProbe(11, closed_error=OSError("closed-state"))
+    assert not supervisor_module._outputs_closed(_stream_process(broken, _PipeProbe(12)))
+
+    stdout = _PipeProbe(11)
+    stderr = _PipeProbe(12)
+    stdout.close()
+    stderr.close()
+    assert supervisor_module._outputs_closed(_stream_process(stdout, stderr))
+
+
 class _RunnerProcessProbe:
     def __init__(
         self,
@@ -796,6 +952,26 @@ def test_runner_defensively_rechecks_the_canonical_encoding(
 
     with pytest.raises(DemoRecoverySupervisorProtocolError, match="validation failed"):
         run_fresh_recovery(config, timeout_seconds=1.0)
+
+
+def test_observed_runner_rejects_an_unproven_output_close_after_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(tmp_path)
+    evidence = _bound_evidence(config, process_pid=123)
+    _install_command(monkeypatch, (sys.executable,))
+    _install_runner_process(monkeypatch, _RunnerProcessProbe())
+    monkeypatch.setattr(
+        supervisor_module,
+        "_read_outputs",
+        lambda process, deadline: (encode_recovery_evidence(evidence), b""),
+    )
+    monkeypatch.setattr(supervisor_module, "_finish_process", lambda process: True)
+    monkeypatch.setattr(supervisor_module, "_outputs_closed", lambda process: False)
+
+    with pytest.raises(DemoRecoverySupervisorError, match="cleanup failed"):
+        run_fresh_recovery_observed(config, timeout_seconds=1.0)
 
 
 def test_runner_surfaces_cleanup_failure_instead_of_claiming_protocol_evidence(

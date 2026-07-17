@@ -31,6 +31,12 @@ from shardlift.messages import (
 )
 from shardlift.placement import balanced_ownership, owner_for_ordinal
 from shardlift.protocol import MessageType
+from shardlift.step_faults import (
+    StepFaultBarrier,
+    StepFaultEmitter,
+    StepFaultEvent,
+    StepFaultRole,
+)
 from shardlift.tensor_runtime import (
     ChunkPayload,
     FashionMLP,
@@ -46,6 +52,7 @@ from shardlift.tensor_runtime import (
 )
 
 RUN_ID = "a" * 64
+SESSION_ID = "b" * 32
 CONFIG_SHA256 = "d" * 64
 DATASET_SHA256 = "e" * 64
 WORLD_SIZE = 4
@@ -657,6 +664,194 @@ def test_commit_is_a_broadcast_then_all_ack_barrier() -> None:
             "optimizer_root": scenario.expected_optimizer_root,
             "state_root": scenario.expected_logical_root,
         }
+
+
+def test_coordinator_fault_events_have_exact_order_and_strict_ack_subsets() -> None:
+    scenario = build_scenario()
+    observed: list[tuple[StepFaultEvent, tuple[Event, ...]]] = []
+
+    def observe(event: StepFaultEvent) -> None:
+        observed.append((event, tuple(scenario.events)))
+
+    emitter = StepFaultEmitter(
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=7,
+        world_size=WORLD_SIZE,
+        role=StepFaultRole.COORDINATOR,
+        rank=None,
+        callback=observe,
+    )
+
+    result = run_scenario(scenario, step_fault_emitter=emitter)
+
+    fault_events = [event for event, _ in observed]
+    assert [event.barrier for event in fault_events] == [
+        StepFaultBarrier.COORDINATOR_AFTER_ALL_GRADIENT_READY,
+        StepFaultBarrier.COORDINATOR_AFTER_COMMIT_ACKS,
+        StepFaultBarrier.COORDINATOR_AFTER_COMMIT_ACKS,
+        StepFaultBarrier.COORDINATOR_AFTER_COMMIT_ACKS,
+    ]
+    assert all(
+        event.prior_step == event.committed_step == 0 and event.target_step == 1
+        for event in fault_events
+    )
+    assert fault_events[0].target_state_root is None
+    assert fault_events[0].acknowledged_ranks == ()
+    assert [event.target_state_root for event in fault_events[1:]] == [
+        scenario.expected_logical_root
+    ] * (WORLD_SIZE - 1)
+    assert [event.acknowledged_ranks for event in fault_events[1:]] == [
+        (0,),
+        (0, 1),
+        (0, 1, 2),
+    ]
+    assert [event.occurrence for event in fault_events] == [0, 0, 1, 2]
+
+    gradient_snapshot = observed[0][1]
+    gradient_ready = [
+        event
+        for event in gradient_snapshot
+        if event[0] == "recv_control" and event[2] is MessageType.GRADIENT_READY
+    ]
+    assert [event[1] for event in gradient_ready] == list(range(WORLD_SIZE))
+    assert not any(event[2] is MessageType.GRADIENT_PULL for event in gradient_snapshot)
+
+    for subset_size, (_, snapshot) in enumerate(observed[1:], start=1):
+        commit_acks = [
+            event
+            for event in snapshot
+            if event[0] == "recv_control" and event[2] is MessageType.STEP_COMMIT_ACK
+        ]
+        assert [event[1] for event in commit_acks] == list(range(subset_size))
+
+    assert result.events.step_commits == WORLD_SIZE
+    assert result.events.step_commit_acks == WORLD_SIZE
+
+
+class DerivedStepFaultEmitter(StepFaultEmitter):
+    pass
+
+
+def test_non_exact_step_fault_emitter_fails_closed_before_step_plan() -> None:
+    scenario = build_scenario()
+    emitter = DerivedStepFaultEmitter(
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=0,
+        world_size=WORLD_SIZE,
+        role=StepFaultRole.COORDINATOR,
+        rank=None,
+    )
+
+    with pytest.raises(DistributedStepError, match="exact StepFaultEmitter"):
+        run_scenario(scenario, step_fault_emitter=emitter)
+
+    assert scenario.events == []
+    assert all(channel.closed for channel in scenario.channels)
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt, SystemExit])
+def test_precommit_fault_callback_failure_is_typed_and_precedes_first_pull(
+    error_type: type[BaseException],
+) -> None:
+    scenario = build_scenario()
+    observed: list[StepFaultEvent] = []
+
+    def fail(event: StepFaultEvent) -> None:
+        observed.append(event)
+        raise error_type("injected precommit fault callback failure")
+
+    emitter = StepFaultEmitter(
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=0,
+        world_size=WORLD_SIZE,
+        role=StepFaultRole.COORDINATOR,
+        rank=None,
+        callback=fail,
+    )
+
+    with pytest.raises(DistributedStepError, match="before the commit barrier") as failure:
+        run_scenario(scenario, step_fault_emitter=emitter)
+
+    assert not isinstance(failure.value, DistributedCommitUncertainError)
+    assert isinstance(failure.value.__cause__, error_type)
+    assert [event.barrier for event in observed] == [
+        StepFaultBarrier.COORDINATOR_AFTER_ALL_GRADIENT_READY
+    ]
+    assert not any(event[2] is MessageType.GRADIENT_PULL for event in scenario.events)
+    assert all(channel.closed for channel in scenario.channels)
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt, SystemExit])
+def test_commit_subset_fault_callback_failure_is_commit_uncertain(
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[BaseException],
+) -> None:
+    scenario = build_scenario()
+    counts = distributed_step_module._MutableCounts()
+    monkeypatch.setattr(distributed_step_module, "_MutableCounts", lambda: counts)
+    observed: list[StepFaultEvent] = []
+
+    def fail_on_commit_subset(event: StepFaultEvent) -> None:
+        observed.append(event)
+        if event.barrier is StepFaultBarrier.COORDINATOR_AFTER_COMMIT_ACKS:
+            raise error_type("injected commit fault callback failure")
+
+    emitter = StepFaultEmitter(
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=0,
+        world_size=WORLD_SIZE,
+        role=StepFaultRole.COORDINATOR,
+        rank=None,
+        callback=fail_on_commit_subset,
+    )
+
+    with pytest.raises(DistributedCommitUncertainError, match="MUST terminate") as failure:
+        run_scenario(scenario, step_fault_emitter=emitter)
+
+    assert isinstance(failure.value.__cause__, error_type)
+    assert [event.barrier for event in observed] == [
+        StepFaultBarrier.COORDINATOR_AFTER_ALL_GRADIENT_READY,
+        StepFaultBarrier.COORDINATOR_AFTER_COMMIT_ACKS,
+    ]
+    assert observed[-1].acknowledged_ranks == (0,)
+    commit_acks = [
+        event
+        for event in scenario.events
+        if event[0] == "recv_control" and event[2] is MessageType.STEP_COMMIT_ACK
+    ]
+    assert [event[1] for event in commit_acks] == [0]
+    assert counts.step_commits == WORLD_SIZE
+    assert counts.step_commit_acks == 1
+    assert all(channel.closed for channel in scenario.channels)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_commits", "expected_acks"),
+    [
+        ("commit_send_error", 1, 0),
+        ("wrong_commit_ack", WORLD_SIZE, 0),
+        ("missing_commit_ack", WORLD_SIZE, WORLD_SIZE - 1),
+    ],
+)
+def test_commit_counts_advance_only_after_successful_validated_events(
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+    expected_commits: int,
+    expected_acks: int,
+) -> None:
+    scenario = build_scenario(mutation)
+    counts = distributed_step_module._MutableCounts()
+    monkeypatch.setattr(distributed_step_module, "_MutableCounts", lambda: counts)
+
+    with pytest.raises(DistributedCommitUncertainError):
+        run_scenario(scenario)
+
+    assert counts.step_commits == expected_commits
+    assert counts.step_commit_acks == expected_acks
 
 
 @pytest.mark.parametrize(

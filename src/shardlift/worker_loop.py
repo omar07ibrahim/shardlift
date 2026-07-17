@@ -25,6 +25,7 @@ from shardlift.messages import (
 from shardlift.placement import ChunkSpec, balanced_ownership, owner_for_ordinal
 from shardlift.protocol import MessageType
 from shardlift.state_roots import ChunkPayload, TensorAdamWChunkState
+from shardlift.step_faults import StepFaultBarrier, StepFaultEmitter
 from shardlift.worker_runtime import (
     SlotTensorProvider,
     WorkerRuntime,
@@ -134,6 +135,14 @@ def _timeout(value: object) -> float:
     if not math.isfinite(converted) or converted <= 0.0:
         raise WorkerLoopError("timeout_seconds must be finite and positive")
     return converted
+
+
+def _step_fault_emitter(value: object) -> StepFaultEmitter | None:
+    if value is None:
+        return None
+    if type(value) is not StepFaultEmitter:
+        raise WorkerLoopError("step_fault_emitter must be an exact StepFaultEmitter or None")
+    return value
 
 
 def _error_text(error: Exception) -> str:
@@ -364,7 +373,9 @@ def _run_one_step(
     target_step: int,
     timeout: float,
     counts: _MutableCounts,
+    step_fault_emitter: StepFaultEmitter | None = None,
 ) -> None:
+    fault_emitter = _step_fault_emitter(step_fault_emitter)
     plan = channel.recv_control(
         MessageType.STEP_PLAN,
         step=target_step,
@@ -462,7 +473,23 @@ def _run_one_step(
         timeout_seconds=timeout,
     )
     counts.step_commits += 1
+    prior_step = runtime.committed_step
+    target_state_root = cast(str, commit.body["state_root"])
+    if fault_emitter is not None:
+        fault_emitter.emit(
+            StepFaultBarrier.WORKER_BEFORE_LOCAL_COMMIT,
+            prior_step=prior_step,
+            committed_step=prior_step,
+            target_state_root=target_state_root,
+        )
     commit_ack = runtime.commit(commit)
+    if fault_emitter is not None:
+        fault_emitter.emit(
+            StepFaultBarrier.WORKER_AFTER_LOCAL_COMMIT_BEFORE_ACK,
+            prior_step=prior_step,
+            committed_step=runtime.committed_step,
+            target_state_root=target_state_root,
+        )
     channel.send_control(
         MessageType.STEP_COMMIT_ACK,
         commit_ack,
@@ -481,6 +508,7 @@ def run_worker_loop(
     timeout_seconds: float,
     restore_required: bool = False,
     recovery_expectations: CheckpointExpectations | None = None,
+    step_fault_emitter: StepFaultEmitter | None = None,
 ) -> WorkerLoopResult:
     """Run a finite worker session and close its channel on every exit path."""
     if not isinstance(channel, PeerChannel):
@@ -494,6 +522,7 @@ def run_worker_loop(
         operation_step = step
 
     try:
+        fault_emitter = _step_fault_emitter(step_fault_emitter)
         steps = _step_count(max_steps)
         timeout = _timeout(timeout_seconds)
         restore, expectations = _validate_restore_configuration(
@@ -546,6 +575,7 @@ def run_worker_loop(
                 target_step=operation_step,
                 timeout=timeout,
                 counts=counts,
+                step_fault_emitter=fault_emitter,
             )
 
         operation_step = runtime.committed_step
@@ -580,26 +610,29 @@ def run_worker_loop(
         )
         channel.close()
         return result
-    except Exception as error:
+    except BaseException as error:
         runtime.abort()
-        timeout = (
-            float(timeout_seconds)
-            if isinstance(timeout_seconds, (int, float))
-            and not isinstance(timeout_seconds, bool)
-            and math.isfinite(float(timeout_seconds))
-            and float(timeout_seconds) > 0.0
-            else 1.0
-        )
-        _best_effort_error(
-            channel,
-            step=operation_step,
-            timeout=timeout,
-            error=error,
-        )
+        if isinstance(error, Exception):
+            timeout = (
+                float(timeout_seconds)
+                if isinstance(timeout_seconds, (int, float))
+                and not isinstance(timeout_seconds, bool)
+                and math.isfinite(float(timeout_seconds))
+                and float(timeout_seconds) > 0.0
+                else 1.0
+            )
+            _best_effort_error(
+                channel,
+                step=operation_step,
+                timeout=timeout,
+                error=error,
+            )
         channel.close()
         if isinstance(error, WorkerLoopError):
             raise
-        raise WorkerLoopError("worker loop failed; pending step was aborted") from error
+        if isinstance(error, Exception):
+            raise WorkerLoopError("worker loop failed; pending step was aborted") from error
+        raise
 
 
 __all__ = [

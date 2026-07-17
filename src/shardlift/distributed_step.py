@@ -22,6 +22,7 @@ from shardlift.messages import (
 )
 from shardlift.placement import balanced_ownership, owner_for_ordinal
 from shardlift.protocol import MessageType
+from shardlift.step_faults import StepFaultBarrier, StepFaultEmitter
 from shardlift.tensor_runtime import (
     MAX_STEP,
     ChunkPayload,
@@ -186,6 +187,14 @@ def _timeout(value: float | None) -> float | None:
     if not math.isfinite(converted) or converted <= 0.0:
         raise DistributedStepError("timeout_seconds must be finite and positive")
     return converted
+
+
+def _step_fault_emitter(value: object) -> StepFaultEmitter | None:
+    if value is None:
+        return None
+    if type(value) is not StepFaultEmitter:
+        raise DistributedStepError("step_fault_emitter must be an exact StepFaultEmitter or None")
+    return value
 
 
 def _control_body(message: ControlMessage, expected: dict[str, JSONValue], *, name: str) -> None:
@@ -410,10 +419,12 @@ def _run_distributed_step(
     global_step: int,
     timeout_seconds: float | None,
     on_commit: Callable[[DistributedStepResult], None] | None,
+    step_fault_emitter: StepFaultEmitter | None = None,
 ) -> DistributedStepResult:
     timeout = _timeout(timeout_seconds)
     if on_commit is not None and not callable(on_commit):
         raise DistributedStepError("on_commit must be callable or None")
+    fault_emitter = _step_fault_emitter(step_fault_emitter)
     plan, _, _, committed_model_root = _validate_committed(
         world_size=world_size,
         ledger=ledger,
@@ -459,6 +470,19 @@ def _run_distributed_step(
         )
         _control_body(ready, expected, name=f"rank {rank} GRADIENT_READY")
         counts.gradient_ready += 1
+
+    if fault_emitter is not None:
+        try:
+            fault_emitter.emit(
+                StepFaultBarrier.COORDINATOR_AFTER_ALL_GRADIENT_READY,
+                prior_step=global_step,
+                committed_step=global_step,
+                target_state_root=None,
+            )
+        except BaseException as error:
+            raise DistributedStepError(
+                "coordinator step fault callback failed before the commit barrier"
+            ) from error
 
     ownership = balanced_ownership(len(registry.chunks), world_size)
     pending_states: list[TensorAdamWChunkState] = []
@@ -627,8 +651,42 @@ def _run_distributed_step(
             "state_root": logical_root,
         },
     )
-    counts.step_commits = world_size
-    counts.step_commit_acks = world_size
+    acknowledged_ranks: list[int] = []
+    try:
+        for channel in channels:
+            channel.send_control(
+                MessageType.STEP_COMMIT,
+                commit,
+                step=target_step,
+                timeout_seconds=timeout,
+            )
+            counts.step_commits += 1
+        for rank, channel in enumerate(channels):
+            ack = channel.recv_control(
+                MessageType.STEP_COMMIT_ACK,
+                step=target_step,
+                timeout_seconds=timeout,
+            )
+            _control_body(
+                ack,
+                {"state_root": logical_root},
+                name=f"rank {rank} STEP_COMMIT_ACK",
+            )
+            counts.step_commit_acks += 1
+            acknowledged_ranks.append(rank)
+            if fault_emitter is not None and len(acknowledged_ranks) < world_size:
+                fault_emitter.emit(
+                    StepFaultBarrier.COORDINATOR_AFTER_COMMIT_ACKS,
+                    prior_step=global_step,
+                    committed_step=global_step,
+                    target_state_root=logical_root,
+                    acknowledged_ranks=tuple(acknowledged_ranks),
+                )
+    except BaseException as error:
+        raise DistributedCommitUncertainError(
+            "distributed commit outcome is uncertain; caller MUST terminate the entire "
+            "worker session and reload all ranks from the authoritative prior state"
+        ) from error
     committed_result = DistributedStepResult(
         global_step=target_step,
         next_cursor=plan.next_cursor,
@@ -641,30 +699,6 @@ def _run_distributed_step(
         events=counts.freeze(),
         channel_bytes=tuple(ChannelByteDelta(rank, None, None) for rank in range(world_size)),
     )
-    try:
-        for channel in channels:
-            channel.send_control(
-                MessageType.STEP_COMMIT,
-                commit,
-                step=target_step,
-                timeout_seconds=timeout,
-            )
-        for rank, channel in enumerate(channels):
-            ack = channel.recv_control(
-                MessageType.STEP_COMMIT_ACK,
-                step=target_step,
-                timeout_seconds=timeout,
-            )
-            _control_body(
-                ack,
-                {"state_root": logical_root},
-                name=f"rank {rank} STEP_COMMIT_ACK",
-            )
-    except BaseException as error:
-        raise DistributedCommitUncertainError(
-            "distributed commit outcome is uncertain; caller MUST terminate the entire "
-            "worker session and reload all ranks from the authoritative prior state"
-        ) from error
     try:
         if on_commit is not None:
             on_commit(committed_result)
@@ -692,6 +726,7 @@ def run_distributed_step(
     global_step: int,
     timeout_seconds: float | None = None,
     on_commit: Callable[[DistributedStepResult], None] | None = None,
+    step_fault_emitter: StepFaultEmitter | None = None,
 ) -> DistributedStepResult:
     """Run exactly one fail-closed coordinator step over rank-ordered channels."""
     try:
@@ -723,6 +758,7 @@ def run_distributed_step(
             global_step=global_step,
             timeout_seconds=timeout_seconds,
             on_commit=on_commit,
+            step_fault_emitter=step_fault_emitter,
         )
     except BaseException as error:
         _close_all(frozen)

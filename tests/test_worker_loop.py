@@ -4,11 +4,12 @@ import os
 import socket
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from threading import Event
 from typing import cast
 
 import pytest
 
-from shardlift.channel import PeerChannel
+from shardlift.channel import ChannelReceiveError, PeerChannel
 from shardlift.distributed_step import DistributedStepResult, run_distributed_step
 from shardlift.fashion_mnist import IMAGE_COLUMNS, IMAGE_ROWS, FashionMNISTSplit
 from shardlift.ledger import DataLedger
@@ -20,6 +21,12 @@ from shardlift.messages import (
 )
 from shardlift.oracle import run_oracle_step
 from shardlift.protocol import MessageType, SessionFence
+from shardlift.step_faults import (
+    StepFaultBarrier,
+    StepFaultEmitter,
+    StepFaultEvent,
+    StepFaultRole,
+)
 from shardlift.tensor_runtime import (
     ChunkPayload,
     FashionMLP,
@@ -30,7 +37,7 @@ from shardlift.tensor_runtime import (
     model_state_root_from_chunks,
     optimizer_state_root,
 )
-from shardlift.transport import UnixFrameTransport
+from shardlift.transport import TransportClosedError, UnixFrameTransport
 from shardlift.worker_loop import WorkerLoopError, WorkerLoopResult, run_worker_loop
 from shardlift.worker_runtime import WorkerPhase, WorkerRuntime
 from shardlift.workload import FashionMNISTWorkload
@@ -133,6 +140,64 @@ class _ChannelPair:
     def close(self) -> None:
         self.coordinator.close()
         self.worker.close()
+
+
+@dataclass(frozen=True, slots=True)
+class _EmptyRegistry:
+    model_schema_sha256: str = "c" * 64
+    chunks: tuple[()] = ()
+
+
+class _DerivedStepFaultEmitter(StepFaultEmitter):
+    pass
+
+
+class _HookRuntime:
+    """Minimal structural runtime for deterministic fault-path scheduling tests."""
+
+    def __init__(self, ledger: DataLedger) -> None:
+        self.rank = 0
+        self.world_size = 1
+        self.registry = _EmptyRegistry()
+        self.committed_step = 0
+        self.committed_cursor = ledger.initial_cursor()
+        self.committed_model_root = "d" * 64
+        self.committed_owner_state_root = "e" * 64
+        self.committed_state_root: str | None = None
+        self.phase = WorkerPhase.IDLE
+
+    def prepare_step(self, plan: ControlMessage, _provider: object) -> ControlMessage:
+        self.phase = WorkerPhase.READY
+        return ControlMessage(
+            ControlKind.GRADIENT_READY,
+            {
+                "model_root": self.committed_model_root,
+                "sample_ids_sha256": plan.body["sample_ids_sha256"],
+                "slot_indices": plan.body["slot_indices"],
+            },
+        )
+
+    def produce_step_ready(self) -> ControlMessage:
+        return ControlMessage(
+            ControlKind.STEP_READY,
+            {
+                "model_root": "1" * 64,
+                "owner_state_root": "2" * 64,
+            },
+        )
+
+    def commit(self, message: ControlMessage) -> ControlMessage:
+        state_root = cast(str, message.body["state_root"])
+        self.committed_step = 1
+        self.committed_state_root = state_root
+        self.phase = WorkerPhase.IDLE
+        return ControlMessage(
+            ControlKind.STEP_COMMIT_ACK,
+            {"state_root": state_root},
+        )
+
+    def abort(self) -> None:
+        self.phase = WorkerPhase.IDLE
 
 
 def _channel_pair() -> _ChannelPair:
@@ -357,6 +422,323 @@ def test_real_world_one_loop_matches_distributed_coordinator_and_oracle(
     assert counts.step_ready_sent == counts.step_commits == counts.step_commit_acks_sent == 1
     assert counts.shutdown_received == counts.shutdown_acks_sent == 1
     assert runtime.phase is WorkerPhase.IDLE
+
+
+def test_step_fault_events_bracket_local_commit_before_ack(
+    workload: FashionMNISTWorkload,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ledger = _ledger(workload)
+    initial = _initial_state(workload, ledger)
+    runtime = _runtime(workload, ledger, initial)
+    pair = _channel_pair()
+    ack_count = 0
+    original_send_control = PeerChannel.send_control
+
+    def tracked_send_control(
+        channel: PeerChannel,
+        message_type: MessageType,
+        message: ControlMessage,
+        *,
+        step: int,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        nonlocal ack_count
+        if channel is pair.worker and message_type is MessageType.STEP_COMMIT_ACK:
+            ack_count += 1
+        original_send_control(
+            channel,
+            message_type,
+            message,
+            step=step,
+            timeout_seconds=timeout_seconds,
+        )
+
+    monkeypatch.setattr(PeerChannel, "send_control", tracked_send_control)
+    observed: list[tuple[StepFaultEvent, int, str | None, WorkerPhase, int]] = []
+
+    def observe(event: StepFaultEvent) -> None:
+        observed.append(
+            (
+                event,
+                runtime.committed_step,
+                runtime.committed_state_root,
+                runtime.phase,
+                ack_count,
+            )
+        )
+
+    emitter = StepFaultEmitter(
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=0,
+        world_size=1,
+        role=StepFaultRole.WORKER,
+        rank=0,
+        callback=observe,
+    )
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="worker-fault-test")
+    future = executor.submit(
+        run_worker_loop,
+        pair.worker,
+        runtime,
+        workload,
+        max_steps=1,
+        timeout_seconds=TIMEOUT,
+        step_fault_emitter=emitter,
+    )
+    distributed: DistributedStepResult | None = None
+    result: WorkerLoopResult | None = None
+    try:
+        _handshake(pair, runtime, state_root=initial.logical_root)
+        distributed = run_distributed_step(
+            (pair.coordinator,),
+            world_size=1,
+            ledger=ledger,
+            cursor=ledger.initial_cursor(),
+            run_id=RUN_ID,
+            config_sha256=workload.config_sha256,
+            dataset_sha256=workload.dataset_sha256,
+            registry=initial.registry,
+            hyperparameters=workload.adamw,
+            committed_states=initial.states,
+            committed_model_chunks=initial.chunks,
+            global_step=0,
+            timeout_seconds=TIMEOUT,
+        )
+        shutdown = ControlMessage(ControlKind.SHUTDOWN, {"reason": "fault hooks complete"})
+        pair.coordinator.send_control(
+            MessageType.SHUTDOWN,
+            shutdown,
+            step=distributed.global_step,
+            timeout_seconds=TIMEOUT,
+        )
+        assert (
+            pair.coordinator.recv_control(
+                MessageType.SHUTDOWN,
+                step=distributed.global_step,
+                timeout_seconds=TIMEOUT,
+            )
+            == shutdown
+        )
+        result = future.result(timeout=TIMEOUT)
+    finally:
+        pair.coordinator.close()
+        if not future.done():
+            pair.worker.close()
+        executor.shutdown(wait=True, cancel_futures=True)
+
+    assert distributed is not None
+    assert result is not None
+    assert len(observed) == 2
+    before, after = observed
+    assert before[0].barrier is StepFaultBarrier.WORKER_BEFORE_LOCAL_COMMIT
+    assert before[0].prior_step == before[0].committed_step == 0
+    assert before[0].target_step == 1
+    assert before[0].target_state_root == distributed.logical_root
+    assert before[1:] == (0, None, WorkerPhase.READY, 0)
+    assert after[0].barrier is StepFaultBarrier.WORKER_AFTER_LOCAL_COMMIT_BEFORE_ACK
+    assert after[0].prior_step == 0
+    assert after[0].target_step == after[0].committed_step == 1
+    assert after[0].target_state_root == distributed.logical_root
+    assert after[1:] == (1, distributed.logical_root, WorkerPhase.IDLE, 0)
+    assert ack_count == 1
+    assert result.counts.step_ready_sent == 1
+    assert result.counts.step_commits == 1
+    assert result.counts.step_commit_acks_sent == 1
+
+
+@pytest.mark.parametrize(
+    ("failing_barrier", "failure_type"),
+    [
+        (StepFaultBarrier.WORKER_BEFORE_LOCAL_COMMIT, RuntimeError),
+        (StepFaultBarrier.WORKER_AFTER_LOCAL_COMMIT_BEFORE_ACK, RuntimeError),
+        (StepFaultBarrier.WORKER_BEFORE_LOCAL_COMMIT, KeyboardInterrupt),
+        (StepFaultBarrier.WORKER_AFTER_LOCAL_COMMIT_BEFORE_ACK, SystemExit),
+    ],
+)
+def test_blocked_fault_callback_failure_prevents_ack_aborts_and_closes(
+    workload: FashionMNISTWorkload,
+    monkeypatch: pytest.MonkeyPatch,
+    failing_barrier: StepFaultBarrier,
+    failure_type: type[BaseException],
+) -> None:
+    ledger = _ledger(workload)
+    runtime = _HookRuntime(ledger)
+    worker_runtime = cast(WorkerRuntime, runtime)
+    pair = _channel_pair()
+    ack_count = 0
+    original_send_control = PeerChannel.send_control
+
+    def tracked_send_control(
+        channel: PeerChannel,
+        message_type: MessageType,
+        message: ControlMessage,
+        *,
+        step: int,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        nonlocal ack_count
+        if channel is pair.worker and message_type is MessageType.STEP_COMMIT_ACK:
+            ack_count += 1
+        original_send_control(
+            channel,
+            message_type,
+            message,
+            step=step,
+            timeout_seconds=timeout_seconds,
+        )
+
+    monkeypatch.setattr(PeerChannel, "send_control", tracked_send_control)
+    entered = Event()
+    release = Event()
+    observed: list[StepFaultEvent] = []
+
+    def block_then_fail(event: StepFaultEvent) -> None:
+        observed.append(event)
+        if event.barrier is not failing_barrier:
+            return
+        entered.set()
+        if not release.wait(timeout=TIMEOUT):
+            raise AssertionError("test did not release the fault callback")
+        raise failure_type("injected step fault callback failure")
+
+    emitter = StepFaultEmitter(
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=0,
+        world_size=1,
+        role=StepFaultRole.WORKER,
+        rank=0,
+        callback=block_then_fail,
+    )
+    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="worker-fault-test")
+    worker_future = executor.submit(
+        run_worker_loop,
+        pair.worker,
+        worker_runtime,
+        workload,
+        max_steps=1,
+        timeout_seconds=TIMEOUT,
+        step_fault_emitter=emitter,
+    )
+    worker_closed_before_cleanup = False
+    try:
+        _handshake(pair, worker_runtime, state_root="3" * 64)
+        plan = _step_plan(worker_runtime, ledger)
+
+        def coordinate_step() -> None:
+            pair.coordinator.send_control(
+                MessageType.STEP_PLAN,
+                plan,
+                step=1,
+                timeout_seconds=TIMEOUT,
+            )
+            pair.coordinator.recv_control(
+                MessageType.GRADIENT_READY,
+                step=1,
+                timeout_seconds=TIMEOUT,
+            )
+            ready = pair.coordinator.recv_control(
+                MessageType.STEP_READY,
+                step=1,
+                timeout_seconds=TIMEOUT,
+            )
+            pair.coordinator.send_control(
+                MessageType.STEP_COMMIT,
+                ControlMessage(
+                    ControlKind.STEP_COMMIT,
+                    {
+                        "model_root": ready.body["model_root"],
+                        "next_cursor_sha256": plan.body["next_cursor_sha256"],
+                        "optimizer_root": "4" * 64,
+                        "state_root": "5" * 64,
+                    },
+                ),
+                step=1,
+                timeout_seconds=TIMEOUT,
+            )
+            pair.coordinator.recv_control(
+                MessageType.STEP_COMMIT_ACK,
+                step=1,
+                timeout_seconds=TIMEOUT,
+            )
+
+        coordinator_future = executor.submit(coordinate_step)
+        assert entered.wait(timeout=TIMEOUT)
+        expected_step = (
+            1 if failing_barrier is StepFaultBarrier.WORKER_AFTER_LOCAL_COMMIT_BEFORE_ACK else 0
+        )
+        expected_state_root = observed[-1].target_state_root if expected_step == 1 else None
+        assert runtime.committed_step == expected_step
+        assert runtime.committed_state_root == expected_state_root
+        assert observed[-1].barrier is failing_barrier
+        assert ack_count == 0
+        assert not coordinator_future.done()
+        release.set()
+        if issubclass(failure_type, Exception):
+            with pytest.raises(WorkerLoopError, match="pending step was aborted") as failure:
+                worker_future.result(timeout=TIMEOUT)
+            assert isinstance(failure.value.__cause__, failure_type)
+        else:
+            with pytest.raises(failure_type, match="injected step fault"):
+                worker_future.result(timeout=TIMEOUT)
+        coordinator_error = (
+            ChannelReceiveError if issubclass(failure_type, Exception) else TransportClosedError
+        )
+        with pytest.raises(coordinator_error):
+            coordinator_future.result(timeout=TIMEOUT)
+        worker_closed_before_cleanup = pair.worker.closed
+    finally:
+        release.set()
+        pair.close()
+        executor.shutdown(wait=True, cancel_futures=True)
+
+    assert worker_closed_before_cleanup
+    assert ack_count == 0
+    assert runtime.phase is WorkerPhase.IDLE
+    assert runtime.committed_step == expected_step
+    assert runtime.committed_state_root == expected_state_root
+
+
+def test_non_exact_step_fault_emitter_fails_closed_before_handshake(
+    workload: FashionMNISTWorkload,
+) -> None:
+    ledger = _ledger(workload)
+    initial = _initial_state(workload, ledger)
+    runtime = _runtime(workload, ledger, initial)
+    pair = _channel_pair()
+    emitter = _DerivedStepFaultEmitter(
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=0,
+        world_size=1,
+        role=StepFaultRole.WORKER,
+        rank=0,
+    )
+    try:
+        with pytest.raises(WorkerLoopError, match="exact StepFaultEmitter"):
+            run_worker_loop(
+                pair.worker,
+                runtime,
+                workload,
+                max_steps=0,
+                timeout_seconds=TIMEOUT,
+                step_fault_emitter=emitter,
+            )
+        error = pair.coordinator.recv_control(
+            MessageType.ERROR,
+            step=0,
+            timeout_seconds=TIMEOUT,
+        )
+        assert error.body["code"] == "worker_loop_failure"
+        assert "exact StepFaultEmitter" in str(error.body["message"])
+    finally:
+        pair.close()
+
+    assert runtime.phase is WorkerPhase.IDLE
+    assert runtime.committed_step == 0
+    assert pair.worker.closed
 
 
 def test_mismatched_welcome_sends_bounded_error_aborts_and_closes(

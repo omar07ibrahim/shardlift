@@ -1141,6 +1141,11 @@ class VerifiedCheckpointHead:
     chain: tuple[VerifiedCommitNode, ...]
     pointer_status: PointerStatus
     latest: LatestPointer | None
+    _authority: SelectedAuthority = field(repr=False, compare=False)
+    _chain_commit_sha256s: tuple[str, ...] = field(repr=False, compare=False)
+    _head_commit_sha256: str = field(repr=False, compare=False)
+    _pointer_status_snapshot: PointerStatus = field(repr=False, compare=False)
+    _latest_bytes: bytes | None = field(repr=False, compare=False)
     _seal: object = field(repr=False, compare=False)
 
     def __init__(self, *args: object, **kwargs: object) -> None:
@@ -1168,6 +1173,15 @@ def _new_verified_head(
     object.__setattr__(result, "chain", authority.chain)
     object.__setattr__(result, "pointer_status", pointer_status)
     object.__setattr__(result, "latest", latest)
+    object.__setattr__(result, "_authority", authority)
+    object.__setattr__(
+        result,
+        "_chain_commit_sha256s",
+        tuple(node.commit_sha256 for node in authority.chain),
+    )
+    object.__setattr__(result, "_head_commit_sha256", authority.head.commit_sha256)
+    object.__setattr__(result, "_pointer_status_snapshot", pointer_status)
+    object.__setattr__(result, "_latest_bytes", None if latest is None else encode_latest(latest))
     object.__setattr__(result, "_seal", _VERIFIED_HEAD_SEAL)
     return result
 
@@ -1228,6 +1242,74 @@ def finalize_recovery(authority: AuthoritySelection, latest: LatestInput) -> Rec
     return _new_verified_head(authority, pointer_status=status, latest=pointer)
 
 
+def validate_verified_checkpoint_head(
+    value: VerifiedCheckpointHead,
+    expectations: CheckpointExpectations,
+) -> VerifiedCheckpointHead:
+    """Revalidate and independently rebuild one factory-returned recovery head.
+
+    Frozen dataclasses are not an integrity boundary against low-level attribute
+    replacement. Retained authority plus creation-time mirrors detect ordinary
+    post-return corruption before downstream code consumes recovered bytes.
+    Rollback resistance against malicious in-process replacement still requires
+    a fresh store recovery under caller-owned external anchors.
+    """
+    if type(value) is not VerifiedCheckpointHead or getattr(value, "_seal", None) is not (
+        _VERIFIED_HEAD_SEAL
+    ):
+        raise CheckpointCorruptionError("checkpoint head is not factory-verified")
+    authority = getattr(value, "_authority", None)
+    if type(authority) is not SelectedAuthority:
+        raise CheckpointCorruptionError("checkpoint head selected authority was altered")
+    _validate_selected_authority(authority)
+    try:
+        authority_chain_digests = tuple(node.commit_sha256 for node in authority.chain)
+        retained_chain_digests = getattr(value, "_chain_commit_sha256s", None)
+        retained_head_digest = getattr(value, "_head_commit_sha256", None)
+        retained_pointer_status = getattr(value, "_pointer_status_snapshot", None)
+        retained_latest_bytes = getattr(value, "_latest_bytes", None)
+        current_latest_bytes = None if value.latest is None else encode_latest(value.latest)
+    except (AttributeError, TypeError, ValueError) as error:
+        raise CheckpointCorruptionError(
+            "checkpoint head creation-time identity was altered"
+        ) from error
+    if (
+        type(retained_chain_digests) is not tuple
+        or authority_chain_digests != retained_chain_digests
+        or retained_head_digest != authority.head.commit_sha256
+        or retained_pointer_status is not value.pointer_status
+        or retained_latest_bytes != current_latest_bytes
+    ):
+        raise CheckpointCorruptionError("checkpoint head creation-time identity was altered")
+    try:
+        supplied_identity = _expectations_identity(expectations)
+        authority_identity = _expectations_identity(authority._expectations)
+    except (AttributeError, CheckpointExpectationError, TypeError, ValueError) as error:
+        raise CheckpointCorruptionError(
+            "checkpoint head expectations could not be revalidated"
+        ) from error
+    if supplied_identity != authority_identity:
+        raise CheckpointCorruptionError("checkpoint head belongs to different expectations")
+    if value.chain is not authority.chain or value.head is not authority.head:
+        raise CheckpointCorruptionError("checkpoint head or chain was altered after recovery")
+    try:
+        rebuilt = finalize_recovery(authority, value.latest)
+    except (AttributeError, TypeError, ValueError) as error:
+        raise CheckpointCorruptionError(
+            "checkpoint head pointer evidence was altered after recovery"
+        ) from error
+    if type(rebuilt) is not VerifiedCheckpointHead:
+        raise CheckpointCorruptionError("checkpoint head unexpectedly rebuilt as missing")
+    if (
+        rebuilt.pointer_status is not value.pointer_status
+        or rebuilt.latest != value.latest
+        or rebuilt.head is not authority.head
+        or rebuilt.chain is not authority.chain
+    ):
+        raise CheckpointCorruptionError("checkpoint head diagnostics were altered after recovery")
+    return rebuilt
+
+
 __all__ = [
     "MAX_AUTHORITY_GENERATIONS",
     "AuthoritySelection",
@@ -1252,6 +1334,7 @@ __all__ = [
     "select_authority",
     "validate_candidate_manifest",
     "validate_recovery_inputs",
+    "validate_verified_checkpoint_head",
     "verify_commit_node",
     "verify_manifest",
 ]

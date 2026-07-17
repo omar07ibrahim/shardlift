@@ -33,6 +33,7 @@ from shardlift.checkpoint_authority import (
     select_authority,
     validate_candidate_manifest,
     validate_recovery_inputs,
+    validate_verified_checkpoint_head,
     verify_commit_node,
     verify_manifest,
 )
@@ -1484,6 +1485,77 @@ def test_latest_and_final_result_public_boundaries(
         finalize_recovery(authority, malformed_pointer)
     with pytest.raises(CheckpointCorruptionError, match="factory-selected authority"):
         finalize_recovery(cast(SelectedAuthority, object()), None)
+
+
+def test_verified_head_revalidation_rejects_post_recovery_prefix_substitution(
+    verified_authority_case: VerifiedAuthorityCase,
+) -> None:
+    expectations, (_, _, head_candidate), authority = verified_authority_case
+    original = finalize_recovery(authority, _latest(head_candidate))
+    assert type(original) is VerifiedCheckpointHead
+
+    rebuilt = validate_verified_checkpoint_head(original, expectations)
+    assert rebuilt is not original
+    assert rebuilt.head is original.head
+    assert rebuilt.chain is original.chain
+    assert rebuilt.latest == original.latest
+    assert rebuilt.pointer_status is original.pointer_status
+
+    head_only = copy(original)
+    object.__setattr__(head_only, "head", original.chain[0])
+    with pytest.raises(CheckpointCorruptionError, match="head or chain was altered"):
+        validate_verified_checkpoint_head(head_only, expectations)
+
+    shortened = copy(original)
+    object.__setattr__(shortened, "chain", original.chain[:-1])
+    object.__setattr__(shortened, "head", original.chain[-2])
+    with pytest.raises(CheckpointCorruptionError, match="head or chain was altered"):
+        validate_verified_checkpoint_head(shortened, expectations)
+
+    diagnostics = copy(original)
+    object.__setattr__(diagnostics, "pointer_status", PointerStatus.STALE)
+    with pytest.raises(CheckpointCorruptionError, match="creation-time identity was altered"):
+        validate_verified_checkpoint_head(diagnostics, expectations)
+
+
+def test_verified_head_revalidation_rejects_unsealed_or_rebound_evidence(
+    verified_authority_case: VerifiedAuthorityCase,
+) -> None:
+    expectations, (_, _, head_candidate), authority = verified_authority_case
+    original = finalize_recovery(authority, _latest(head_candidate))
+    assert type(original) is VerifiedCheckpointHead
+
+    with pytest.raises(CheckpointCorruptionError, match="not factory-verified"):
+        validate_verified_checkpoint_head(object.__new__(VerifiedCheckpointHead), expectations)
+
+    rebound = copy(original)
+    object.__setattr__(rebound, "_authority", object())
+    with pytest.raises(CheckpointCorruptionError, match="selected authority was altered"):
+        validate_verified_checkpoint_head(rebound, expectations)
+
+    other_expectations = replace(expectations, run_id="f" * 64)
+    with pytest.raises(CheckpointCorruptionError, match="different expectations"):
+        validate_verified_checkpoint_head(original, other_expectations)
+
+
+def test_verified_head_creation_mirrors_reject_coordinated_authority_prefix_rebind(
+    verified_authority_case: VerifiedAuthorityCase,
+) -> None:
+    expectations, (genesis, _, head_candidate), authority = verified_authority_case
+    original = finalize_recovery(authority, _latest(head_candidate))
+    assert type(original) is VerifiedCheckpointHead
+    prefix = copy(authority)
+    object.__setattr__(prefix, "chain", authority.chain[:1])
+    object.__setattr__(prefix, "head", authority.chain[0])
+    coordinated = copy(original)
+    object.__setattr__(coordinated, "_authority", prefix)
+    object.__setattr__(coordinated, "chain", prefix.chain)
+    object.__setattr__(coordinated, "head", prefix.head)
+    object.__setattr__(coordinated, "latest", _latest(genesis))
+    object.__setattr__(coordinated, "pointer_status", PointerStatus.CURRENT)
+
+    with pytest.raises(CheckpointCorruptionError, match="creation-time identity"):
+        validate_verified_checkpoint_head(coordinated, expectations)
 
 
 def test_factory_only_result_and_authority_constructors_are_closed() -> None:

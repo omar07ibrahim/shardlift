@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from collections.abc import Callable
@@ -12,16 +13,21 @@ import pytest
 import shardlift.demo_checkpoint_process as process_module
 from shardlift.canonical import JSONValue, decode_canonical_json, encode_canonical_json
 from shardlift.demo_checkpoint_process import (
+    EXIT_RUNTIME_FAILURE,
+    EXIT_SUCCESS,
     EXIT_USAGE_ERROR,
     MAX_CONTROL_FD,
     PUBLISHER_CONFIG_MAX_BYTES,
     PUBLISHER_CONFIG_SCHEMA,
+    DemoCheckpointProcessError,
     DemoCheckpointProcessUsageError,
     DemoPublisherConfig,
     decode_publisher_config,
     encode_publisher_config,
     main,
+    publisher_argv,
 )
+from shardlift.killer_demo import MAX_DEMO_PATH_BYTES
 
 
 def _config(tmp_path: Path, **changes: object) -> DemoPublisherConfig:
@@ -174,6 +180,28 @@ def test_internal_argument_vector_has_one_exact_order(tmp_path: Path) -> None:
         process_module._arguments([*argv, "--extra", "secret"])
 
 
+def test_public_direct_exec_argv_is_exact_and_contains_no_state_payload(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+
+    argv = publisher_argv(config, 17)
+
+    assert argv == (
+        sys.executable,
+        "-I",
+        "-B",
+        "-m",
+        "shardlift.demo_checkpoint_process",
+        "--config-hex",
+        encode_publisher_config(config).hex(),
+        "--control-fd",
+        "17",
+    )
+    assert process_module._arguments(argv[-4:]) == (config, 17)
+    assert "tensor" not in " ".join(argv)
+    with pytest.raises(DemoCheckpointProcessUsageError, match="control fd"):
+        publisher_argv(config, True)
+
+
 def test_nonisolated_in_process_invocation_fails_before_runtime(
     tmp_path: Path,
     capfd: pytest.CaptureFixture[str],
@@ -223,3 +251,293 @@ def test_dataclass_replace_revalidates_all_fields(tmp_path: Path) -> None:
     config = _config(tmp_path)
     with pytest.raises(DemoCheckpointProcessUsageError, match="subset_count"):
         replace(config, subset_count=97)
+
+
+def test_path_validation_covers_nontext_encoding_and_byte_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(DemoCheckpointProcessUsageError, match="non-empty text"):
+        process_module._path(b"/tmp/checkpoint", name="checkpoint")
+    with pytest.raises(DemoCheckpointProcessUsageError, match="byte budget"):
+        process_module._path(
+            "/" + "a" * MAX_DEMO_PATH_BYTES,
+            name="checkpoint",
+        )
+
+    def reject_encoding(_value: object) -> bytes:
+        raise UnicodeEncodeError("utf-8", "x", 0, 1, "rejected by test")
+
+    monkeypatch.setattr(os, "fsencode", reject_encoding)
+    with pytest.raises(DemoCheckpointProcessUsageError, match="filesystem-encodable"):
+        process_module._path(tmp_path / "checkpoint", name="checkpoint")
+
+
+def test_encoder_normalizes_a_canonical_backend_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_encoding(*_args: object, **_kwargs: object) -> bytes:
+        raise ValueError("backend detail must not escape")
+
+    monkeypatch.setattr(process_module, "encode_canonical_json", fail_encoding)
+    with pytest.raises(DemoCheckpointProcessUsageError, match="cannot be encoded"):
+        encode_publisher_config(_config(tmp_path))
+
+
+def test_internal_guards_reject_invalid_context_and_false_claim() -> None:
+    with pytest.raises(DemoCheckpointProcessError, match="oracle context"):
+        process_module._logical_root(object(), object())
+    with pytest.raises(DemoCheckpointProcessError, match="claimed condition differs"):
+        process_module._require(False, "claimed condition differs")
+    process_module._require(True, "must not raise")
+
+
+@pytest.mark.parametrize("raw", [None, "A0", "0", "0" * (2 * 8 * 1_024 + 2)])
+def test_config_hex_rejects_noncanonical_or_oversized_input(raw: object) -> None:
+    with pytest.raises(DemoCheckpointProcessUsageError, match="bounded lowercase"):
+        process_module._config_hex(raw)
+
+
+def test_main_reports_success_and_bounded_generic_runtime_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    config = _config(tmp_path)
+    argv = ["--config-hex", encode_publisher_config(config).hex(), "--control-fd", "17"]
+    monkeypatch.setattr(process_module, "_require_isolated_invocation", lambda: None)
+    monkeypatch.setattr(process_module, "_publish", lambda _config, _descriptor: None)
+
+    assert main(argv) == EXIT_SUCCESS
+    assert capfd.readouterr() == ("", "")
+
+    def fail_publish(_config: DemoPublisherConfig, _descriptor: int) -> None:
+        raise RuntimeError("secret runtime detail")
+
+    monkeypatch.setattr(process_module, "_publish", fail_publish)
+    assert main(argv) == EXIT_RUNTIME_FAILURE
+    captured = capfd.readouterr()
+    assert captured.out == ""
+    assert captured.err == "shardlift-demo-publisher: runtime failure: RuntimeError\n"
+    assert "secret runtime detail" not in captured.err
+
+
+def test_stderr_sink_suppresses_write_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_write(_descriptor: int, _payload: bytes) -> int:
+        raise OSError("closed")
+
+    monkeypatch.setattr(os, "write", fail_write)
+    process_module._stderr("bounded")
+
+
+@pytest.mark.ml
+def test_publish_reconstructs_and_publishes_the_exact_real_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import shardlift.fashion_mnist as fashion_mnist_module
+    from shardlift.checkpoint_authority import (
+        CheckpointExpectations,
+        RollbackAnchors,
+        VerifiedCheckpointHead,
+    )
+    from shardlift.checkpoint_faults import CheckpointBarrier, CheckpointFaultEvent
+    from shardlift.checkpoint_fs import PinnedCheckpointRoot
+    from shardlift.checkpoint_plans import (
+        CommittedCheckpointState,
+        prepare_snapshot_publication,
+        prepare_training_publication,
+    )
+    from shardlift.checkpoint_schema import (
+        CheckpointCommit,
+        ManifestObjectState,
+        ManifestRoots,
+        manifest_sha256,
+    )
+    from shardlift.checkpoint_store import CheckpointStore
+    from shardlift.checkpoint_writer import CheckpointWriter
+    from shardlift.fashion_mnist import FASHION_MNIST_COMMIT, FashionMNISTSplit
+    from shardlift.killer_demo import DEMO_SCAN_LIMITS, DEMO_WORLD_SIZE
+    from shardlift.ledger import DataLedger
+    from shardlift.oracle import OracleStepResult, run_oracle_step
+    from shardlift.workload import FashionMNISTWorkload
+
+    sample_count = 192
+    train = FashionMNISTSplit(
+        name="train",
+        count=sample_count,
+        rows=28,
+        columns=28,
+        pixels=bytes(
+            (sample * 17 + pixel) % 256
+            for sample in range(sample_count)
+            for pixel in range(28 * 28)
+        ),
+        labels=bytes(sample % 10 for sample in range(sample_count)),
+    )
+    dataset = SimpleNamespace(train=train, source_commit=FASHION_MNIST_COMMIT)
+    workload = FashionMNISTWorkload(
+        train,
+        tuple(range(sample_count)),
+        run_seed=211,
+        model_seed=307,
+        source_commit=FASHION_MNIST_COMMIT,
+    )
+    ledger = DataLedger(
+        workload.sample_ids,
+        run_seed=workload.run_seed,
+        dataset_sha256=workload.dataset_sha256,
+        config_sha256=workload.config_sha256,
+    )
+    expectations = CheckpointExpectations(
+        run_id="a" * 64,
+        config_sha256=workload.config_sha256,
+        dataset_sha256=workload.dataset_sha256,
+        ledger=ledger,
+        model_spec=workload.model_spec,
+        optimizer=workload.adamw,
+    )
+
+    def committed_state(
+        oracle: OracleStepResult,
+        *,
+        source_root: str | None,
+    ) -> CommittedCheckpointState:
+        return CommittedCheckpointState(
+            source_logical_state_sha256=source_root,
+            world_size=DEMO_WORLD_SIZE,
+            global_step=oracle.global_step,
+            next_cursor=oracle.next_cursor,
+            object_state=ManifestObjectState(
+                model_chunks=oracle.model_chunks,
+                optimizer_states=oracle.states,
+            ),
+            roots=ManifestRoots(
+                model_state_sha256=oracle.model_root,
+                optimizer_state_sha256=oracle.optimizer_root,
+                training_state_sha256=oracle.training_root,
+                logical_state_sha256=process_module._logical_root(expectations, oracle),
+            ),
+        )
+
+    first_plan = ledger.plan(ledger.initial_cursor(), world_size=DEMO_WORLD_SIZE)
+    step_one = run_oracle_step(workload, first_plan)
+    checkpoint_root = tmp_path / "checkpoint"
+    checkpoint_root.mkdir(mode=0o700)
+    with PinnedCheckpointRoot(checkpoint_root) as pinned_root:
+        pinned_root.initialize()
+    snapshot = prepare_snapshot_publication(
+        committed_state(step_one, source_root=None),
+        expectations,
+    )
+    with CheckpointWriter.open(checkpoint_root) as writer:
+        genesis_result = writer.publish(
+            snapshot.plan,
+            expectations,
+            expected_parent=snapshot.expected_parent,
+            limits=DEMO_SCAN_LIMITS,
+        )
+    parent_commit_sha256 = genesis_result.head.head.commit_sha256
+    parent_manifest_sha256 = genesis_result.head.head.verified_manifest.manifest_sha256
+    anchors = RollbackAnchors(
+        minimum_generation=0,
+        required_ancestor_commit_sha256=parent_commit_sha256,
+    )
+    with CheckpointStore.open(checkpoint_root) as store:
+        recovered = store.recover(
+            expectations,
+            limits=DEMO_SCAN_LIMITS,
+            anchors=anchors,
+        )
+    assert type(recovered) is VerifiedCheckpointHead
+    parent = recovered
+
+    second_plan = ledger.plan(step_one.next_cursor, world_size=DEMO_WORLD_SIZE)
+    step_two = run_oracle_step(workload, second_plan, prior_states=step_one.states)
+    candidate = prepare_training_publication(
+        committed_state(
+            step_two,
+            source_root=parent.manifest.roots.logical_state_sha256,
+        ),
+        parent,
+        expectations,
+    )
+    candidate_manifest_sha256 = manifest_sha256(candidate.plan.manifest)
+    candidate_commit = CheckpointCommit(
+        run_id=expectations.run_id,
+        generation=candidate.plan.manifest.generation,
+        parent_commit_sha256=parent_commit_sha256,
+        parent_manifest_sha256=parent_manifest_sha256,
+        manifest_sha256=candidate_manifest_sha256,
+        state_root_sha256=candidate.plan.manifest.roots.logical_state_sha256,
+    )
+    config = DemoPublisherConfig(
+        checkpoint_root=checkpoint_root,
+        cache_directory=tmp_path / "cache",
+        run_id=expectations.run_id,
+        run_seed=workload.run_seed,
+        model_seed=workload.model_seed,
+        subset_count=sample_count,
+        dataset_sha256=workload.dataset_sha256,
+        config_sha256=workload.config_sha256,
+        workload_sha256=workload.workload_sha256,
+        parent_commit_sha256=parent_commit_sha256,
+        parent_manifest_sha256=parent_manifest_sha256,
+        expected_candidate_commit_sha256=candidate_commit.sha256,
+        expected_candidate_manifest_sha256=candidate_manifest_sha256,
+        expected_candidate_logical_state_sha256=(
+            candidate.plan.manifest.roots.logical_state_sha256
+        ),
+    )
+
+    observed_events: list[CheckpointFaultEvent] = []
+
+    class RecordingControl:
+        def __enter__(self) -> RecordingControl:
+            return self
+
+        def __exit__(
+            self,
+            exception_type: object,
+            exception: object,
+            traceback: object,
+        ) -> None:
+            del exception_type, exception, traceback
+
+        def emit(self, event: CheckpointFaultEvent) -> None:
+            observed_events.append(event)
+
+    class RecordingControlFactory:
+        @classmethod
+        def adopt(
+            cls,
+            descriptor: int,
+            *,
+            timeout_seconds: float,
+        ) -> RecordingControl:
+            del cls
+            assert descriptor == 17
+            assert timeout_seconds > 0.0
+            return RecordingControl()
+
+    monkeypatch.setattr(process_module, "DEMO_MAX_SAMPLE_COUNT", sample_count)
+    monkeypatch.setattr(fashion_mnist_module, "load_fashion_mnist", lambda _path: dataset)
+    monkeypatch.setattr(process_module, "CheckpointFaultControl", RecordingControlFactory)
+
+    process_module._publish(config, 17)
+
+    assert len(observed_events) == 348
+    assert observed_events[0].barrier is CheckpointBarrier.STAGING_CREATED
+    assert observed_events[-1].barrier is CheckpointBarrier.LATEST_AFTER_DIRECTORY_FSYNC
+    with CheckpointStore.open(checkpoint_root) as store:
+        published = store.recover(
+            expectations,
+            limits=DEMO_SCAN_LIMITS,
+            anchors=anchors,
+        )
+    assert type(published) is VerifiedCheckpointHead
+    assert published.manifest == candidate.plan.manifest
+    assert published.head.commit == candidate_commit

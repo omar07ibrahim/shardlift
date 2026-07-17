@@ -519,6 +519,29 @@ def _arguments(argv: Sequence[str] | None) -> tuple[DemoPublisherConfig, int]:
     return decode_publisher_config(_config_hex(raw[1])), _control_fd(raw[3])
 
 
+def publisher_argv(
+    config: DemoPublisherConfig,
+    control_fd: int,
+    *,
+    executable: str | os.PathLike[str] = sys.executable,
+) -> tuple[str, ...]:
+    """Return the exact isolated direct-exec invocation for one publisher."""
+
+    executable_path = _path(executable, name="executable")
+    descriptor = _control_fd(str(control_fd))
+    return (
+        os.fspath(executable_path),
+        "-I",
+        "-B",
+        "-m",
+        "shardlift.demo_checkpoint_process",
+        "--config-hex",
+        encode_publisher_config(config).hex(),
+        "--control-fd",
+        str(descriptor),
+    )
+
+
 def _require_isolated_invocation() -> None:
     if sys.flags.isolated != 1 or not sys.dont_write_bytecode:
         raise DemoCheckpointProcessUsageError(
@@ -572,4 +595,5 @@ __all__ = [
     "decode_publisher_config",
     "encode_publisher_config",
     "main",
+    "publisher_argv",
 ]

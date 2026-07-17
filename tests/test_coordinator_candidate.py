@@ -1,0 +1,364 @@
+from __future__ import annotations
+
+import hashlib
+import struct
+from dataclasses import replace
+
+import pytest
+
+from shardlift.adamw import AdamWHyperparameters
+from shardlift.canonical import JSONValue, decode_canonical_json, encode_canonical_json
+from shardlift.coordinator_candidate import (
+    MAX_PREPARED_CANDIDATE_BYTES,
+    PREPARED_CANDIDATE_HEADER_MAX_BYTES,
+    PREPARED_CANDIDATE_PREFIX_BYTES,
+    PREPARED_CANDIDATE_STATE_BYTES,
+    CoordinatorCandidateError,
+    PreparedCandidateExpectations,
+    decode_prepared_candidate,
+    encode_prepared_candidate,
+    prepared_candidate_sha256,
+)
+from shardlift.distributed_step import PreparedStepCandidate
+from shardlift.ledger import DataLedger
+from shardlift.messages import step_cursor_sha256
+from shardlift.model_spec import ModelSpec
+from shardlift.state_roots import (
+    ChunkPayload,
+    StateRootRegistry,
+    TensorAdamWChunkState,
+    logical_run_state_root,
+    model_state_root_from_chunks,
+    optimizer_state_root,
+    training_state_root_from_payloads,
+)
+
+RUN_ID = "a" * 64
+SESSION_ID = "b" * 32
+CONFIG_SHA256 = "c" * 64
+DATASET_SHA256 = "d" * 64
+PRIOR_ROOT = "e" * 64
+_PREFIX = struct.Struct(">8sHHIQ")
+
+
+def _fixture(
+    world_size: int = 4,
+) -> tuple[PreparedCandidateExpectations, PreparedStepCandidate]:
+    ledger = DataLedger(
+        tuple(range(96)),
+        run_seed=17,
+        dataset_sha256=DATASET_SHA256,
+        config_sha256=CONFIG_SHA256,
+    )
+    registry = StateRootRegistry(model_spec=ModelSpec())
+    hyperparameters = AdamWHyperparameters()
+    prior_cursor = ledger.initial_cursor()
+    plan = ledger.plan(prior_cursor, world_size=world_size)
+    states: list[TensorAdamWChunkState] = []
+    for chunk in registry.chunks:
+        count = chunk.element_end - chunk.element_start
+        states.append(
+            TensorAdamWChunkState(
+                chunk_id=chunk.chunk_id,
+                parameter=struct.pack("<f", 0.25) * count,
+                first_moment=struct.pack("<f", 0.125) * count,
+                second_moment=struct.pack("<f", 0.5) * count,
+                step=1,
+            )
+        )
+    frozen_states = tuple(states)
+    model_chunks = tuple(ChunkPayload(state.chunk_id, state.parameter) for state in frozen_states)
+    model_root = model_state_root_from_chunks(model_chunks, registry)
+    optimizer_root = optimizer_state_root(frozen_states, registry, hyperparameters)
+    training_root = training_state_root_from_payloads(
+        model_chunks,
+        frozen_states,
+        registry,
+        hyperparameters,
+    )
+    logical_root = logical_run_state_root(
+        run_id=RUN_ID,
+        config_sha256=CONFIG_SHA256,
+        dataset_sha256=DATASET_SHA256,
+        model_schema_sha256=registry.model_schema_sha256,
+        global_step=1,
+        next_cursor_sha256=step_cursor_sha256(
+            epoch=plan.next_cursor.epoch,
+            batch=plan.next_cursor.batch,
+        ),
+        model_root=model_root,
+        optimizer_root=optimizer_root,
+    )
+    expectations = PreparedCandidateExpectations(
+        coordinator_pid=1234,
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=9,
+        world_size=world_size,
+        config_sha256=CONFIG_SHA256,
+        dataset_sha256=DATASET_SHA256,
+        prior_global_step=0,
+        prior_cursor=prior_cursor,
+        prior_logical_root=PRIOR_ROOT,
+        ledger=ledger,
+        registry=registry,
+        hyperparameters=hyperparameters,
+    )
+    candidate = PreparedStepCandidate(
+        global_step=1,
+        next_cursor=plan.next_cursor,
+        states=frozen_states,
+        model_root=model_root,
+        optimizer_root=optimizer_root,
+        training_root=training_root,
+        logical_root=logical_root,
+    )
+    return expectations, candidate
+
+
+def _wire_parts(encoded: bytes) -> tuple[dict[str, JSONValue], bytes]:
+    magic, version, flags, header_length, body_length = _PREFIX.unpack_from(encoded)
+    assert magic == b"SLCAND01"
+    assert version == 1
+    assert flags == 0
+    header_end = _PREFIX.size + header_length
+    decoded = decode_canonical_json(encoded[_PREFIX.size : header_end])
+    assert isinstance(decoded, dict)
+    body = encoded[header_end:]
+    assert len(body) == body_length
+    return decoded, body
+
+
+def _rewrite(
+    encoded: bytes,
+    *,
+    header_changes: dict[str, JSONValue] | None = None,
+    body: bytes | None = None,
+) -> bytes:
+    document, original_body = _wire_parts(encoded)
+    if header_changes:
+        document.update(header_changes)
+    replacement_body = original_body if body is None else body
+    header = encode_canonical_json(document)
+    return (
+        _PREFIX.pack(b"SLCAND01", 1, 0, len(header), len(replacement_body))
+        + header
+        + replacement_body
+    )
+
+
+def _rewrite_body_with_digest(encoded: bytes, body: bytes) -> bytes:
+    return _rewrite(
+        encoded,
+        header_changes={"state_payload_sha256": hashlib.sha256(body).hexdigest()},
+        body=body,
+    )
+
+
+@pytest.mark.parametrize("world_size", [1, 3, 4, 12])
+def test_candidate_round_trip_uses_exactly_three_raw_state_planes(
+    world_size: int,
+) -> None:
+    expectations, candidate = _fixture(world_size)
+
+    encoded = encode_prepared_candidate(candidate, expectations)
+    decoded = decode_prepared_candidate(encoded, expectations)
+    document, body = _wire_parts(encoded)
+
+    parameter_bytes = sum(len(state.parameter) for state in candidate.states)
+    assert parameter_bytes == 407_080
+    assert len(body) == PREPARED_CANDIDATE_STATE_BYTES == parameter_bytes * 3
+    assert document["state_payload_bytes"] == len(body)
+    assert document["world_size"] == world_size
+    assert decoded == candidate
+    assert encode_prepared_candidate(decoded, expectations) == encoded
+    assert prepared_candidate_sha256(encoded) == hashlib.sha256(encoded).hexdigest()
+    assert len(encoded) <= MAX_PREPARED_CANDIDATE_BYTES
+    assert PREPARED_CANDIDATE_PREFIX_BYTES == _PREFIX.size == 24
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "magic",
+        "version",
+        "flags",
+        "zero_header",
+        "header_cap_plus_one",
+        "wrong_body_length",
+        "truncated",
+        "trailing",
+    ],
+)
+def test_candidate_prefix_lengths_and_exact_eof_fail_closed(mutation: str) -> None:
+    expectations, candidate = _fixture()
+    encoded = encode_prepared_candidate(candidate, expectations)
+    magic, version, flags, header_length, body_length = _PREFIX.unpack_from(encoded)
+    if mutation == "magic":
+        changed = (
+            _PREFIX.pack(b"BADMAGIC", version, flags, header_length, body_length) + encoded[24:]
+        )
+    elif mutation == "version":
+        changed = _PREFIX.pack(magic, 2, flags, header_length, body_length) + encoded[24:]
+    elif mutation == "flags":
+        changed = _PREFIX.pack(magic, version, 1, header_length, body_length) + encoded[24:]
+    elif mutation == "zero_header":
+        changed = _PREFIX.pack(magic, version, flags, 0, body_length) + encoded[24:]
+    elif mutation == "header_cap_plus_one":
+        changed = (
+            _PREFIX.pack(
+                magic,
+                version,
+                flags,
+                PREPARED_CANDIDATE_HEADER_MAX_BYTES + 1,
+                body_length,
+            )
+            + encoded[24:]
+        )
+    elif mutation == "wrong_body_length":
+        changed = _PREFIX.pack(magic, version, flags, header_length, body_length - 1) + encoded[24:]
+    elif mutation == "truncated":
+        changed = encoded[:-1]
+    else:
+        changed = encoded + b"\0"
+
+    with pytest.raises(CoordinatorCandidateError):
+        decode_prepared_candidate(changed, expectations)
+
+
+@pytest.mark.parametrize(
+    "header_changes",
+    [
+        {"schema": "shardlift.coordinator.prepared-candidate.v2"},
+        {"coordinator_pid": 4321},
+        {"session_id": "f" * 32},
+        {"membership_epoch": 10},
+        {"prior_logical_root": "f" * 64},
+        {"target_global_step": 2},
+        {"next_cursor": {"batch": 0, "epoch": 0}},
+        {"model_root": "f" * 64},
+        {"state_payload_bytes": PREPARED_CANDIDATE_STATE_BYTES - 1},
+        {"state_payload_sha256": "f" * 64},
+        {"unknown": 1},
+    ],
+)
+def test_candidate_header_is_closed_and_bound_to_trusted_context(
+    header_changes: dict[str, JSONValue],
+) -> None:
+    expectations, candidate = _fixture()
+    encoded = encode_prepared_candidate(candidate, expectations)
+    changed = _rewrite(encoded, header_changes=header_changes)
+
+    with pytest.raises(CoordinatorCandidateError):
+        decode_prepared_candidate(changed, expectations)
+
+
+def test_noncanonical_header_spelling_is_rejected() -> None:
+    expectations, candidate = _fixture()
+    encoded = encode_prepared_candidate(candidate, expectations)
+    document, body = _wire_parts(encoded)
+    canonical = encode_canonical_json(document)
+    noncanonical = canonical.replace(b":", b": ", 1)
+    changed = (
+        _PREFIX.pack(
+            b"SLCAND01",
+            1,
+            0,
+            len(noncanonical),
+            len(body),
+        )
+        + noncanonical
+        + body
+    )
+
+    with pytest.raises(CoordinatorCandidateError, match="canonical"):
+        decode_prepared_candidate(changed, expectations)
+
+
+@pytest.mark.parametrize("mutation", ["bit_flip", "swap_p_m", "nan_p", "nan_m", "negative_v"])
+def test_candidate_raw_state_is_independently_validated_after_payload_hash(
+    mutation: str,
+) -> None:
+    expectations, candidate = _fixture()
+    encoded = encode_prepared_candidate(candidate, expectations)
+    _, original = _wire_parts(encoded)
+    body = bytearray(original)
+    first_chunk_bytes = len(candidate.states[0].parameter)
+    if mutation == "bit_flip":
+        body[0] ^= 1
+    elif mutation == "swap_p_m":
+        parameter = bytes(body[:first_chunk_bytes])
+        moment = bytes(body[first_chunk_bytes : 2 * first_chunk_bytes])
+        body[:first_chunk_bytes] = moment
+        body[first_chunk_bytes : 2 * first_chunk_bytes] = parameter
+    elif mutation == "nan_p":
+        body[:4] = struct.pack("<f", float("nan"))
+    elif mutation == "nan_m":
+        body[first_chunk_bytes : first_chunk_bytes + 4] = struct.pack("<f", float("nan"))
+    else:
+        body[2 * first_chunk_bytes : 2 * first_chunk_bytes + 4] = struct.pack("<f", -1.0)
+    changed = _rewrite_body_with_digest(encoded, bytes(body))
+
+    with pytest.raises(CoordinatorCandidateError):
+        decode_prepared_candidate(changed, expectations)
+
+
+def test_encoder_rejects_wrong_step_cursor_roots_and_state_shape() -> None:
+    expectations, candidate = _fixture()
+    bad_values = (
+        replace(candidate, global_step=2),
+        replace(candidate, next_cursor=expectations.prior_cursor),
+        replace(candidate, logical_root="f" * 64),
+        replace(candidate, states=candidate.states[:-1]),
+        replace(
+            candidate,
+            states=(replace(candidate.states[0], step=2), *candidate.states[1:]),
+        ),
+    )
+
+    for value in bad_values:
+        with pytest.raises(CoordinatorCandidateError):
+            encode_prepared_candidate(value, expectations)
+
+
+def test_decoder_rejects_a_valid_candidate_under_different_process_identity() -> None:
+    expectations, candidate = _fixture()
+    encoded = encode_prepared_candidate(candidate, expectations)
+
+    for changed in (
+        replace(expectations, coordinator_pid=1235),
+        replace(expectations, session_id="f" * 32),
+        replace(expectations, membership_epoch=10),
+    ):
+        with pytest.raises(CoordinatorCandidateError):
+            decode_prepared_candidate(encoded, changed)
+
+
+def test_candidate_wire_and_digest_reject_non_bytes_and_cap_plus_one() -> None:
+    expectations, _ = _fixture()
+    oversized = b"x" * (MAX_PREPARED_CANDIDATE_BYTES + 1)
+
+    with pytest.raises(CoordinatorCandidateError):
+        decode_prepared_candidate(oversized, expectations)
+    with pytest.raises(CoordinatorCandidateError):
+        decode_prepared_candidate(bytearray(b"x"), expectations)  # type: ignore[arg-type]
+    with pytest.raises(CoordinatorCandidateError):
+        prepared_candidate_sha256(b"")
+    with pytest.raises(CoordinatorCandidateError):
+        prepared_candidate_sha256(oversized)
+
+
+def test_context_requires_frozen_registry_and_cursor_step_binding() -> None:
+    expectations, _ = _fixture()
+
+    with pytest.raises(CoordinatorCandidateError, match="prior_global_step"):
+        replace(expectations, prior_global_step=1)
+    with pytest.raises(CoordinatorCandidateError, match="frozen"):
+        replace(
+            expectations,
+            registry=StateRootRegistry(model_spec=ModelSpec(), chunk_elements=2048),
+        )
+    tampered = StateRootRegistry(model_spec=ModelSpec())
+    object.__setattr__(tampered, "chunks", tampered.chunks[:-1])
+    with pytest.raises(CoordinatorCandidateError, match="frozen"):
+        replace(expectations, registry=tampered)

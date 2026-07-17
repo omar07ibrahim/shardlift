@@ -10,10 +10,22 @@ from pathlib import Path
 from typing import NoReturn, Protocol
 
 from shardlift.channel import PeerChannel
-from shardlift.checkpoint_authority import CheckpointExpectations
+from shardlift.checkpoint_authority import (
+    CheckpointExpectations,
+    VerifiedCheckpointHead,
+    validate_verified_checkpoint_head,
+)
 from shardlift.checkpoint_plans import (
     CommittedCheckpointState,
     capture_committed_state,
+    committed_state_from_head,
+)
+from shardlift.checkpoint_recovery import (
+    WorkerRecoveryAnchor,
+    WorkerRecoveryAssignment,
+    coordinator_recovery_anchor,
+    validate_worker_recovery_assignment,
+    worker_recovery_assignments,
 )
 from shardlift.checkpoint_schema import ManifestObjectState, ManifestRoots
 from shardlift.distributed_step import (
@@ -22,7 +34,13 @@ from shardlift.distributed_step import (
     run_distributed_step,
 )
 from shardlift.ledger import LOGICAL_SLOT_COUNT, DataLedger, LedgerCursor
-from shardlift.messages import ControlKind, ControlMessage, step_cursor_sha256
+from shardlift.messages import (
+    ControlKind,
+    ControlMessage,
+    TensorChunkMessage,
+    TensorRole,
+    step_cursor_sha256,
+)
 from shardlift.processes import (
     MAX_TERMINATE_GRACE_SECONDS,
     WorkerProcessSet,
@@ -31,6 +49,7 @@ from shardlift.processes import (
 )
 from shardlift.protocol import MessageType, SessionFence
 from shardlift.tensor_runtime import (
+    MAX_STEP,
     ChunkPayload,
     FashionMLP,
     TensorAdamWChunkState,
@@ -288,6 +307,79 @@ def _initial_state(
     return ledger, registry, ParentStateSnapshot(0, cursor, states, model_chunks, logical_root)
 
 
+def _recovered_state(
+    head: VerifiedCheckpointHead,
+    *,
+    workload: FashionMNISTWorkload,
+    ledger: DataLedger,
+    run_id: str,
+    world_size: int,
+) -> tuple[
+    CheckpointExpectations,
+    ParentStateSnapshot,
+    tuple[WorkerRecoveryAssignment, ...],
+    tuple[WorkerRecoveryAnchor, ...],
+]:
+    expectations = CheckpointExpectations(
+        run_id=run_id,
+        config_sha256=workload.config_sha256,
+        dataset_sha256=workload.dataset_sha256,
+        ledger=ledger,
+        model_spec=workload.model_spec,
+        optimizer=workload.adamw,
+    )
+    verified = validate_verified_checkpoint_head(head, expectations)
+    committed = committed_state_from_head(verified, expectations)
+    if committed.world_size != world_size:
+        raise LocalClusterValidationError("recovery checkpoint topology does not match world_size")
+    if committed.global_step >= MAX_STEP:
+        raise LocalClusterValidationError(
+            "recovery checkpoint global_step cannot advance another optimizer step"
+        )
+    assignments = worker_recovery_assignments(verified, expectations)
+    if (
+        len(assignments) != world_size
+        or tuple(assignment.rank for assignment in assignments) != tuple(range(world_size))
+        or any(
+            assignment.world_size != world_size
+            or assignment.global_step != committed.global_step
+            or assignment.next_cursor != committed.next_cursor
+            or assignment.logical_root != committed.roots.logical_state_sha256
+            or assignment.model_chunks != committed.object_state.model_chunks
+            for assignment in assignments
+        )
+        or tuple(state for assignment in assignments for state in assignment.owned_states)
+        != committed.object_state.optimizer_states
+    ):
+        raise LocalClusterValidationError(
+            "recovery assignments do not reproduce the complete committed state"
+        )
+    anchors = tuple(coordinator_recovery_anchor(assignment) for assignment in assignments)
+    state = ParentStateSnapshot(
+        global_step=committed.global_step,
+        cursor=LedgerCursor(
+            epoch=committed.next_cursor.epoch,
+            batch=committed.next_cursor.batch,
+        ),
+        states=tuple(
+            TensorAdamWChunkState(
+                chunk_id=item.chunk_id,
+                parameter=item.parameter,
+                first_moment=item.first_moment,
+                second_moment=item.second_moment,
+                step=item.step,
+            )
+            for item in committed.object_state.optimizer_states
+        ),
+        model_chunks=tuple(
+            ChunkPayload(chunk_id=item.chunk_id, payload=item.payload)
+            for item in committed.object_state.model_chunks
+        ),
+        logical_root=committed.roots.logical_state_sha256,
+    )
+    return expectations, state, assignments, anchors
+
+
 def _error_text(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"[:1024]
 
@@ -296,10 +388,14 @@ class LocalProcessCluster:
     """Own direct workers and run exactly one fresh, transactional local step."""
 
     __slots__ = (
+        "_checkpoint_expectations",
         "_command_factory",
         "_fence",
         "_ledger",
+        "_recovery_anchors",
+        "_recovery_assignments",
         "_registry",
+        "_restore_required",
         "_runtime_directory",
         "_started",
         "_state",
@@ -319,7 +415,14 @@ class LocalProcessCluster:
         session_id: str,
         membership_epoch: int = 0,
         timeout_seconds: float = 30.0,
+        recovery_head: VerifiedCheckpointHead | None = None,
     ) -> None:
+        """Construct one cold or recovered single-step process cluster.
+
+        A supplied head must come from a fresh store recovery with caller-owned
+        external rollback anchors where required.  Revalidation here detects
+        mutation and expectation mismatches, but cannot establish freshness.
+        """
         if not isinstance(workload, FashionMNISTWorkload):
             raise LocalClusterValidationError("workload must be FashionMNISTWorkload")
         if not callable(command_factory):
@@ -333,6 +436,26 @@ class LocalProcessCluster:
                 world_size=validated_world_size,
             )
             ledger, registry, state = _initial_state(workload, run_id)
+            checkpoint_expectations: CheckpointExpectations | None = None
+            recovery_assignments: tuple[WorkerRecoveryAssignment, ...] = ()
+            recovery_anchors: tuple[WorkerRecoveryAnchor, ...] = ()
+            if recovery_head is not None:
+                if type(recovery_head) is not VerifiedCheckpointHead:
+                    raise LocalClusterValidationError(
+                        "recovery_head must be an exact VerifiedCheckpointHead"
+                    )
+                (
+                    checkpoint_expectations,
+                    state,
+                    recovery_assignments,
+                    recovery_anchors,
+                ) = _recovered_state(
+                    recovery_head,
+                    workload=workload,
+                    ledger=ledger,
+                    run_id=run_id,
+                    world_size=validated_world_size,
+                )
         except LocalClusterError:
             raise
         except Exception as error:
@@ -348,6 +471,10 @@ class LocalProcessCluster:
         self._ledger = ledger
         self._registry = registry
         self._state = state
+        self._checkpoint_expectations = checkpoint_expectations
+        self._recovery_assignments = recovery_assignments
+        self._recovery_anchors = recovery_anchors
+        self._restore_required = recovery_head is not None
         self._started = False
 
     @property
@@ -368,7 +495,121 @@ class LocalProcessCluster:
             model_seed=self._workload.model_seed,
             max_steps=1,
             timeout_seconds=self._timeout_seconds,
+            restore_required=self._restore_required,
         )
+
+    def _restore_rank(self, channel: PeerChannel, rank: int) -> None:
+        expectations = self._checkpoint_expectations
+        if (
+            not self._restore_required
+            or expectations is None
+            or len(self._recovery_assignments) != self._world_size
+            or len(self._recovery_anchors) != self._world_size
+        ):
+            raise LocalClusterProtocolError("recovery session state is incomplete")
+        anchor = self._recovery_anchors[rank]
+        try:
+            assignment = validate_worker_recovery_assignment(
+                self._recovery_assignments[rank],
+                expectations,
+                anchor=anchor,
+                expected_rank=rank,
+                expected_world_size=self._world_size,
+            )
+        except (AttributeError, TypeError, ValueError) as error:
+            raise LocalClusterProtocolError(
+                f"rank {rank} recovery assignment failed pre-send revalidation"
+            ) from error
+
+        begin = ControlMessage(
+            ControlKind.RESTORE_BEGIN,
+            {
+                "global_step": anchor.global_step,
+                "logical_root": anchor.logical_root,
+                "model_root": anchor.model_root,
+                "next_cursor": {
+                    "batch": assignment.next_cursor.batch,
+                    "epoch": assignment.next_cursor.epoch,
+                },
+                "next_cursor_sha256": anchor.next_cursor_sha256,
+                "optimizer_root": anchor.optimizer_root,
+                "owner_root": anchor.owner_root,
+                "rank": anchor.rank,
+                "source_commit_sha256": anchor.source_commit_sha256,
+                "source_generation": anchor.source_generation,
+                "source_manifest_sha256": anchor.source_manifest_sha256,
+                "training_root": anchor.training_root,
+                "world_size": anchor.world_size,
+            },
+        )
+        channel.send_control(
+            MessageType.RESTORE_BEGIN,
+            begin,
+            step=0,
+            timeout_seconds=self._timeout_seconds,
+        )
+
+        for chunk, payload in zip(
+            self._registry.chunks,
+            assignment.model_chunks,
+            strict=True,
+        ):
+            channel.send_tensor(
+                MessageType.RESTORE_CHUNK,
+                TensorChunkMessage(
+                    role=TensorRole.PARAMETER,
+                    chunk_id=chunk.chunk_id,
+                    chunk_ordinal=chunk.ordinal,
+                    global_step=anchor.global_step,
+                    element_count=chunk.element_end - chunk.element_start,
+                    tensor=payload.payload,
+                ),
+                step=anchor.global_step,
+                timeout_seconds=self._timeout_seconds,
+            )
+        for ordinal, state in zip(
+            range(assignment.ownership.start, assignment.ownership.end),
+            assignment.owned_states,
+            strict=True,
+        ):
+            chunk = self._registry.chunks[ordinal]
+            element_count = chunk.element_end - chunk.element_start
+            for role, moment_bytes in (
+                (TensorRole.FIRST_MOMENT, state.first_moment),
+                (TensorRole.SECOND_MOMENT, state.second_moment),
+            ):
+                channel.send_tensor(
+                    MessageType.RESTORE_CHUNK,
+                    TensorChunkMessage(
+                        role=role,
+                        chunk_id=chunk.chunk_id,
+                        chunk_ordinal=chunk.ordinal,
+                        global_step=anchor.global_step,
+                        element_count=element_count,
+                        tensor=moment_bytes,
+                    ),
+                    step=anchor.global_step,
+                    timeout_seconds=self._timeout_seconds,
+                )
+
+        acknowledgement = channel.recv_control(
+            MessageType.RESTORE_ACK,
+            step=anchor.global_step,
+            timeout_seconds=self._timeout_seconds,
+        )
+        expected_acknowledgement = {
+            "global_step": anchor.global_step,
+            "logical_root": anchor.logical_root,
+            "model_root": anchor.model_root,
+            "owner_root": anchor.owner_root,
+            "source_commit_sha256": anchor.source_commit_sha256,
+            "source_generation": anchor.source_generation,
+            "source_manifest_sha256": anchor.source_manifest_sha256,
+        }
+        if acknowledgement.body != expected_acknowledgement:
+            raise LocalClusterProtocolError(
+                f"rank {rank} RESTORE_ACK does not match authenticated recovery state"
+            )
 
     def _accept_rank(
         self,
@@ -435,6 +676,8 @@ class LocalProcessCluster:
                 step=0,
                 timeout_seconds=self._timeout_seconds,
             )
+            if self._restore_required:
+                self._restore_rank(channel, rank)
             return channel
         except BaseException:
             channel.close()

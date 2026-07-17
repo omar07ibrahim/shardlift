@@ -8,8 +8,15 @@ from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from helpers.checkpoint_fixture import make_candidate, make_latest
 
 import shardlift.local_cluster as local_cluster_module
+from shardlift.checkpoint_authority import (
+    CheckpointExpectations,
+    VerifiedCheckpointHead,
+    finalize_recovery,
+    select_authority,
+)
 from shardlift.distributed_step import (
     ChannelByteDelta,
     DistributedCommitUncertainError,
@@ -27,10 +34,23 @@ from shardlift.local_cluster import (
     LocalClusterValidationError,
     LocalProcessCluster,
 )
-from shardlift.messages import ControlKind, ControlMessage
+from shardlift.messages import (
+    ControlKind,
+    ControlMessage,
+    TensorChunkMessage,
+    TensorRole,
+    step_cursor_sha256,
+)
+from shardlift.placement import balanced_ownership
 from shardlift.processes import MAX_TERMINATE_GRACE_SECONDS, WorkerStatus
 from shardlift.protocol import MessageType, SessionFence
-from shardlift.tensor_runtime import TensorAdamWChunkState
+from shardlift.tensor_runtime import (
+    MAX_STEP,
+    FashionMLP,
+    TensorAdamWChunkState,
+    TensorRegistry,
+    owner_state_root,
+)
 from shardlift.transport import PeerCredentials
 from shardlift.worker_session import WorkerSessionConfig
 from shardlift.workload import FashionMNISTWorkload
@@ -59,6 +79,46 @@ def workload() -> FashionMNISTWorkload:
         run_seed=17,
         model_seed=23,
     )
+
+
+def _expectations(workload: FashionMNISTWorkload) -> CheckpointExpectations:
+    return CheckpointExpectations(
+        run_id=RUN_ID,
+        config_sha256=workload.config_sha256,
+        dataset_sha256=workload.dataset_sha256,
+        ledger=DataLedger(
+            workload.sample_ids,
+            run_seed=workload.run_seed,
+            dataset_sha256=workload.dataset_sha256,
+            config_sha256=workload.config_sha256,
+        ),
+        model_spec=workload.model_spec,
+        optimizer=workload.adamw,
+    )
+
+
+def _recovery_head(
+    workload: FashionMNISTWorkload,
+    *,
+    world_size: int = WORLD_SIZE,
+    cursor: LedgerCursor | None = None,
+) -> VerifiedCheckpointHead:
+    expectations = _expectations(workload)
+    selected_cursor = LedgerCursor(1, 0) if cursor is None else cursor
+    candidate = make_candidate(
+        expectations,
+        generation=0,
+        cursor=selected_cursor,
+        target_world_size=world_size,
+        parameter_value=0.25,
+        first_moment_value=0.125,
+        second_moment_value=0.5,
+        chunk_value_stride=0.001,
+    )
+    authority = select_authority((candidate,), expectations, None)
+    recovered = finalize_recovery(authority, make_latest(candidate))
+    assert type(recovered) is VerifiedCheckpointHead
+    return recovered
 
 
 def _status(rank: int, *, running: bool, returncode: int | None) -> WorkerStatus:
@@ -166,6 +226,21 @@ class _FakeChannel:
         self.environment.sent_controls.append((self.rank, message_type, step, message))
         self.environment.events.append(f"send:{self.rank}:{message_type.name}")
 
+    def send_tensor(
+        self,
+        message_type: MessageType,
+        message: TensorChunkMessage,
+        *,
+        step: int,
+        timeout_seconds: float | None = None,
+    ) -> None:
+        assert timeout_seconds == TIMEOUT
+        self._sent += 17
+        self.environment.sent_tensors.append((self.rank, message_type, step, message))
+        self.environment.events.append(
+            f"tensor:{self.rank}:{message_type.name}:{message.role.value}:{message.chunk_ordinal}"
+        )
+
     def recv_control(
         self,
         message_type: MessageType,
@@ -193,6 +268,29 @@ class _FakeChannel:
             if self.environment.bad_shutdown_rank == self.rank:
                 reason = "wrong shutdown"
             return ControlMessage(ControlKind.SHUTDOWN, {"reason": reason})
+        if message_type is MessageType.RESTORE_ACK:
+            begins = [
+                message
+                for rank, kind, _, message in self.environment.sent_controls
+                if rank == self.rank and kind is MessageType.RESTORE_BEGIN
+            ]
+            assert len(begins) == 1
+            begin = begins[0].body
+            logical_root = cast(str, begin["logical_root"])
+            if self.environment.bad_restore_ack_rank == self.rank:
+                logical_root = "0" * 64
+            return ControlMessage(
+                ControlKind.RESTORE_ACK,
+                {
+                    "global_step": begin["global_step"],
+                    "logical_root": logical_root,
+                    "model_root": begin["model_root"],
+                    "owner_root": begin["owner_root"],
+                    "source_commit_sha256": begin["source_commit_sha256"],
+                    "source_generation": begin["source_generation"],
+                    "source_manifest_sha256": begin["source_manifest_sha256"],
+                },
+            )
         raise AssertionError(f"unexpected receive {message_type.name} at step {step}")
 
     def close(self) -> None:
@@ -246,8 +344,10 @@ class _FakeEnvironment:
         self.events: list[str] = []
         self.configs: list[WorkerSessionConfig] = []
         self.sent_controls: list[tuple[int, MessageType, int, ControlMessage]] = []
+        self.sent_tensors: list[tuple[int, MessageType, int, TensorChunkMessage]] = []
         self.model_schema_sha256 = ""
         self.bad_hello_rank: int | None = None
+        self.bad_restore_ack_rank: int | None = None
         self.bad_shutdown_rank: int | None = None
         self.interrupt_factory_rank: int | None = None
         self.step_uncertain = False
@@ -272,19 +372,21 @@ class _FakeEnvironment:
         ledger = cast(DataLedger, kwargs["ledger"])
         cursor = cast(LedgerCursor, kwargs["cursor"])
         states = cast(tuple[TensorAdamWChunkState, ...], tuple(kwargs["committed_states"]))
+        prior_step = cast(int, kwargs["global_step"])
+        next_step = prior_step + 1
         next_states = tuple(
             TensorAdamWChunkState(
                 state.chunk_id,
                 state.parameter,
                 state.first_moment,
                 state.second_moment,
-                1,
+                next_step,
             )
             for state in states
         )
         assert len(channels) == world_size
         result = DistributedStepResult(
-            global_step=1,
+            global_step=next_step,
             next_cursor=ledger.next_cursor(cursor),
             states=next_states,
             model_chunks=tuple(kwargs["committed_model_chunks"]),
@@ -351,6 +453,8 @@ def _install_fakes(monkeypatch: pytest.MonkeyPatch, environment: _FakeEnvironmen
 def _cluster(
     workload: FashionMNISTWorkload,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    recovery_head: VerifiedCheckpointHead | None = None,
 ) -> tuple[LocalProcessCluster, _FakeEnvironment]:
     environment = _FakeEnvironment()
     environment.model_schema_sha256 = workload.model_spec.sha256
@@ -364,6 +468,7 @@ def _cluster(
         session_id=SESSION_ID,
         membership_epoch=7,
         timeout_seconds=TIMEOUT,
+        recovery_head=recovery_head,
     )
     return cluster, environment
 
@@ -383,6 +488,7 @@ def test_success_runs_sequential_exact_pid_handshakes_and_returns_complete_evide
     assert cluster.committed_state.global_step == 1
     assert tuple(config.rank for config in environment.configs) == (0, 1, 2)
     assert all(config.max_steps == 1 for config in environment.configs)
+    assert all(not config.restore_required for config in environment.configs)
     assert all(config.socket_path.endswith(f"/{SESSION_ID}.sock") for config in environment.configs)
     assert all(config.coordinator_pid == os.getpid() for config in environment.configs)
     assert environment.events.index("launch:0") < environment.events.index("accept:0")
@@ -401,6 +507,11 @@ def test_success_runs_sequential_exact_pid_handshakes_and_returns_complete_evide
     ]
     assert tuple(message.body["rank"] for message in welcomes) == (0, 1, 2)
     assert all(message.body["state_root"] == initial.logical_root for message in welcomes)
+    assert not environment.sent_tensors
+    assert not any(
+        message_type in (MessageType.RESTORE_BEGIN, MessageType.RESTORE_ACK)
+        for _, message_type, _, _ in environment.sent_controls
+    )
     with pytest.raises(LocalClusterProtocolError, match="every step channel"):
         replace(result, workers=result.workers[:-1])
     with pytest.raises(LocalClusterProtocolError, match="rank order"):
@@ -413,6 +524,179 @@ def test_success_runs_sequential_exact_pid_handshakes_and_returns_complete_evide
         replace(result, workers=(failed_exit, *result.workers[1:]))
     with pytest.raises(LocalClusterValidationError, match="only once"):
         cluster.run_one_step()
+
+
+def test_recovered_cluster_sends_exact_owner_only_restore_before_any_step(
+    workload: FashionMNISTWorkload,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    head = _recovery_head(workload)
+    cluster, environment = _cluster(workload, monkeypatch, recovery_head=head)
+    recovered = cluster.committed_state
+
+    assert recovered.global_step == head.manifest.global_step == 1
+    assert recovered.cursor == head.manifest.data_cursor.cursor
+    assert recovered.states == head.object_state.optimizer_states
+    assert recovered.model_chunks == head.object_state.model_chunks
+    assert recovered.logical_root == head.manifest.roots.logical_state_sha256
+
+    result = cluster.run_one_step()
+
+    assert all(config.restore_required for config in environment.configs)
+    assert result.initial_logical_root == recovered.logical_root
+    assert environment.step_calls[0]["global_step"] == recovered.global_step
+    assert tuple(environment.step_calls[0]["committed_states"]) == recovered.states
+    assert tuple(environment.step_calls[0]["committed_model_chunks"]) == recovered.model_chunks
+    welcomes = [
+        message
+        for _, message_type, _, message in environment.sent_controls
+        if message_type is MessageType.WELCOME
+    ]
+    assert len(welcomes) == WORLD_SIZE
+    assert all(message.body["state_root"] == recovered.logical_root for message in welcomes)
+
+    begins = [
+        (rank, step, message)
+        for rank, message_type, step, message in environment.sent_controls
+        if message_type is MessageType.RESTORE_BEGIN
+    ]
+    assert tuple(rank for rank, _, _ in begins) == tuple(range(WORLD_SIZE))
+    assert all(step == 0 for _, step, _ in begins)
+    registry = TensorRegistry.from_model(
+        FashionMLP(seed=workload.model_seed),
+        model_spec=workload.model_spec,
+    )
+    for rank, _, begin in begins:
+        owner_range = balanced_ownership(len(head.manifest.chunks), WORLD_SIZE)[rank]
+        assert begin.body == {
+            "global_step": head.manifest.global_step,
+            "logical_root": head.manifest.roots.logical_state_sha256,
+            "model_root": head.manifest.roots.model_state_sha256,
+            "next_cursor": {
+                "batch": head.manifest.data_cursor.cursor.batch,
+                "epoch": head.manifest.data_cursor.cursor.epoch,
+            },
+            "next_cursor_sha256": step_cursor_sha256(
+                epoch=head.manifest.data_cursor.cursor.epoch,
+                batch=head.manifest.data_cursor.cursor.batch,
+            ),
+            "optimizer_root": head.manifest.roots.optimizer_state_sha256,
+            "owner_root": owner_state_root(
+                head.object_state.optimizer_states[owner_range.start : owner_range.end],
+                registry,
+                workload.adamw,
+                world_size=WORLD_SIZE,
+                rank=rank,
+                expected_step=head.manifest.global_step,
+            ),
+            "rank": rank,
+            "source_commit_sha256": head.head.commit_sha256,
+            "source_generation": head.manifest.generation,
+            "source_manifest_sha256": head.head.verified_manifest.manifest_sha256,
+            "training_root": head.manifest.roots.training_state_sha256,
+            "world_size": WORLD_SIZE,
+        }
+
+        sent = [
+            (step, message)
+            for tensor_rank, message_type, step, message in environment.sent_tensors
+            if tensor_rank == rank and message_type is MessageType.RESTORE_CHUNK
+        ]
+        parameter_count = len(head.manifest.chunks)
+        assert len(sent) == parameter_count + owner_range.count * 2
+        assert all(step == head.manifest.global_step for step, _ in sent)
+        assert tuple(message.role for _, message in sent[:parameter_count]) == (
+            (TensorRole.PARAMETER,) * parameter_count
+        )
+        assert tuple(message.chunk_ordinal for _, message in sent[:parameter_count]) == tuple(
+            range(parameter_count)
+        )
+        assert tuple(message.tensor for _, message in sent[:parameter_count]) == tuple(
+            chunk.payload for chunk in head.object_state.model_chunks
+        )
+        moment_messages = tuple(message for _, message in sent[parameter_count:])
+        assert tuple(message.role for message in moment_messages) == (
+            (TensorRole.FIRST_MOMENT, TensorRole.SECOND_MOMENT) * owner_range.count
+        )
+        assert tuple(message.chunk_ordinal for message in moment_messages) == tuple(
+            ordinal for ordinal in range(owner_range.start, owner_range.end) for _ in range(2)
+        )
+        expected_moments = tuple(
+            payload
+            for state in head.object_state.optimizer_states[owner_range.start : owner_range.end]
+            for payload in (state.first_moment, state.second_moment)
+        )
+        assert tuple(message.tensor for message in moment_messages) == expected_moments
+
+    distributed_index = environment.events.index("distributed-step")
+    assert all(
+        environment.events.index(f"recv:{rank}:RESTORE_ACK") < distributed_index
+        for rank in range(WORLD_SIZE)
+    )
+
+
+def test_bad_later_rank_restore_ack_is_precommit_and_preserves_recovered_state(
+    workload: FashionMNISTWorkload,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cluster, environment = _cluster(
+        workload,
+        monkeypatch,
+        recovery_head=_recovery_head(workload),
+    )
+    prior = cluster.committed_state
+    environment.bad_restore_ack_rank = 1
+
+    with pytest.raises(LocalClusterPrecommitError) as captured:
+        cluster.run_one_step()
+
+    assert isinstance(captured.value.__cause__, LocalClusterProtocolError)
+    assert cluster.committed_state == prior
+    assert captured.value.prior_state == prior
+    assert captured.value.cleanup.complete
+    assert tuple(worker.rank for worker in captured.value.cleanup.workers) == (0, 1)
+    assert all(worker.returncode == -signal.SIGKILL for worker in captured.value.cleanup.workers)
+    assert "distributed-step" not in environment.events
+    assert "launch:2" not in environment.events
+
+
+def test_recovery_constructor_rejects_bad_head_topology_and_max_step_before_spawn(
+    workload: FashionMNISTWorkload,
+) -> None:
+    commands: list[WorkerSessionConfig] = []
+
+    def command(config: WorkerSessionConfig) -> tuple[str, ...]:
+        commands.append(config)
+        return ("/worker", str(config.rank))
+
+    common: dict[str, object] = {
+        "workload": workload,
+        "world_size": WORLD_SIZE,
+        "runtime_directory": RUNTIME_DIRECTORY,
+        "command_factory": command,
+        "run_id": RUN_ID,
+        "session_id": SESSION_ID,
+        "timeout_seconds": TIMEOUT,
+    }
+    with pytest.raises(LocalClusterValidationError, match="exact VerifiedCheckpointHead"):
+        LocalProcessCluster(
+            **cast(Any, common),
+            recovery_head=cast(VerifiedCheckpointHead, object()),
+        )
+    with pytest.raises(LocalClusterValidationError, match="topology"):
+        LocalProcessCluster(
+            **cast(Any, common),
+            recovery_head=_recovery_head(workload, world_size=4),
+        )
+    with pytest.raises(LocalClusterValidationError, match="cannot advance"):
+        LocalProcessCluster(
+            **cast(Any, common),
+            recovery_head=_recovery_head(
+                workload,
+                cursor=LedgerCursor(epoch=MAX_STEP, batch=0),
+            ),
+        )
+    assert commands == []
 
 
 def test_bad_hello_is_precommit_and_reaps_the_exact_partial_group(

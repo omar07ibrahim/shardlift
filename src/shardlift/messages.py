@@ -30,6 +30,8 @@ from shardlift.placement import DEFAULT_CHUNK_ELEMENTS, F32LE_DTYPE
 _LENGTH = struct.Struct(">I")
 _HEX_64 = re.compile(r"[0-9a-f]{64}\Z")
 _MAX_U64 = (1 << 64) - 1
+_MAX_SCHEMA_INTEGER = (1 << 63) - 1
+_MAX_RECOVERY_WORLD_SIZE = 12
 _TENSOR_SCHEMA = "shardlift.tensor-chunk.v1"
 _CONTROL_SCHEMA = "shardlift.control.v1"
 _STEP_SAMPLE_IDS_SCHEMA = "shardlift.step-sample-ids.v1"
@@ -51,6 +53,8 @@ class ControlKind(StrEnum):
     STEP_READY = "step_ready"
     STEP_COMMIT = "step_commit"
     STEP_COMMIT_ACK = "step_commit_ack"
+    RESTORE_BEGIN = "restore_begin"
+    RESTORE_ACK = "restore_ack"
     ERROR = "error"
     SHUTDOWN = "shutdown"
 
@@ -157,11 +161,16 @@ def _closed(
         raise MessagePayloadError(f"{name} schema mismatch: missing={missing}, extra={extra}")
 
 
-def _cursor(value: JSONValue, *, name: str) -> tuple[int, int]:
+def _cursor(
+    value: JSONValue,
+    *,
+    name: str,
+    maximum: int = _MAX_U64,
+) -> tuple[int, int]:
     cursor = _mapping(value, name=name)
     _closed(cursor, {"batch", "epoch"}, name=name)
-    epoch = _integer(cursor["epoch"], name=f"{name}.epoch")
-    batch = _integer(cursor["batch"], name=f"{name}.batch")
+    epoch = _integer(cursor["epoch"], name=f"{name}.epoch", maximum=maximum)
+    batch = _integer(cursor["batch"], name=f"{name}.batch", maximum=maximum)
     return epoch, batch
 
 
@@ -223,6 +232,34 @@ _CONTROL_FIELDS: dict[ControlKind, frozenset[str]] = {
         {"model_root", "next_cursor_sha256", "optimizer_root", "state_root"}
     ),
     ControlKind.STEP_COMMIT_ACK: frozenset({"state_root"}),
+    ControlKind.RESTORE_BEGIN: frozenset(
+        {
+            "global_step",
+            "logical_root",
+            "model_root",
+            "next_cursor",
+            "next_cursor_sha256",
+            "optimizer_root",
+            "owner_root",
+            "rank",
+            "source_commit_sha256",
+            "source_generation",
+            "source_manifest_sha256",
+            "training_root",
+            "world_size",
+        }
+    ),
+    ControlKind.RESTORE_ACK: frozenset(
+        {
+            "global_step",
+            "logical_root",
+            "model_root",
+            "owner_root",
+            "source_commit_sha256",
+            "source_generation",
+            "source_manifest_sha256",
+        }
+    ),
     ControlKind.ERROR: frozenset({"code", "message"}),
     ControlKind.SHUTDOWN: frozenset({"reason"}),
 }
@@ -318,6 +355,65 @@ def _validate_control_body(kind: ControlKind, body: dict[str, JSONValue]) -> Non
         _digest(body["state_root"], name="state_root")
     elif kind is ControlKind.STEP_COMMIT_ACK:
         _digest(body["state_root"], name="state_root")
+    elif kind is ControlKind.RESTORE_BEGIN:
+        _integer(
+            body["source_generation"],
+            name="source_generation",
+            maximum=_MAX_SCHEMA_INTEGER,
+        )
+        world_size = _integer(
+            body["world_size"],
+            name="world_size",
+            minimum=1,
+            maximum=_MAX_RECOVERY_WORLD_SIZE,
+        )
+        rank = _integer(
+            body["rank"],
+            name="rank",
+            maximum=_MAX_RECOVERY_WORLD_SIZE - 1,
+        )
+        if rank >= world_size:
+            raise MessagePayloadError("rank must identify a member of world_size")
+        _integer(body["global_step"], name="global_step", maximum=_MAX_SCHEMA_INTEGER)
+        next_epoch, next_batch = _cursor(
+            body["next_cursor"],
+            name="next_cursor",
+            maximum=_MAX_SCHEMA_INTEGER,
+        )
+        next_cursor_digest = _digest(
+            body["next_cursor_sha256"],
+            name="next_cursor_sha256",
+        )
+        if not hmac.compare_digest(
+            next_cursor_digest,
+            step_cursor_sha256(epoch=next_epoch, batch=next_batch),
+        ):
+            raise MessagePayloadError("next_cursor_sha256 does not bind next_cursor")
+        for name in (
+            "source_commit_sha256",
+            "source_manifest_sha256",
+            "model_root",
+            "optimizer_root",
+            "training_root",
+            "logical_root",
+            "owner_root",
+        ):
+            _digest(body[name], name=name)
+    elif kind is ControlKind.RESTORE_ACK:
+        _integer(
+            body["source_generation"],
+            name="source_generation",
+            maximum=_MAX_SCHEMA_INTEGER,
+        )
+        _integer(body["global_step"], name="global_step", maximum=_MAX_SCHEMA_INTEGER)
+        for name in (
+            "source_commit_sha256",
+            "source_manifest_sha256",
+            "model_root",
+            "owner_root",
+            "logical_root",
+        ):
+            _digest(body[name], name=name)
     elif kind is ControlKind.ERROR:
         _string(body["code"], name="code", maximum_length=64)
         _string(body["message"], name="message", maximum_length=1024)

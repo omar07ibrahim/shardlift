@@ -150,6 +150,30 @@ def control_message(kind: ControlKind) -> ControlMessage:
             "state_root": DIGEST,
         },
         ControlKind.STEP_COMMIT_ACK: {"state_root": DIGEST},
+        ControlKind.RESTORE_BEGIN: {
+            "global_step": STEP,
+            "logical_root": DIGEST,
+            "model_root": DIGEST,
+            "next_cursor": {"batch": 3, "epoch": 1},
+            "next_cursor_sha256": step_cursor_sha256(epoch=1, batch=3),
+            "optimizer_root": DIGEST,
+            "owner_root": DIGEST,
+            "rank": RANK,
+            "source_commit_sha256": DIGEST,
+            "source_generation": 2,
+            "source_manifest_sha256": DIGEST,
+            "training_root": DIGEST,
+            "world_size": WORLD_SIZE,
+        },
+        ControlKind.RESTORE_ACK: {
+            "global_step": STEP,
+            "logical_root": DIGEST,
+            "model_root": DIGEST,
+            "owner_root": DIGEST,
+            "source_commit_sha256": DIGEST,
+            "source_generation": 2,
+            "source_manifest_sha256": DIGEST,
+        },
         ControlKind.ERROR: {"code": "invalid_step", "message": "step rejected"},
         ControlKind.SHUTDOWN: {"reason": "test complete"},
     }
@@ -192,6 +216,8 @@ CONTROL_MAPPINGS = [
     (MessageType.STEP_READY, ControlKind.STEP_READY),
     (MessageType.STEP_COMMIT, ControlKind.STEP_COMMIT),
     (MessageType.STEP_COMMIT_ACK, ControlKind.STEP_COMMIT_ACK),
+    (MessageType.RESTORE_BEGIN, ControlKind.RESTORE_BEGIN),
+    (MessageType.RESTORE_ACK, ControlKind.RESTORE_ACK),
     (MessageType.SHUTDOWN, ControlKind.SHUTDOWN),
     (MessageType.ERROR, ControlKind.ERROR),
 ]
@@ -218,6 +244,9 @@ def test_every_control_mapping_round_trips_over_real_socketpair(
         (MessageType.OWNER_UPDATE, TensorRole.FIRST_MOMENT),
         (MessageType.OWNER_UPDATE, TensorRole.SECOND_MOMENT),
         (MessageType.INSTALL_CHUNK, TensorRole.PARAMETER),
+        (MessageType.RESTORE_CHUNK, TensorRole.PARAMETER),
+        (MessageType.RESTORE_CHUNK, TensorRole.FIRST_MOMENT),
+        (MessageType.RESTORE_CHUNK, TensorRole.SECOND_MOMENT),
     ],
 )
 def test_every_tensor_mapping_round_trips_over_real_socketpair(
@@ -389,6 +418,8 @@ def test_local_tensor_mapping_step_and_type_errors_do_not_poison_sequence(
         channels.left.send_tensor(MessageType.HELLO, gradient, step=STEP)
     with pytest.raises(ChannelMappingError, match="does not permit"):
         channels.left.send_tensor(MessageType.INSTALL_CHUNK, gradient, step=STEP)
+    with pytest.raises(ChannelMappingError, match="does not permit"):
+        channels.left.send_tensor(MessageType.RESTORE_CHUNK, gradient, step=STEP)
     with pytest.raises(ChannelMappingError, match="global_step"):
         channels.left.send_tensor(MessageType.GRADIENT_CHUNK, gradient, step=STEP + 1)
     with pytest.raises(TypeError, match="TensorChunkMessage"):

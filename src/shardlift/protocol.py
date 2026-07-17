@@ -61,6 +61,9 @@ class MessageType(IntEnum):
     INSTALL_ACK = 14
     STEP_READY = 15
     STEP_COMMIT_ACK = 16
+    RESTORE_BEGIN = 17
+    RESTORE_CHUNK = 18
+    RESTORE_ACK = 19
 
 
 @dataclass(frozen=True, slots=True)

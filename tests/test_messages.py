@@ -23,6 +23,7 @@ from shardlift.messages import (
 )
 
 DIGEST = "a" * 64
+MAX_SCHEMA_INTEGER = (1 << 63) - 1
 
 
 def step_plan_body() -> dict[str, JSONValue]:
@@ -38,6 +39,24 @@ def step_plan_body() -> dict[str, JSONValue]:
         "sample_ids": sample_id_values,
         "sample_ids_sha256": step_sample_ids_sha256(sample_ids),
         "slot_indices": [1, 5, 9],
+    }
+
+
+def restore_begin_body() -> dict[str, JSONValue]:
+    return {
+        "global_step": 19,
+        "logical_root": "8" * 64,
+        "model_root": "5" * 64,
+        "next_cursor": {"batch": 3, "epoch": 1},
+        "next_cursor_sha256": step_cursor_sha256(epoch=1, batch=3),
+        "optimizer_root": "6" * 64,
+        "owner_root": "9" * 64,
+        "rank": 1,
+        "source_commit_sha256": "2" * 64,
+        "source_generation": 7,
+        "source_manifest_sha256": "3" * 64,
+        "training_root": "7" * 64,
+        "world_size": 3,
     }
 
 
@@ -70,6 +89,16 @@ def control_message(kind: ControlKind = ControlKind.HELLO) -> ControlMessage:
             "state_root": "b" * 64,
         },
         ControlKind.STEP_COMMIT_ACK: {"state_root": "b" * 64},
+        ControlKind.RESTORE_BEGIN: restore_begin_body(),
+        ControlKind.RESTORE_ACK: {
+            "global_step": 19,
+            "logical_root": "8" * 64,
+            "model_root": "5" * 64,
+            "owner_root": "9" * 64,
+            "source_commit_sha256": "2" * 64,
+            "source_generation": 7,
+            "source_manifest_sha256": "3" * 64,
+        },
         ControlKind.ERROR: {"code": "invalid_gradient", "message": "gradient is not finite"},
         ControlKind.SHUTDOWN: {"reason": "step complete"},
     }
@@ -172,6 +201,163 @@ def test_step_commit_has_closed_model_optimizer_cursor_and_state_root_schema() -
         body[field] = "invalid"
         with pytest.raises(MessagePayloadError, match=field):
             ControlMessage(ControlKind.STEP_COMMIT, body)
+
+
+def test_restore_begin_has_exact_closed_schema_and_digest_fields() -> None:
+    body = restore_begin_body()
+    del body["model_root"]
+    with pytest.raises(MessagePayloadError, match="schema mismatch"):
+        ControlMessage(ControlKind.RESTORE_BEGIN, body)
+
+    body = restore_begin_body()
+    body["extra"] = True
+    with pytest.raises(MessagePayloadError, match="schema mismatch"):
+        ControlMessage(ControlKind.RESTORE_BEGIN, body)
+
+    for field in (
+        "source_commit_sha256",
+        "source_manifest_sha256",
+        "next_cursor_sha256",
+        "model_root",
+        "optimizer_root",
+        "training_root",
+        "logical_root",
+        "owner_root",
+    ):
+        body = restore_begin_body()
+        body[field] = "invalid"
+        with pytest.raises(MessagePayloadError, match=field):
+            ControlMessage(ControlKind.RESTORE_BEGIN, body)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("source_generation", True, "source_generation"),
+        ("source_generation", -1, "source_generation"),
+        ("source_generation", 1 << 63, "source_generation"),
+        ("global_step", True, "global_step"),
+        ("global_step", -1, "global_step"),
+        ("global_step", 1 << 63, "global_step"),
+        ("world_size", 0, "world_size"),
+        ("world_size", True, "world_size"),
+        ("world_size", 13, "world_size"),
+        ("rank", -1, "rank"),
+        ("rank", True, "rank"),
+        ("rank", 12, "rank"),
+    ],
+)
+def test_restore_begin_rejects_integer_and_topology_bounds(
+    field: str,
+    value: JSONValue,
+    message: str,
+) -> None:
+    body = restore_begin_body()
+    body[field] = value
+
+    with pytest.raises(MessagePayloadError, match=message):
+        ControlMessage(ControlKind.RESTORE_BEGIN, body)
+
+
+def test_restore_begin_rank_must_belong_to_world_size() -> None:
+    body = restore_begin_body()
+    body["rank"] = 3
+
+    with pytest.raises(MessagePayloadError, match="rank must identify"):
+        ControlMessage(ControlKind.RESTORE_BEGIN, body)
+
+
+@pytest.mark.parametrize(
+    ("cursor", "message"),
+    [
+        ([], "must be an object"),
+        ({"epoch": 1}, "schema mismatch"),
+        ({"batch": 3, "epoch": 1, "extra": 0}, "schema mismatch"),
+        ({"batch": True, "epoch": 1}, "next_cursor.batch"),
+        ({"batch": 0, "epoch": 1 << 63}, "next_cursor.epoch"),
+    ],
+)
+def test_restore_begin_rejects_malformed_or_oversize_cursor(
+    cursor: JSONValue,
+    message: str,
+) -> None:
+    body = restore_begin_body()
+    body["next_cursor"] = cursor
+
+    with pytest.raises(MessagePayloadError, match=message):
+        ControlMessage(ControlKind.RESTORE_BEGIN, body)
+
+
+def test_restore_begin_cursor_digest_binds_exact_cursor() -> None:
+    body = restore_begin_body()
+    body["next_cursor"] = {"batch": 4, "epoch": 1}
+
+    with pytest.raises(MessagePayloadError, match="does not bind next_cursor"):
+        ControlMessage(ControlKind.RESTORE_BEGIN, body)
+
+
+def test_restore_begin_accepts_signed_63_bit_and_topology_boundaries() -> None:
+    body = restore_begin_body()
+    body.update(
+        {
+            "global_step": MAX_SCHEMA_INTEGER,
+            "next_cursor": {"batch": MAX_SCHEMA_INTEGER, "epoch": MAX_SCHEMA_INTEGER},
+            "next_cursor_sha256": step_cursor_sha256(
+                epoch=MAX_SCHEMA_INTEGER,
+                batch=MAX_SCHEMA_INTEGER,
+            ),
+            "rank": 11,
+            "source_generation": MAX_SCHEMA_INTEGER,
+            "world_size": 12,
+        }
+    )
+
+    assert ControlMessage(ControlKind.RESTORE_BEGIN, body).body == body
+
+
+def test_restore_ack_has_exact_closed_bounded_schema() -> None:
+    body = control_message(ControlKind.RESTORE_ACK).body.copy()
+    del body["logical_root"]
+    with pytest.raises(MessagePayloadError, match="schema mismatch"):
+        ControlMessage(ControlKind.RESTORE_ACK, body)
+
+    body = control_message(ControlKind.RESTORE_ACK).body.copy()
+    body["extra"] = DIGEST
+    with pytest.raises(MessagePayloadError, match="schema mismatch"):
+        ControlMessage(ControlKind.RESTORE_ACK, body)
+
+    for field in (
+        "source_commit_sha256",
+        "source_manifest_sha256",
+        "model_root",
+        "owner_root",
+        "logical_root",
+    ):
+        body = control_message(ControlKind.RESTORE_ACK).body.copy()
+        body[field] = "invalid"
+        with pytest.raises(MessagePayloadError, match=field):
+            ControlMessage(ControlKind.RESTORE_ACK, body)
+
+    for field in ("source_generation", "global_step"):
+        for invalid in (True, -1, 1 << 63):
+            body = control_message(ControlKind.RESTORE_ACK).body.copy()
+            body[field] = invalid
+            with pytest.raises(MessagePayloadError, match=field):
+                ControlMessage(ControlKind.RESTORE_ACK, body)
+
+        body = control_message(ControlKind.RESTORE_ACK).body.copy()
+        body[field] = MAX_SCHEMA_INTEGER
+        assert ControlMessage(ControlKind.RESTORE_ACK, body).body == body
+
+
+def test_restore_decoder_rejects_forged_extra_control_field() -> None:
+    document = control_message(ControlKind.RESTORE_BEGIN).document()
+    body = document["body"]
+    assert isinstance(body, dict)
+    body["extra"] = DIGEST
+
+    with pytest.raises(MessagePayloadError, match="schema mismatch"):
+        decode_control_message(encode_canonical_json(document))
 
 
 def test_step_plan_digests_bind_exact_cursor_and_ordered_batch() -> None:

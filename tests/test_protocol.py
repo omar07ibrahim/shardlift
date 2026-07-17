@@ -71,6 +71,9 @@ def test_new_runtime_message_ids_append_without_renumbering_v1() -> None:
         "INSTALL_ACK": 14,
         "STEP_READY": 15,
         "STEP_COMMIT_ACK": 16,
+        "RESTORE_BEGIN": 17,
+        "RESTORE_CHUNK": 18,
+        "RESTORE_ACK": 19,
     }
 
 
@@ -81,6 +84,9 @@ def test_new_runtime_message_ids_append_without_renumbering_v1() -> None:
         MessageType.INSTALL_ACK,
         MessageType.STEP_READY,
         MessageType.STEP_COMMIT_ACK,
+        MessageType.RESTORE_BEGIN,
+        MessageType.RESTORE_CHUNK,
+        MessageType.RESTORE_ACK,
     ],
 )
 def test_appended_runtime_message_types_round_trip(message_type: MessageType) -> None:

@@ -27,6 +27,8 @@ _CONTROL_KIND_BY_TYPE: dict[MessageType, ControlKind] = {
     MessageType.STEP_READY: ControlKind.STEP_READY,
     MessageType.STEP_COMMIT: ControlKind.STEP_COMMIT,
     MessageType.STEP_COMMIT_ACK: ControlKind.STEP_COMMIT_ACK,
+    MessageType.RESTORE_BEGIN: ControlKind.RESTORE_BEGIN,
+    MessageType.RESTORE_ACK: ControlKind.RESTORE_ACK,
     MessageType.SHUTDOWN: ControlKind.SHUTDOWN,
     MessageType.ERROR: ControlKind.ERROR,
 }
@@ -41,6 +43,13 @@ _TENSOR_ROLES_BY_TYPE: dict[MessageType, frozenset[TensorRole]] = {
         }
     ),
     MessageType.INSTALL_CHUNK: frozenset({TensorRole.PARAMETER}),
+    MessageType.RESTORE_CHUNK: frozenset(
+        {
+            TensorRole.PARAMETER,
+            TensorRole.FIRST_MOMENT,
+            TensorRole.SECOND_MOMENT,
+        }
+    ),
 }
 
 

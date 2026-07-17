@@ -10,6 +10,12 @@ from pathlib import Path
 from typing import NoReturn, Protocol
 
 from shardlift.channel import PeerChannel
+from shardlift.checkpoint_authority import CheckpointExpectations
+from shardlift.checkpoint_plans import (
+    CommittedCheckpointState,
+    capture_committed_state,
+)
+from shardlift.checkpoint_schema import ManifestObjectState, ManifestRoots
 from shardlift.distributed_step import (
     DistributedCommitUncertainError,
     DistributedStepResult,
@@ -186,6 +192,32 @@ class LocalClusterResult:
                 or not worker.channel_closed
             ):
                 raise LocalClusterProtocolError("worker success evidence is incomplete")
+
+    def checkpoint_state(
+        self,
+        expectations: CheckpointExpectations,
+    ) -> CommittedCheckpointState:
+        """Return independently verified torch-free bytes for durable publication."""
+        step = self.distributed_step
+        return capture_committed_state(
+            CommittedCheckpointState(
+                source_logical_state_sha256=self.initial_logical_root,
+                world_size=len(self.workers),
+                global_step=step.global_step,
+                next_cursor=step.next_cursor,
+                object_state=ManifestObjectState(
+                    model_chunks=step.model_chunks,
+                    optimizer_states=step.states,
+                ),
+                roots=ManifestRoots(
+                    model_state_sha256=step.model_root,
+                    optimizer_state_sha256=step.optimizer_root,
+                    training_state_sha256=step.training_root,
+                    logical_state_sha256=step.logical_root,
+                ),
+            ),
+            expectations,
+        )
 
 
 def _timeout(value: object) -> float:

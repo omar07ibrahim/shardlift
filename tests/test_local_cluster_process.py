@@ -13,6 +13,9 @@ from helpers.fashion_mnist_fixture import (
     deterministic_fixture_ledger,
 )
 
+from shardlift.checkpoint_authority import CheckpointExpectations
+from shardlift.checkpoint_plans import prepare_snapshot_publication
+from shardlift.checkpoint_schema import validate_manifest_objects
 from shardlift.ledger import LOGICAL_SLOT_COUNT, LedgerCursor
 from shardlift.local_cluster import (
     LocalClusterPrecommitError,
@@ -112,6 +115,24 @@ def test_four_real_worker_processes_match_monolithic_oracle_byte_for_byte() -> N
     oracle = run_oracle_step(workload, plan)
     distributed = result.distributed_step
     expected_cursor = LedgerCursor(epoch=1, batch=0)
+    checkpoint_expectations = CheckpointExpectations(
+        run_id=RUN_ID,
+        config_sha256=workload.config_sha256,
+        dataset_sha256=workload.dataset_sha256,
+        ledger=ledger,
+    )
+    checkpoint_state = result.checkpoint_state(checkpoint_expectations)
+    snapshot = prepare_snapshot_publication(checkpoint_state, checkpoint_expectations)
+
+    assert checkpoint_state.source_logical_state_sha256 == prior_state.logical_root
+    assert checkpoint_state.global_step == distributed.global_step
+    assert checkpoint_state.next_cursor == distributed.next_cursor
+    assert checkpoint_state.object_state.model_chunks == distributed.model_chunks
+    assert checkpoint_state.object_state.optimizer_states == distributed.states
+    assert validate_manifest_objects(snapshot.plan.manifest, snapshot.plan.objects) == (
+        checkpoint_state.object_state
+    )
+    assert snapshot.plan.manifest.topology.world_size == WORLD_SIZE
 
     assert len(factory.calls) == WORLD_SIZE
     assert tuple(config.rank for config, _ in factory.calls) == tuple(range(WORLD_SIZE))

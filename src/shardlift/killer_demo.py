@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Final, Protocol, cast
 
 from shardlift.checkpoint_faults import CheckpointBarrier
+from shardlift.checkpoint_store import CheckpointScanLimits
 from shardlift.ledger import GLOBAL_BATCH_SIZE
 from shardlift.processes import MAX_TERMINATE_GRACE_SECONDS
 
@@ -32,6 +33,18 @@ DEMO_CHECKPOINT_DIRECTORY: Final = "checkpoint"
 DEMO_RUNTIME_DIRECTORY: Final = "runtime"
 MAX_DEMO_PATH_BYTES: Final = 4_096
 MAX_SESSION_CONFIG_BYTES: Final = 4_096
+DEMO_SCAN_LIMITS: Final = CheckpointScanLimits(
+    max_commit_entries=8,
+    max_manifest_entries=8,
+    max_object_fanout_entries=256,
+    max_object_entries_per_fanout=512,
+    max_total_object_entries=512,
+    max_staging_entries=8,
+    max_staged_entries_per_transaction=16,
+    max_total_staged_entries=32,
+    max_ref_entries=4,
+    max_total_content_read_bytes=16 * 1_024 * 1_024,
+)
 
 
 class KillerDemoValidationError(ValueError):
@@ -221,6 +234,7 @@ __all__ = [
     "DEMO_RECOVERY_WORLD_SIZE",
     "DEMO_RUNTIME_DIRECTORY",
     "DEMO_RUN_SEED",
+    "DEMO_SCAN_LIMITS",
     "DEMO_SUBSET_COUNT",
     "DEMO_WORLD_SIZE",
     "DemoCrashBarrier",

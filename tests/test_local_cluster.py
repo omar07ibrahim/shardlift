@@ -533,6 +533,9 @@ def test_success_runs_sequential_exact_pid_handshakes_and_returns_complete_evide
     result = cluster.run_one_step()
 
     assert result.distributed_step.logical_root == "f" * 64
+    assert result.committed_plan.cursor == initial.cursor
+    assert result.committed_plan.next_cursor == result.distributed_step.next_cursor
+    assert result.committed_plan.world_size == WORLD_SIZE
     assert result.initial_logical_root == initial.logical_root
     assert cluster.committed_state.logical_root == result.distributed_step.logical_root
     assert cluster.committed_state.global_step == 1
@@ -572,6 +575,19 @@ def test_success_runs_sequential_exact_pid_handshakes_and_returns_complete_evide
     failed_exit = replace(result.workers[0], returncode=1)
     with pytest.raises(LocalClusterProtocolError, match="incomplete"):
         replace(result, workers=(failed_exit, *result.workers[1:]))
+    ledger = cast(DataLedger, environment.step_calls[0]["ledger"])
+    with pytest.raises(LocalClusterProtocolError, match="exact BatchPlan"):
+        replace(result, committed_plan=object())  # type: ignore[arg-type]
+    with pytest.raises(LocalClusterProtocolError, match="worker topology"):
+        replace(
+            result,
+            committed_plan=ledger.plan(result.committed_plan.cursor, world_size=1),
+        )
+    with pytest.raises(LocalClusterProtocolError, match="resulting cursor"):
+        replace(
+            result,
+            committed_plan=ledger.plan(result.committed_plan.next_cursor, world_size=WORLD_SIZE),
+        )
     with pytest.raises(LocalClusterValidationError, match="only once"):
         cluster.run_one_step()
 

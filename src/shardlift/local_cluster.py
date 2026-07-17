@@ -33,7 +33,7 @@ from shardlift.distributed_step import (
     DistributedStepResult,
     run_distributed_step,
 )
-from shardlift.ledger import LOGICAL_SLOT_COUNT, DataLedger, LedgerCursor
+from shardlift.ledger import LOGICAL_SLOT_COUNT, BatchPlan, DataLedger, LedgerCursor
 from shardlift.messages import (
     ControlKind,
     ControlMessage,
@@ -185,10 +185,14 @@ class LocalClusterResult:
     """A committed distributed step plus complete local-process evidence."""
 
     distributed_step: DistributedStepResult
+    committed_plan: BatchPlan
     initial_logical_root: str
     workers: tuple[WorkerEvidence, ...]
 
     def __post_init__(self) -> None:
+        if type(self.committed_plan) is not BatchPlan:
+            raise LocalClusterProtocolError("committed plan must be an exact BatchPlan")
+        self.committed_plan.__post_init__()
         ranks = tuple(worker.rank for worker in self.workers)
         pids = tuple(worker.pid for worker in self.workers)
         if len(self.workers) != len(self.distributed_step.channel_bytes):
@@ -197,6 +201,13 @@ class LocalClusterResult:
             raise LocalClusterProtocolError("worker evidence is not in complete rank order")
         if len(set(pids)) != len(pids):
             raise LocalClusterProtocolError("worker evidence contains duplicate direct PIDs")
+        if (
+            self.committed_plan.world_size != len(self.workers)
+            or self.committed_plan.next_cursor != self.distributed_step.next_cursor
+        ):
+            raise LocalClusterProtocolError(
+                "committed plan does not bind the worker topology and resulting cursor"
+            )
         for worker in self.workers:
             if (
                 worker.running
@@ -854,6 +865,7 @@ class LocalProcessCluster:
             raise LocalClusterValidationError("LocalProcessCluster can run only once")
         self._started = True
         prior_state = self._state
+        committed_plan = self._ledger.plan(prior_state.cursor, world_size=self._world_size)
         listener: UnixFrameListener | None = None
         processes = WorkerProcessSet()
         channels: dict[int, PeerChannel] = {}
@@ -892,7 +904,12 @@ class LocalProcessCluster:
             workers = self._evidence(statuses, channels, errors)
             if errors:
                 raise LocalClusterProtocolError("could not collect complete success evidence")
-            return LocalClusterResult(committed_result, prior_state.logical_root, workers)
+            return LocalClusterResult(
+                distributed_step=committed_result,
+                committed_plan=committed_plan,
+                initial_logical_root=prior_state.logical_root,
+                workers=workers,
+            )
         except BaseException as error:
             cleanup = self._cleanup(listener, processes, channels)
             if committed_result is None and observed_commit[0] is not None:

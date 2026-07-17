@@ -4,14 +4,27 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
 from shardlift.channel import PeerChannel
+from shardlift.checkpoint_authority import CheckpointExpectations
+from shardlift.checkpoint_recovery import (
+    WorkerRecoveryAnchor,
+    worker_recovery_assignment_from_stream,
+)
+from shardlift.checkpoint_schema import MAX_SCHEMA_INTEGER
 from shardlift.ledger import LOGICAL_SLOT_COUNT, LedgerCursor
-from shardlift.messages import ControlKind, ControlMessage, TensorRole
-from shardlift.placement import balanced_ownership, owner_for_ordinal
+from shardlift.messages import (
+    ControlKind,
+    ControlMessage,
+    TensorChunkMessage,
+    TensorRole,
+)
+from shardlift.placement import ChunkSpec, balanced_ownership, owner_for_ordinal
 from shardlift.protocol import MessageType
+from shardlift.state_roots import ChunkPayload, TensorAdamWChunkState
 from shardlift.worker_runtime import (
     SlotTensorProvider,
     WorkerRuntime,
@@ -28,6 +41,9 @@ class WorkerLoopCounts:
 
     hello_sent: int
     welcome_received: int
+    restore_begins: int
+    restore_chunks: int
+    restore_acks_sent: int
     step_plans: int
     gradient_ready_sent: int
     gradient_pulls: int
@@ -47,6 +63,9 @@ class WorkerLoopCounts:
 class _MutableCounts:
     hello_sent: int = 0
     welcome_received: int = 0
+    restore_begins: int = 0
+    restore_chunks: int = 0
+    restore_acks_sent: int = 0
     step_plans: int = 0
     gradient_ready_sent: int = 0
     gradient_pulls: int = 0
@@ -65,6 +84,9 @@ class _MutableCounts:
         return WorkerLoopCounts(
             hello_sent=self.hello_sent,
             welcome_received=self.welcome_received,
+            restore_begins=self.restore_begins,
+            restore_chunks=self.restore_chunks,
+            restore_acks_sent=self.restore_acks_sent,
             step_plans=self.step_plans,
             gradient_ready_sent=self.gradient_ready_sent,
             gradient_pulls=self.gradient_pulls,
@@ -153,6 +175,185 @@ def _validate_welcome(message: ControlMessage, runtime: WorkerRuntime) -> str:
     if committed_root is not None and committed_root != state_root:
         raise WorkerLoopError("WELCOME global state root differs from committed runtime state")
     return state_root
+
+
+def _validate_restore_configuration(
+    restore_required: object,
+    recovery_expectations: object,
+) -> tuple[bool, CheckpointExpectations | None]:
+    if type(restore_required) is not bool:
+        raise WorkerLoopError("restore_required must be an exact boolean")
+    if restore_required:
+        if type(recovery_expectations) is not CheckpointExpectations:
+            raise WorkerLoopError("restore_required=True requires exact checkpoint expectations")
+        return True, recovery_expectations
+    if recovery_expectations is not None:
+        raise WorkerLoopError("checkpoint expectations are forbidden when restore_required=False")
+    return False, None
+
+
+def _restore_anchor(message: ControlMessage) -> tuple[WorkerRecoveryAnchor, LedgerCursor]:
+    body = message.body
+    cursor_document = cast(dict[str, object], body["next_cursor"])
+    anchor = WorkerRecoveryAnchor(
+        source_generation=cast(int, body["source_generation"]),
+        source_commit_sha256=cast(str, body["source_commit_sha256"]),
+        source_manifest_sha256=cast(str, body["source_manifest_sha256"]),
+        rank=cast(int, body["rank"]),
+        world_size=cast(int, body["world_size"]),
+        global_step=cast(int, body["global_step"]),
+        next_cursor_sha256=cast(str, body["next_cursor_sha256"]),
+        model_root=cast(str, body["model_root"]),
+        optimizer_root=cast(str, body["optimizer_root"]),
+        training_root=cast(str, body["training_root"]),
+        logical_root=cast(str, body["logical_root"]),
+        owner_root=cast(str, body["owner_root"]),
+    )
+    return anchor, LedgerCursor(
+        epoch=cast(int, cursor_document["epoch"]),
+        batch=cast(int, cursor_document["batch"]),
+    )
+
+
+def _validate_restore_tensor(
+    message: TensorChunkMessage,
+    chunk: ChunkSpec,
+    *,
+    global_step: int,
+) -> None:
+    expected = (
+        chunk.chunk_id,
+        chunk.ordinal,
+        chunk.element_end - chunk.element_start,
+        global_step,
+        None,
+    )
+    observed = (
+        message.chunk_id,
+        message.chunk_ordinal,
+        message.element_count,
+        message.global_step,
+        message.slot_index,
+    )
+    if observed != expected:
+        raise WorkerLoopError("RESTORE_CHUNK does not match the canonical registry schedule")
+
+
+def _run_recovery(
+    channel: PeerChannel,
+    runtime: WorkerRuntime,
+    expectations: CheckpointExpectations,
+    *,
+    session_global_root: str,
+    max_steps: int,
+    timeout: float,
+    counts: _MutableCounts,
+    on_anchor_step: Callable[[int], None],
+) -> None:
+    begin = channel.recv_control(
+        MessageType.RESTORE_BEGIN,
+        step=0,
+        timeout_seconds=timeout,
+    )
+    counts.restore_begins += 1
+    on_anchor_step(cast(int, begin.body["global_step"]))
+    anchor, next_cursor = _restore_anchor(begin)
+    if (anchor.rank, anchor.world_size) != (runtime.rank, runtime.world_size):
+        raise WorkerLoopError("RESTORE_BEGIN topology differs from the worker session")
+    if session_global_root != anchor.logical_root:
+        raise WorkerLoopError("WELCOME state root differs from RESTORE_BEGIN logical root")
+    if max_steps > MAX_SCHEMA_INTEGER - anchor.global_step:
+        raise WorkerLoopError("recovered global_step has insufficient step capacity")
+
+    registry = runtime.registry
+    model_chunks: list[ChunkPayload] = []
+    for chunk in registry.chunks:
+        parameter = channel.recv_tensor(
+            MessageType.RESTORE_CHUNK,
+            expected_role=TensorRole.PARAMETER,
+            step=anchor.global_step,
+            timeout_seconds=timeout,
+        )
+        _validate_restore_tensor(parameter, chunk, global_step=anchor.global_step)
+        model_chunks.append(ChunkPayload(chunk.chunk_id, parameter.tensor))
+        counts.restore_chunks += 1
+
+    ownership = balanced_ownership(len(registry.chunks), runtime.world_size)[runtime.rank]
+    owned_states: list[TensorAdamWChunkState] = []
+    for ordinal in range(ownership.start, ownership.end):
+        chunk = registry.chunks[ordinal]
+        first_moment = channel.recv_tensor(
+            MessageType.RESTORE_CHUNK,
+            expected_role=TensorRole.FIRST_MOMENT,
+            step=anchor.global_step,
+            timeout_seconds=timeout,
+        )
+        _validate_restore_tensor(first_moment, chunk, global_step=anchor.global_step)
+        counts.restore_chunks += 1
+        second_moment = channel.recv_tensor(
+            MessageType.RESTORE_CHUNK,
+            expected_role=TensorRole.SECOND_MOMENT,
+            step=anchor.global_step,
+            timeout_seconds=timeout,
+        )
+        _validate_restore_tensor(second_moment, chunk, global_step=anchor.global_step)
+        counts.restore_chunks += 1
+        owned_states.append(
+            TensorAdamWChunkState(
+                chunk_id=chunk.chunk_id,
+                parameter=model_chunks[ordinal].payload,
+                first_moment=first_moment.tensor,
+                second_moment=second_moment.tensor,
+                step=anchor.global_step,
+            )
+        )
+
+    assignment = worker_recovery_assignment_from_stream(
+        anchor=anchor,
+        next_cursor=next_cursor,
+        model_chunks=tuple(model_chunks),
+        owned_states=tuple(owned_states),
+        expectations=expectations,
+        expected_rank=runtime.rank,
+        expected_world_size=runtime.world_size,
+    )
+    runtime.install_recovery(assignment, anchor)
+    committed_root = runtime.committed_state_root
+    observed = (
+        runtime.committed_step,
+        runtime.committed_cursor,
+        runtime.committed_model_root,
+        runtime.committed_owner_state_root,
+        committed_root,
+    )
+    expected = (
+        anchor.global_step,
+        next_cursor,
+        anchor.model_root,
+        anchor.owner_root,
+        anchor.logical_root,
+    )
+    if observed != expected or committed_root != session_global_root:
+        raise WorkerLoopError("installed recovery state differs from authenticated session roots")
+
+    channel.send_control(
+        MessageType.RESTORE_ACK,
+        ControlMessage(
+            ControlKind.RESTORE_ACK,
+            {
+                "global_step": runtime.committed_step,
+                "logical_root": committed_root,
+                "model_root": runtime.committed_model_root,
+                "owner_root": runtime.committed_owner_state_root,
+                "source_commit_sha256": anchor.source_commit_sha256,
+                "source_generation": anchor.source_generation,
+                "source_manifest_sha256": anchor.source_manifest_sha256,
+            },
+        ),
+        step=anchor.global_step,
+        timeout_seconds=timeout,
+    )
+    counts.restore_acks_sent += 1
 
 
 def _run_one_step(
@@ -278,6 +479,8 @@ def run_worker_loop(
     *,
     max_steps: int,
     timeout_seconds: float,
+    restore_required: bool = False,
+    recovery_expectations: CheckpointExpectations | None = None,
 ) -> WorkerLoopResult:
     """Run a finite worker session and close its channel on every exit path."""
     if not isinstance(channel, PeerChannel):
@@ -285,9 +488,18 @@ def run_worker_loop(
 
     counts = _MutableCounts()
     operation_step = runtime.committed_step
+
+    def accept_recovery_step(step: int) -> None:
+        nonlocal operation_step
+        operation_step = step
+
     try:
         steps = _step_count(max_steps)
         timeout = _timeout(timeout_seconds)
+        restore, expectations = _validate_restore_configuration(
+            restore_required,
+            recovery_expectations,
+        )
         hello = ControlMessage(
             ControlKind.HELLO,
             {
@@ -310,6 +522,20 @@ def run_worker_loop(
         )
         counts.welcome_received += 1
         session_global_root = _validate_welcome(welcome, runtime)
+        if restore:
+            if expectations is None:
+                raise WorkerLoopError("restore session has no checkpoint expectations")
+            _run_recovery(
+                channel,
+                runtime,
+                expectations,
+                session_global_root=session_global_root,
+                max_steps=steps,
+                timeout=timeout,
+                counts=counts,
+                on_anchor_step=accept_recovery_step,
+            )
+            operation_step = runtime.committed_step
 
         for _ in range(steps):
             operation_step = runtime.committed_step + 1

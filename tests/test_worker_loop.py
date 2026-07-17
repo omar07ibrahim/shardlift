@@ -348,6 +348,7 @@ def test_real_world_one_loop_matches_distributed_coordinator_and_oracle(
     assert pair.worker.closed
     counts = worker_result.counts
     assert counts.hello_sent == counts.welcome_received == 1
+    assert counts.restore_begins == counts.restore_chunks == counts.restore_acks_sent == 0
     assert counts.step_plans == counts.gradient_ready_sent == 1
     assert counts.gradient_pulls == counts.gradient_chunks_sent == 28 * 12
     assert counts.gradient_relays_received == 28 * 12

@@ -12,6 +12,7 @@ from shardlift.canonical import (
     encode_canonical_json,
 )
 from shardlift.channel import PeerChannel
+from shardlift.checkpoint_authority import CheckpointExpectations
 from shardlift.ledger import LOGICAL_SLOT_COUNT, DataLedger
 from shardlift.protocol import SessionFence
 from shardlift.tensor_runtime import configure_deterministic_torch
@@ -281,6 +282,18 @@ def run_connected_worker(
         model_seed=config.model_seed,
         hyperparameters=workload.adamw,
     )
+    recovery_expectations = (
+        CheckpointExpectations(
+            run_id=config.run_id,
+            config_sha256=workload.config_sha256,
+            dataset_sha256=workload.dataset_sha256,
+            ledger=ledger,
+            model_spec=workload.model_spec,
+            optimizer=workload.adamw,
+        )
+        if config.restore_required
+        else None
+    )
     fence = SessionFence(
         run_id=config.run_id,
         session_id=config.session_id,
@@ -313,6 +326,8 @@ def run_connected_worker(
             workload,
             max_steps=config.max_steps,
             timeout_seconds=config.timeout_seconds,
+            restore_required=config.restore_required,
+            recovery_expectations=recovery_expectations,
         )
     finally:
         try:

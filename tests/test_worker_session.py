@@ -255,17 +255,20 @@ class _FakeChannel:
             raise RuntimeError("close failed")
 
 
+@pytest.mark.parametrize("restore_required", [False, True])
 def test_run_connected_worker_builds_determinism_before_runtime_and_connects_exactly(
     monkeypatch: pytest.MonkeyPatch,
     workload: FashionMNISTWorkload,
+    restore_required: bool,
 ) -> None:
-    config = _config()
+    config = _config(restore_required=restore_required)
     events: list[str] = []
     observed: dict[str, object] = {}
     transport = _FakeTransport(events)
     channel = _FakeChannel(events, transport)
     ledger = object()
     runtime = object()
+    expectations = object()
     result = cast(WorkerLoopResult, object())
 
     def deterministic(seed: int) -> None:
@@ -292,6 +295,11 @@ def test_run_connected_worker_builds_determinism_before_runtime_and_connects_exa
         events.append("runtime")
         observed["runtime_kwargs"] = kwargs
         return runtime
+
+    def checkpoint_expectations(**kwargs: object) -> object:
+        events.append("expectations")
+        observed["expectations_kwargs"] = kwargs
+        return expectations
 
     class TransportFactory:
         @classmethod
@@ -324,20 +332,25 @@ def test_run_connected_worker_builds_determinism_before_runtime_and_connects_exa
     monkeypatch.setattr(worker_session_module, "configure_deterministic_torch", deterministic)
     monkeypatch.setattr(worker_session_module, "DataLedger", data_ledger)
     monkeypatch.setattr(worker_session_module, "WorkerRuntime", worker_runtime)
+    monkeypatch.setattr(
+        worker_session_module,
+        "CheckpointExpectations",
+        checkpoint_expectations,
+    )
     monkeypatch.setattr(worker_session_module, "UnixFrameTransport", TransportFactory)
     monkeypatch.setattr(worker_session_module, "PeerChannel", peer_channel)
     monkeypatch.setattr(worker_session_module, "run_worker_loop", worker_loop)
 
     assert run_connected_worker(config, workload) is result
-    assert events == [
+    expected_events = [
         "deterministic",
         "ledger",
         "runtime",
-        "connect",
-        "channel",
-        "loop",
-        "channel-close",
     ]
+    if restore_required:
+        expected_events.append("expectations")
+    expected_events.extend(["connect", "channel", "loop", "channel-close"])
+    assert events == expected_events
     assert observed["deterministic_seed"] == MODEL_SEED
     assert observed["ledger_args"] == (
         workload.sample_ids,
@@ -353,6 +366,17 @@ def test_run_connected_worker_builds_determinism_before_runtime_and_connects_exa
         "model_seed": config.model_seed,
         "hyperparameters": workload.adamw,
     }
+    if restore_required:
+        assert observed["expectations_kwargs"] == {
+            "run_id": config.run_id,
+            "config_sha256": workload.config_sha256,
+            "dataset_sha256": workload.dataset_sha256,
+            "ledger": ledger,
+            "model_spec": workload.model_spec,
+            "optimizer": workload.adamw,
+        }
+    else:
+        assert "expectations_kwargs" not in observed
     fence = SessionFence(
         run_id=config.run_id,
         session_id=config.session_id,
@@ -377,6 +401,8 @@ def test_run_connected_worker_builds_determinism_before_runtime_and_connects_exa
     assert observed["loop_kwargs"] == {
         "max_steps": config.max_steps,
         "timeout_seconds": config.timeout_seconds,
+        "restore_required": restore_required,
+        "recovery_expectations": expectations if restore_required else None,
     }
 
 

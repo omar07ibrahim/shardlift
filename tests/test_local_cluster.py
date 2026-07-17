@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import signal
 from collections.abc import Sequence
+from copy import copy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -11,6 +12,7 @@ import pytest
 from helpers.checkpoint_fixture import make_candidate, make_latest
 
 import shardlift.local_cluster as local_cluster_module
+from shardlift.canonical import JSONValue
 from shardlift.checkpoint_authority import (
     CheckpointExpectations,
     VerifiedCheckpointHead,
@@ -117,6 +119,37 @@ def _recovery_head(
     )
     authority = select_authority((candidate,), expectations, None)
     recovered = finalize_recovery(authority, make_latest(candidate))
+    assert type(recovered) is VerifiedCheckpointHead
+    return recovered
+
+
+def _two_generation_recovery_head(
+    workload: FashionMNISTWorkload,
+) -> VerifiedCheckpointHead:
+    expectations = _expectations(workload)
+    genesis = make_candidate(
+        expectations,
+        generation=0,
+        cursor=LedgerCursor(1, 0),
+        target_world_size=4,
+        parameter_value=0.25,
+        first_moment_value=0.125,
+        second_moment_value=0.5,
+        chunk_value_stride=0.001,
+    )
+    resharded = make_candidate(
+        expectations,
+        generation=1,
+        cursor=genesis.manifest.data_cursor.cursor,
+        target_world_size=WORLD_SIZE,
+        parameter_value=0.25,
+        first_moment_value=0.125,
+        second_moment_value=0.5,
+        chunk_value_stride=0.001,
+        parent=genesis,
+    )
+    authority = select_authority((genesis, resharded), expectations, None)
+    recovered = finalize_recovery(authority, make_latest(resharded))
     assert type(recovered) is VerifiedCheckpointHead
     return recovered
 
@@ -235,6 +268,15 @@ class _FakeChannel:
         timeout_seconds: float | None = None,
     ) -> None:
         assert timeout_seconds == TIMEOUT
+        if self.environment.tensor_send_failure == (
+            self.rank,
+            message.role,
+            message.chunk_ordinal,
+        ):
+            self.environment.events.append(
+                f"tensor-fail:{self.rank}:{message.role.value}:{message.chunk_ordinal}"
+            )
+            raise OSError("injected restore tensor send failure")
         self._sent += 17
         self.environment.sent_tensors.append((self.rank, message_type, step, message))
         self.environment.events.append(
@@ -276,20 +318,26 @@ class _FakeChannel:
             ]
             assert len(begins) == 1
             begin = begins[0].body
-            logical_root = cast(str, begin["logical_root"])
+            acknowledgement: dict[str, JSONValue] = {
+                "global_step": cast(int, begin["global_step"]),
+                "logical_root": cast(str, begin["logical_root"]),
+                "model_root": cast(str, begin["model_root"]),
+                "owner_root": cast(str, begin["owner_root"]),
+                "source_commit_sha256": cast(str, begin["source_commit_sha256"]),
+                "source_generation": cast(int, begin["source_generation"]),
+                "source_manifest_sha256": cast(str, begin["source_manifest_sha256"]),
+            }
             if self.environment.bad_restore_ack_rank == self.rank:
-                logical_root = "0" * 64
+                field = self.environment.bad_restore_ack_field or "logical_root"
+                value = acknowledgement[field]
+                acknowledgement[field] = (
+                    value + 1
+                    if type(value) is int
+                    else ("0" * 64 if value != "0" * 64 else "1" * 64)
+                )
             return ControlMessage(
                 ControlKind.RESTORE_ACK,
-                {
-                    "global_step": begin["global_step"],
-                    "logical_root": logical_root,
-                    "model_root": begin["model_root"],
-                    "owner_root": begin["owner_root"],
-                    "source_commit_sha256": begin["source_commit_sha256"],
-                    "source_generation": begin["source_generation"],
-                    "source_manifest_sha256": begin["source_manifest_sha256"],
-                },
+                acknowledgement,
             )
         raise AssertionError(f"unexpected receive {message_type.name} at step {step}")
 
@@ -348,7 +396,9 @@ class _FakeEnvironment:
         self.model_schema_sha256 = ""
         self.bad_hello_rank: int | None = None
         self.bad_restore_ack_rank: int | None = None
+        self.bad_restore_ack_field: str | None = None
         self.bad_shutdown_rank: int | None = None
+        self.tensor_send_failure: tuple[int, TensorRole, int] | None = None
         self.interrupt_factory_rank: int | None = None
         self.step_uncertain = False
         self.interrupt_after_commit_callback = False
@@ -635,9 +685,43 @@ def test_recovered_cluster_sends_exact_owner_only_restore_before_any_step(
     )
 
 
+def test_recovered_cluster_owns_copies_independent_of_the_supplied_head(
+    workload: FashionMNISTWorkload,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    head = _two_generation_recovery_head(workload)
+    cluster, environment = _cluster(workload, monkeypatch, recovery_head=head)
+    prior = cluster.committed_state
+    retained_prefix = head.chain[:1]
+
+    object.__setattr__(head, "head", retained_prefix[0])
+    object.__setattr__(head, "chain", retained_prefix)
+
+    assert cluster.committed_state == prior
+    result = cluster.run_one_step()
+
+    assert result.initial_logical_root == prior.logical_root
+    assert environment.step_calls[0]["global_step"] == prior.global_step
+    assert tuple(environment.step_calls[0]["committed_states"]) == prior.states
+    assert tuple(environment.step_calls[0]["committed_model_chunks"]) == prior.model_chunks
+
+
+@pytest.mark.parametrize(
+    "field",
+    (
+        "source_generation",
+        "source_commit_sha256",
+        "source_manifest_sha256",
+        "global_step",
+        "model_root",
+        "owner_root",
+        "logical_root",
+    ),
+)
 def test_bad_later_rank_restore_ack_is_precommit_and_preserves_recovered_state(
     workload: FashionMNISTWorkload,
     monkeypatch: pytest.MonkeyPatch,
+    field: str,
 ) -> None:
     cluster, environment = _cluster(
         workload,
@@ -646,6 +730,7 @@ def test_bad_later_rank_restore_ack_is_precommit_and_preserves_recovered_state(
     )
     prior = cluster.committed_state
     environment.bad_restore_ack_rank = 1
+    environment.bad_restore_ack_field = field
 
     with pytest.raises(LocalClusterPrecommitError) as captured:
         cluster.run_one_step()
@@ -658,6 +743,112 @@ def test_bad_later_rank_restore_ack_is_precommit_and_preserves_recovered_state(
     assert all(worker.returncode == -signal.SIGKILL for worker in captured.value.cleanup.workers)
     assert "distributed-step" not in environment.events
     assert "launch:2" not in environment.events
+
+
+@pytest.mark.parametrize("failure_point", ("parameter", "moment"))
+def test_restore_tensor_send_failure_is_precommit_and_reaps_partial_group(
+    workload: FashionMNISTWorkload,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_point: str,
+) -> None:
+    head = _recovery_head(workload)
+    cluster, environment = _cluster(workload, monkeypatch, recovery_head=head)
+    prior = cluster.committed_state
+    owner = balanced_ownership(len(head.manifest.chunks), WORLD_SIZE)[1]
+    environment.tensor_send_failure = (
+        1,
+        TensorRole.PARAMETER if failure_point == "parameter" else TensorRole.SECOND_MOMENT,
+        5 if failure_point == "parameter" else owner.start,
+    )
+
+    with pytest.raises(LocalClusterPrecommitError) as captured:
+        cluster.run_one_step()
+
+    assert isinstance(captured.value.__cause__, OSError)
+    assert cluster.committed_state == prior
+    assert captured.value.prior_state == prior
+    assert captured.value.cleanup.complete
+    assert tuple(worker.rank for worker in captured.value.cleanup.workers) == (0, 1)
+    assert all(worker.returncode == -signal.SIGKILL for worker in captured.value.cleanup.workers)
+    assert f"tensor-fail:1:{environment.tensor_send_failure[1].value}" in "\n".join(
+        environment.events
+    )
+    assert any(rank == 1 for rank, _, _, _ in environment.sent_tensors)
+    assert "distributed-step" not in environment.events
+    assert "launch:2" not in environment.events
+
+
+def test_recovery_constructor_rejects_tampered_prefix_before_spawn(
+    workload: FashionMNISTWorkload,
+) -> None:
+    commands: list[WorkerSessionConfig] = []
+
+    def command(config: WorkerSessionConfig) -> tuple[str, ...]:
+        commands.append(config)
+        return ("/worker", str(config.rank))
+
+    head = _two_generation_recovery_head(workload)
+    stale_prefix = copy(head)
+    prefix = head.chain[:1]
+    object.__setattr__(stale_prefix, "head", prefix[0])
+    object.__setattr__(stale_prefix, "chain", prefix)
+
+    with pytest.raises(LocalClusterValidationError, match="initial parent state"):
+        LocalProcessCluster(
+            workload,
+            world_size=WORLD_SIZE,
+            runtime_directory=RUNTIME_DIRECTORY,
+            command_factory=command,
+            run_id=RUN_ID,
+            session_id=SESSION_ID,
+            timeout_seconds=TIMEOUT,
+            recovery_head=stale_prefix,
+        )
+
+    assert commands == []
+
+
+def test_recovery_constructor_rejects_run_and_workload_expectation_mismatches(
+    workload: FashionMNISTWorkload,
+) -> None:
+    commands: list[WorkerSessionConfig] = []
+
+    def command(config: WorkerSessionConfig) -> tuple[str, ...]:
+        commands.append(config)
+        return ("/worker", str(config.rank))
+
+    head = _recovery_head(workload)
+    with pytest.raises(LocalClusterValidationError, match="initial parent state"):
+        LocalProcessCluster(
+            workload,
+            world_size=WORLD_SIZE,
+            runtime_directory=RUNTIME_DIRECTORY,
+            command_factory=command,
+            run_id="b" * 64,
+            session_id=SESSION_ID,
+            timeout_seconds=TIMEOUT,
+            recovery_head=head,
+        )
+
+    mismatched_workload = FashionMNISTWorkload(
+        workload.split,
+        workload.sample_ids,
+        run_seed=workload.run_seed + 1,
+        model_seed=workload.model_seed,
+    )
+    with pytest.raises(LocalClusterValidationError, match="initial parent state"):
+        LocalProcessCluster(
+            mismatched_workload,
+            world_size=WORLD_SIZE,
+            runtime_directory=RUNTIME_DIRECTORY,
+            command_factory=command,
+            run_id=RUN_ID,
+            session_id=SESSION_ID,
+            timeout_seconds=TIMEOUT,
+            recovery_head=head,
+        )
+
+    assert commands == []
 
 
 def test_recovery_constructor_rejects_bad_head_topology_and_max_step_before_spawn(

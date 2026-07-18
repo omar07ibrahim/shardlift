@@ -13,6 +13,7 @@ import pytest
 import shardlift.coordinator_evidence as coordinator_evidence_module
 from shardlift.canonical import JSONValue, decode_canonical_json, encode_canonical_json
 from shardlift.coordinator_evidence import (
+    ACCEPTED_WORKER_EVIDENCE_SCHEMA,
     CHANNEL_EVIDENCE_SCHEMA,
     MAX_CHANNEL_CLEANUP_ERROR_CHARACTERS,
     MAX_CHANNEL_CLEANUP_ERRORS,
@@ -28,6 +29,7 @@ from shardlift.coordinator_evidence import (
     CoordinatorChannelEvidence,
     CoordinatorEvidenceError,
     CoordinatorEvidenceLimitError,
+    StepChannelByteEvidence,
     accepted_local_step_coordinator_evidence_sha256,
     accepted_worker_evidence_sha256,
     channel_evidence_sha256,
@@ -189,6 +191,22 @@ def _snapshot(
     return ChannelEvidenceSnapshot(**cast(Any, values))
 
 
+def _step_channel_bytes(
+    world_size: int = WORLD_SIZE,
+    *,
+    sent_frame_bytes: int | None = 1,
+    received_frame_bytes: int | None = 2,
+) -> tuple[StepChannelByteEvidence, ...]:
+    return tuple(
+        StepChannelByteEvidence(
+            rank=rank,
+            sent_frame_bytes=sent_frame_bytes,
+            received_frame_bytes=received_frame_bytes,
+        )
+        for rank in range(world_size)
+    )
+
+
 def _material() -> tuple[
     ChannelEvidenceContext,
     ChannelEvidenceSnapshot,
@@ -203,7 +221,11 @@ def _material() -> tuple[
         candidate_sha256=CANDIDATE_SHA256,
         accepted_evidence_sha256=accepted,
     )
-    encoded = encode_channel_evidence(snapshot, expectations)
+    encoded = encode_channel_evidence(
+        snapshot,
+        expectations,
+        step_channel_bytes=_step_channel_bytes(context.world_size),
+    )
     return context, snapshot, expectations, encoded
 
 
@@ -229,6 +251,7 @@ def _encoded_document(document: dict[str, JSONValue]) -> bytes:
 
 def test_round_trip_is_canonical_deterministic_detached_and_bounded() -> None:
     context, snapshot, expectations, encoded = _material()
+    step_channel_bytes = _step_channel_bytes(context.world_size)
 
     decoded = decode_channel_evidence(encoded, expectations)
 
@@ -240,17 +263,28 @@ def test_round_trip_is_canonical_deterministic_detached_and_bounded() -> None:
     assert decoded.context is not context
     assert decoded.context.ready is not context.ready
     assert decoded.context.workers is not context.workers
-    assert encode_channel_evidence(decoded.snapshot, expectations) == encoded
+    assert decoded.step_channel_bytes == step_channel_bytes
+    assert decoded.step_channel_bytes is not step_channel_bytes
+    assert decoded.step_channel_bytes[0] is not step_channel_bytes[0]
+    assert (
+        encode_channel_evidence(
+            decoded.snapshot,
+            expectations,
+            step_channel_bytes=decoded.step_channel_bytes,
+        )
+        == encoded
+    )
     assert channel_evidence_sha256(encoded) == hashlib.sha256(encoded).hexdigest()
     assert expectations.accepted_evidence_sha256 == (
         "ef0586d165b16fb30d0b8f47118f002c1bcdf91159bcee10816df3eeaf3b0569"
     )
-    assert len(encoded) == 2_144
+    assert len(encoded) == 2_338
     assert channel_evidence_sha256(encoded) == (
-        "51594b482059669a2214c42c1db40f1b26b63b45dbebfa16b186d8374f9691a3"
+        "8c8b8690c484d262730f371d14001229585364b1a167ca221a08de221e5f280b"
     )
     assert 0 < len(encoded) <= MAX_CHANNEL_EVIDENCE_BYTES < MAX_ARG_BYTES
     assert _document(encoded)["schema"] == CHANNEL_EVIDENCE_SCHEMA
+    assert CHANNEL_EVIDENCE_SCHEMA == "shardlift.coordinator.channel-evidence-blob.v2"
 
     lifecycle = ChannelEvidenceLifecyclePayload(
         coordinator_pid=context.coordinator_pid,
@@ -265,6 +299,25 @@ def test_round_trip_is_canonical_deterministic_detached_and_bounded() -> None:
         channel_evidence_bytes=len(encoded),
     )
     assert lifecycle.accepted_evidence_sha256 == expectations.accepted_evidence_sha256
+
+
+def test_v2_keeps_the_v1_accepted_worker_document_and_digest_unchanged() -> None:
+    context, snapshot, expectations, encoded = _material()
+    decoded = decode_channel_evidence(encoded, expectations)
+
+    assert ACCEPTED_WORKER_EVIDENCE_SCHEMA == ("shardlift.coordinator.accepted-worker-evidence.v1")
+    assert expected_accepted_worker_evidence_sha256(context) == (
+        "ef0586d165b16fb30d0b8f47118f002c1bcdf91159bcee10816df3eeaf3b0569"
+    )
+    assert accepted_worker_evidence_sha256(snapshot, context) == (
+        expectations.accepted_evidence_sha256
+    )
+    assert accepted_worker_evidence_sha256(decoded.snapshot, decoded.context) == (
+        expectations.accepted_evidence_sha256
+    )
+    accepted_document = coordinator_evidence_module._accepted_document(context)
+    assert accepted_document["schema"] == ACCEPTED_WORKER_EVIDENCE_SCHEMA
+    assert "step_channel_bytes" not in accepted_document
 
 
 @pytest.mark.parametrize("world_size", [1, 12])
@@ -287,7 +340,11 @@ def test_round_trip_topology_and_recovery_boundaries(
         candidate_sha256=CANDIDATE_SHA256,
         accepted_evidence_sha256=accepted,
     )
-    encoded = encode_channel_evidence(snapshot, expectations)
+    encoded = encode_channel_evidence(
+        snapshot,
+        expectations,
+        step_channel_bytes=_step_channel_bytes(context.world_size),
+    )
     decoded = decode_channel_evidence(encoded, expectations)
 
     assert len(decoded.snapshot.workers) == world_size
@@ -449,7 +506,11 @@ def test_encode_uses_an_operation_local_expectations_snapshot(
         mutate_source_after_snapshot,
     )
 
-    encoded = encode_channel_evidence(snapshot, expectations)
+    encoded = encode_channel_evidence(
+        snapshot,
+        expectations,
+        step_channel_bytes=_step_channel_bytes(len(snapshot.workers)),
+    )
 
     assert _document(encoded)["candidate_sha256"] == CANDIDATE_SHA256
 
@@ -475,7 +536,11 @@ def test_snapshot_rejects_mutation_during_validation(
     monkeypatch.setattr(ChannelEvidenceSnapshot, "__post_init__", racing_post_init)
 
     with pytest.raises(CoordinatorEvidenceError, match="changed while being snapshotted"):
-        encode_channel_evidence(snapshot, expectations)
+        encode_channel_evidence(
+            snapshot,
+            expectations,
+            step_channel_bytes=_step_channel_bytes(len(snapshot.workers)),
+        )
 
 
 def test_decode_rejects_blob_for_source_mutated_after_expectations_snapshot(
@@ -487,7 +552,11 @@ def test_decode_rejects_blob_for_source_mutated_after_expectations_snapshot(
         candidate_sha256="f" * 64,
         accepted_evidence_sha256=expectations.accepted_evidence_sha256,
     )
-    changed_encoded = encode_channel_evidence(snapshot, changed_expectations)
+    changed_encoded = encode_channel_evidence(
+        snapshot,
+        changed_expectations,
+        step_channel_bytes=_step_channel_bytes(len(snapshot.workers)),
+    )
     original_decode = cast(Any, coordinator_evidence_module.__dict__["decode_canonical_json"])
 
     def mutate_source_during_decode(*args: object, **kwargs: object) -> JSONValue:
@@ -559,7 +628,11 @@ def test_context_and_expectation_internal_mutations_fail_closed() -> None:
 
     object.__setattr__(expectations, "candidate_sha256", "0" * 64)
     with pytest.raises(CoordinatorEvidenceError, match="expectations changed"):
-        encode_channel_evidence(snapshot, expectations)
+        encode_channel_evidence(
+            snapshot,
+            expectations,
+            step_channel_bytes=_step_channel_bytes(len(snapshot.workers)),
+        )
 
     other = _context()
     object.__setattr__(other.roster, "roster_sha256", "0" * 64)
@@ -577,7 +650,11 @@ def test_expectations_deep_snapshot_their_input_context() -> None:
     )
     object.__setattr__(context.ready, "socket_inode", 999)
 
-    encoded = encode_channel_evidence(snapshot, expectations)
+    encoded = encode_channel_evidence(
+        snapshot,
+        expectations,
+        step_channel_bytes=_step_channel_bytes(len(snapshot.workers)),
+    )
     assert decode_channel_evidence(encoded, expectations).context.ready.socket_inode == 41
 
 
@@ -628,6 +705,165 @@ def test_worker_evidence_rejects_type_and_transport_bound_violations(
 ) -> None:
     with pytest.raises(CoordinatorEvidenceError, match=match):
         _worker(_context(), 0, **cast(Any, changes))
+
+
+@pytest.mark.parametrize(
+    ("sent_frame_bytes", "received_frame_bytes", "match"),
+    [
+        (True, 1, "plain integer"),
+        (1, False, "plain integer"),
+        (-1, 1, "plain integer"),
+        (1, -1, "plain integer"),
+        (MAX_CHANNEL_FRAME_BYTES + 1, 1, "plain integer"),
+        (1, MAX_CHANNEL_FRAME_BYTES + 1, "plain integer"),
+        (None, 1, "must both be integers"),
+        (1, None, "must both be integers"),
+    ],
+)
+def test_step_channel_byte_values_are_paired_plain_bounded_integers_or_none(
+    sent_frame_bytes: object,
+    received_frame_bytes: object,
+    match: str,
+) -> None:
+    with pytest.raises(CoordinatorEvidenceError, match=match):
+        StepChannelByteEvidence(
+            rank=0,
+            sent_frame_bytes=cast(Any, sent_frame_bytes),
+            received_frame_bytes=cast(Any, received_frame_bytes),
+        )
+
+
+def test_step_channel_byte_encoder_requires_exact_complete_rank_ordered_tuple() -> None:
+    context, snapshot, expectations, _ = _material()
+    canonical = _step_channel_bytes(context.world_size)
+    invalid_values: tuple[object, ...] = (
+        list(canonical),
+        canonical[:-1],
+        tuple(reversed(canonical)),
+        (*canonical[:-1], object()),
+    )
+
+    for invalid in invalid_values:
+        with pytest.raises(
+            CoordinatorEvidenceError, match=r"exact tuple|world_size|rank order|exact"
+        ):
+            encode_channel_evidence(
+                snapshot,
+                expectations,
+                step_channel_bytes=cast(Any, invalid),
+            )
+
+
+@pytest.mark.parametrize(
+    ("sent_delta", "received_delta", "sent_total", "received_total", "match"),
+    [
+        (1, 2, None, 20_000, "exact final worker byte totals"),
+        (1, 2, 10_000, None, "exact final worker byte totals"),
+        (10_000, 2, 10_000, 20_000, "less than final worker totals"),
+        (1, 20_000, 10_000, 20_000, "less than final worker totals"),
+    ],
+)
+def test_step_channel_byte_deltas_must_be_strictly_below_exact_final_totals(
+    sent_delta: int,
+    received_delta: int,
+    sent_total: int | None,
+    received_total: int | None,
+    match: str,
+) -> None:
+    context = _context()
+    workers = (
+        _worker(
+            context,
+            0,
+            sent_frame_bytes=sent_total,
+            received_frame_bytes=received_total,
+        ),
+        *(_worker(context, rank) for rank in range(1, context.world_size)),
+    )
+    snapshot = _snapshot(context, workers=workers)
+    expectations = ChannelEvidenceExpectations(
+        context=context,
+        candidate_sha256=CANDIDATE_SHA256,
+        accepted_evidence_sha256=accepted_worker_evidence_sha256(snapshot, context),
+    )
+    step_channel_bytes = (
+        StepChannelByteEvidence(
+            rank=0,
+            sent_frame_bytes=sent_delta,
+            received_frame_bytes=received_delta,
+        ),
+        *_step_channel_bytes(context.world_size)[1:],
+    )
+
+    with pytest.raises(CoordinatorEvidenceError, match=match):
+        encode_channel_evidence(
+            snapshot,
+            expectations,
+            step_channel_bytes=step_channel_bytes,
+        )
+
+
+def test_none_step_channel_bytes_are_preserved_as_diagnostic_wire_values() -> None:
+    context = _context()
+    snapshot = _snapshot(
+        context,
+        workers=tuple(
+            _worker(
+                context,
+                rank,
+                sent_frame_bytes=None,
+                received_frame_bytes=None,
+            )
+            for rank in range(context.world_size)
+        ),
+    )
+    expectations = ChannelEvidenceExpectations(
+        context=context,
+        candidate_sha256=CANDIDATE_SHA256,
+        accepted_evidence_sha256=accepted_worker_evidence_sha256(snapshot, context),
+    )
+    diagnostic = _step_channel_bytes(
+        context.world_size,
+        sent_frame_bytes=None,
+        received_frame_bytes=None,
+    )
+
+    encoded = encode_channel_evidence(
+        snapshot,
+        expectations,
+        step_channel_bytes=diagnostic,
+    )
+    decoded = decode_channel_evidence(encoded, expectations)
+
+    assert decoded.step_channel_bytes == diagnostic
+    assert _document(encoded)["step_channel_bytes"] == [
+        {
+            "rank": rank,
+            "received_frame_bytes": None,
+            "sent_frame_bytes": None,
+        }
+        for rank in range(context.world_size)
+    ]
+
+
+def test_decoded_evidence_deep_snapshots_step_channel_byte_values() -> None:
+    context = _context()
+    snapshot = _snapshot(context)
+    accepted = accepted_worker_evidence_sha256(snapshot, context)
+    source = _step_channel_bytes(context.world_size)
+    decoded = CoordinatorChannelEvidence(
+        context=context,
+        candidate_sha256=CANDIDATE_SHA256,
+        accepted_evidence_sha256=accepted,
+        snapshot=snapshot,
+        step_channel_bytes=source,
+    )
+
+    object.__setattr__(source[0], "sent_frame_bytes", 999)
+
+    assert decoded.step_channel_bytes is not source
+    assert decoded.step_channel_bytes[0] is not source[0]
+    assert decoded.step_channel_bytes[0].sent_frame_bytes == 1
 
 
 @pytest.mark.parametrize(
@@ -685,7 +921,7 @@ def test_cleanup_errors_are_closed_bounded_unicode_scalars() -> None:
     assert len(full.cleanup_errors) == MAX_CHANNEL_CLEANUP_ERRORS
 
 
-def test_maximum_v1_semantic_profile_fits_the_wire_budget() -> None:
+def test_maximum_v2_semantic_profile_fits_the_wire_budget() -> None:
     context = _context(ready=_ready(world_size=12))
     snapshot = _snapshot(
         context,
@@ -699,7 +935,11 @@ def test_maximum_v1_semantic_profile_fits_the_wire_budget() -> None:
         candidate_sha256=CANDIDATE_SHA256,
         accepted_evidence_sha256=accepted,
     )
-    encoded = encode_channel_evidence(snapshot, expectations)
+    encoded = encode_channel_evidence(
+        snapshot,
+        expectations,
+        step_channel_bytes=_step_channel_bytes(context.world_size),
+    )
 
     assert len(encoded) < MAX_CHANNEL_EVIDENCE_BYTES
     assert decode_channel_evidence(encoded, expectations).snapshot == snapshot
@@ -715,7 +955,11 @@ def test_final_encoding_requires_cleanup_attempt_but_preserves_incomplete_cleanu
         accepted_evidence_sha256=accepted,
     )
     with pytest.raises(CoordinatorEvidenceError, match="attempted coordinator cleanup"):
-        encode_channel_evidence(not_attempted, expectations)
+        encode_channel_evidence(
+            not_attempted,
+            expectations,
+            step_channel_bytes=_step_channel_bytes(context.world_size),
+        )
 
     incomplete = _snapshot(
         context,
@@ -729,7 +973,11 @@ def test_final_encoding_requires_cleanup_attempt_but_preserves_incomplete_cleanu
         expectations,
         accepted_evidence_sha256=accepted_worker_evidence_sha256(incomplete, context),
     )
-    encoded = encode_channel_evidence(incomplete, expectations)
+    encoded = encode_channel_evidence(
+        incomplete,
+        expectations,
+        step_channel_bytes=_step_channel_bytes(context.world_size),
+    )
     decoded = decode_channel_evidence(encoded, expectations)
     assert decoded.snapshot.cleanup_complete is False
     assert "cleanup_complete" not in _document(encoded)
@@ -738,7 +986,11 @@ def test_final_encoding_requires_cleanup_attempt_but_preserves_incomplete_cleanu
         context,
         cleanup_errors=("rank 0 close failed once, retry succeeded",),
     )
-    retried_encoded = encode_channel_evidence(complete_after_retry, expectations)
+    retried_encoded = encode_channel_evidence(
+        complete_after_retry,
+        expectations,
+        step_channel_bytes=_step_channel_bytes(context.world_size),
+    )
     retried = decode_channel_evidence(retried_encoded, expectations)
     assert retried.snapshot.cleanup_complete is True
     assert retried.snapshot.cleanup_errors
@@ -788,18 +1040,21 @@ def test_cleanup_complete_is_derived_and_never_encoded() -> None:
     assert decode_channel_evidence(encoded, expectations).snapshot.cleanup_complete is True
 
 
-@pytest.mark.parametrize("location", ["root", "worker", "hello"])
+@pytest.mark.parametrize("location", ["root", "worker", "hello", "step_channel"])
 def test_decode_rejects_unknown_fields_at_every_object_level(location: str) -> None:
     _, _, expectations, encoded = _material()
     document = _document(encoded)
     if location == "root":
         target = document
-    else:
+    elif location in {"worker", "hello"}:
         workers = cast(list[JSONValue], document["workers"])
         worker = cast(dict[str, JSONValue], workers[0])
         target = (
             worker if location == "worker" else cast(dict[str, JSONValue], worker["hello_envelope"])
         )
+    else:
+        values = cast(list[JSONValue], document["step_channel_bytes"])
+        target = cast(dict[str, JSONValue], values[0])
     target["unknown"] = 1
     with pytest.raises(CoordinatorEvidenceError, match="schema is not closed"):
         decode_channel_evidence(_encoded_document(document), expectations)
@@ -809,10 +1064,17 @@ def test_decode_rejects_missing_fields_wrong_schema_and_exact_type_aliases() -> 
     _, _, expectations, encoded = _material()
     for key, replacement, remove, match in (
         ("cleanup_errors", None, True, "schema is not closed"),
-        ("schema", "shardlift.unsupported.v2", False, "unsupported"),
+        ("step_channel_bytes", None, True, "schema is not closed"),
+        (
+            "schema",
+            "shardlift.coordinator.channel-evidence-blob.v1",
+            False,
+            "unsupported",
+        ),
         ("cleanup_attempted", 1, False, "exact boolean"),
         ("cleanup_errors", {}, False, "exact array"),
         ("workers", {}, False, "exact array"),
+        ("step_channel_bytes", {}, False, "exact array"),
     ):
         document = _document(encoded)
         if remove:
@@ -821,6 +1083,68 @@ def test_decode_rejects_missing_fields_wrong_schema_and_exact_type_aliases() -> 
             document[key] = cast(JSONValue, replacement)
         with pytest.raises(CoordinatorEvidenceError, match=match):
             decode_channel_evidence(_encoded_document(document), expectations)
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_decode_rejects_extra_or_missing_step_channel_byte_keys(remove: bool) -> None:
+    _, _, expectations, encoded = _material()
+    document = _document(encoded)
+    values = cast(list[JSONValue], document["step_channel_bytes"])
+    item = cast(dict[str, JSONValue], values[0])
+    if remove:
+        item.pop("received_frame_bytes")
+    else:
+        item["unknown"] = 0
+
+    with pytest.raises(CoordinatorEvidenceError, match="schema is not closed"):
+        decode_channel_evidence(_encoded_document(document), expectations)
+
+
+@pytest.mark.parametrize("change", ["short", "wrong_order"])
+def test_decode_rejects_incomplete_or_noncanonical_step_channel_rank_coverage(
+    change: str,
+) -> None:
+    _, _, expectations, encoded = _material()
+    document = _document(encoded)
+    values = cast(list[JSONValue], document["step_channel_bytes"])
+    if change == "short":
+        values.pop()
+        match = "world_size"
+    else:
+        first = cast(dict[str, JSONValue], values[0])
+        first["rank"] = 1
+        match = "rank order"
+
+    with pytest.raises(CoordinatorEvidenceError, match=match):
+        decode_channel_evidence(_encoded_document(document), expectations)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("sent_frame_bytes", True),
+        ("received_frame_bytes", False),
+        ("sent_frame_bytes", -1),
+        ("received_frame_bytes", -1),
+        ("sent_frame_bytes", MAX_CHANNEL_FRAME_BYTES + 1),
+        ("received_frame_bytes", MAX_CHANNEL_FRAME_BYTES + 1),
+        ("sent_frame_bytes", None),
+        ("sent_frame_bytes", 10_000),
+        ("received_frame_bytes", 20_000),
+    ],
+)
+def test_decode_rejects_invalid_step_channel_byte_wire_values(
+    key: str,
+    value: JSONValue,
+) -> None:
+    _, _, expectations, encoded = _material()
+    document = _document(encoded)
+    values = cast(list[JSONValue], document["step_channel_bytes"])
+    item = cast(dict[str, JSONValue], values[0])
+    item[key] = value
+
+    with pytest.raises(CoordinatorEvidenceError):
+        decode_channel_evidence(_encoded_document(document), expectations)
 
 
 def test_decode_rejects_noncanonical_duplicate_empty_and_nonbytes_inputs() -> None:
@@ -887,7 +1211,16 @@ def test_candidate_binding_does_not_change_pre_candidate_accepted_anchor() -> No
     second = replace(first, candidate_sha256="2" * 64)
 
     assert accepted_worker_evidence_sha256(snapshot, context) == accepted
-    assert encode_channel_evidence(snapshot, first) != encode_channel_evidence(snapshot, second)
+    step_channel_bytes = _step_channel_bytes(context.world_size)
+    assert encode_channel_evidence(
+        snapshot,
+        first,
+        step_channel_bytes=step_channel_bytes,
+    ) != encode_channel_evidence(
+        snapshot,
+        second,
+        step_channel_bytes=step_channel_bytes,
+    )
 
 
 def test_accepted_anchor_rejects_hello_control_hash_not_rederived_from_ready() -> None:
@@ -949,7 +1282,11 @@ def test_local_adapter_round_trips_exact_local_evidence_without_aliases() -> Non
         candidate_sha256=CANDIDATE_SHA256,
         accepted_evidence_sha256=accepted,
     )
-    encoded = encode_local_step_coordinator_evidence(local, expectations)
+    encoded = encode_local_step_coordinator_evidence(
+        local,
+        expectations,
+        step_channel_bytes=_step_channel_bytes(context.world_size),
+    )
 
     object.__delattr__(local.workers[0], "hello_control_sha256")
     with pytest.raises(CoordinatorEvidenceError, match="incomplete or unavailable"):
@@ -1002,6 +1339,9 @@ def test_exact_public_codec_types_reject_subclasses() -> None:
     class DerivedSnapshot(ChannelEvidenceSnapshot):
         pass
 
+    class DerivedStepChannelByteEvidence(StepChannelByteEvidence):
+        pass
+
     context = _context()
     snapshot = _snapshot(context)
     with pytest.raises(CoordinatorEvidenceError, match="exact ChannelEvidenceContext"):
@@ -1011,6 +1351,12 @@ def test_exact_public_codec_types_reject_subclasses() -> None:
         )
     with pytest.raises(CoordinatorEvidenceError, match="exact ChannelEvidenceSnapshot"):
         DerivedSnapshot(**{field.name: getattr(snapshot, field.name) for field in fields(snapshot)})
+    with pytest.raises(CoordinatorEvidenceError, match="exact StepChannelByteEvidence"):
+        DerivedStepChannelByteEvidence(
+            rank=0,
+            sent_frame_bytes=1,
+            received_frame_bytes=2,
+        )
 
 
 def test_channel_evidence_digest_rejects_empty_alias_and_oversize_values() -> None:

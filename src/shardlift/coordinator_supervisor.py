@@ -50,6 +50,7 @@ from shardlift.coordinator_evidence import (
     ChannelEvidenceContext,
     ChannelEvidenceExpectations,
     CoordinatorChannelEvidence,
+    StepChannelByteEvidence,
     decode_channel_evidence,
     expected_accepted_worker_evidence_sha256,
 )
@@ -3269,6 +3270,60 @@ def _require_clean_channel_evidence(evidence: CoordinatorChannelEvidence) -> Non
         raise CoordinatorSupervisorProtocolError(
             "successful lifecycle requires independently clean channel evidence"
         )
+
+    try:
+        world_size = evidence.context.world_size
+        step_channel_bytes = evidence.step_channel_bytes
+        workers = snapshot.workers
+    except (AttributeError, TypeError, ValueError) as error:
+        raise CoordinatorSupervisorProtocolError(
+            "decoded step channel telemetry is unusable"
+        ) from error
+    if (
+        type(world_size) is not int
+        or world_size < 1
+        or type(step_channel_bytes) is not tuple
+        or len(step_channel_bytes) != world_size
+        or type(workers) is not tuple
+        or len(workers) != world_size
+    ):
+        raise CoordinatorSupervisorProtocolError(
+            "successful lifecycle requires exact per-rank step channel telemetry"
+        )
+
+    for expected_rank, (step_bytes, worker) in enumerate(
+        zip(step_channel_bytes, workers, strict=True)
+    ):
+        if type(step_bytes) is not StepChannelByteEvidence:
+            raise CoordinatorSupervisorProtocolError(
+                "successful lifecycle requires exact per-rank step channel telemetry"
+            )
+        try:
+            step_rank = step_bytes.rank
+            worker_rank = worker.rank
+            step_sent = step_bytes.sent_frame_bytes
+            step_received = step_bytes.received_frame_bytes
+            total_sent = worker.sent_frame_bytes
+            total_received = worker.received_frame_bytes
+        except (AttributeError, TypeError, ValueError) as error:
+            raise CoordinatorSupervisorProtocolError(
+                "decoded step channel telemetry is unusable"
+            ) from error
+        if (
+            type(step_rank) is not int
+            or step_rank != expected_rank
+            or type(worker_rank) is not int
+            or worker_rank != expected_rank
+            or type(step_sent) is not int
+            or type(step_received) is not int
+            or type(total_sent) is not int
+            or type(total_received) is not int
+            or not 0 < step_sent < total_sent
+            or not 0 < step_received < total_received
+        ):
+            raise CoordinatorSupervisorProtocolError(
+                "successful lifecycle requires positive step bytes below final channel totals"
+            )
 
 
 def _require_fault_cleanup(

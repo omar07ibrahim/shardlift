@@ -45,6 +45,7 @@ from shardlift.coordinator_evidence import (  # noqa: E402
     MAX_CHANNEL_EVIDENCE_BYTES,
     ChannelEvidenceContext,
     ChannelEvidenceExpectations,
+    StepChannelByteEvidence,
     accepted_local_step_coordinator_evidence_sha256,
     channel_evidence_sha256,
     decode_channel_evidence,
@@ -75,6 +76,7 @@ from shardlift.coordinator_wire import (  # noqa: E402
     lifecycle_kind_sequence,
 )
 from shardlift.distributed_step import (  # noqa: E402
+    ChannelByteDelta,
     DistributedStepResult,
     PreparedStepCandidate,
 )
@@ -711,22 +713,95 @@ def _encode_final_evidence_adapter(
     context: ChannelEvidenceContext,
     candidate_sha256: str,
     accepted_evidence_sha256: str,
+    step_channel_bytes: tuple[ChannelByteDelta, ...],
 ) -> tuple[bytes, str, bool]:
     expectations = ChannelEvidenceExpectations(
         context=context,
         candidate_sha256=candidate_sha256,
         accepted_evidence_sha256=accepted_evidence_sha256,
     )
-    encoded = encode_local_step_coordinator_evidence(evidence, expectations)
+    detached_step_channel_bytes = _step_channel_bytes_adapter(
+        step_channel_bytes,
+        world_size=context.world_size,
+    )
+    encoded = encode_local_step_coordinator_evidence(
+        evidence,
+        expectations,
+        step_channel_bytes=detached_step_channel_bytes,
+    )
     digest = channel_evidence_sha256(encoded)
-    snapshot = decode_channel_evidence(encoded, expectations).snapshot
+    decoded = decode_channel_evidence(encoded, expectations)
+    snapshot = decoded.snapshot
+    complete_step_channel_bytes = len(decoded.step_channel_bytes) == context.world_size and all(
+        type(item.sent_frame_bytes) is int
+        and item.sent_frame_bytes > 0
+        and type(item.received_frame_bytes) is int
+        and item.received_frame_bytes > 0
+        for item in decoded.step_channel_bytes
+    )
     clean = (
         snapshot.acceptance_complete
         and snapshot.cleanup_complete
         and not snapshot.cleanup_errors
         and not snapshot.cleanup_errors_truncated
+        and complete_step_channel_bytes
     )
     return encoded, digest, clean
+
+
+def _step_channel_bytes_adapter(
+    value: object,
+    *,
+    world_size: int,
+) -> tuple[StepChannelByteEvidence, ...]:
+    if type(value) is not tuple or len(value) != world_size:
+        raise CoordinatorProcessProtocolError(
+            "committed step byte evidence must cover the exact worker topology"
+        )
+    detached: list[StepChannelByteEvidence] = []
+    for rank, item in enumerate(value):
+        if type(item) is not ChannelByteDelta:
+            raise CoordinatorProcessProtocolError(
+                "committed step byte evidence must contain exact ChannelByteDelta values"
+            )
+        if type(item.rank) is not int or item.rank != rank:
+            raise CoordinatorProcessProtocolError(
+                "committed step byte evidence must be in canonical rank order"
+            )
+        for name, counter in (
+            ("sent", item.sent_frame_bytes),
+            ("received", item.received_frame_bytes),
+        ):
+            if counter is not None and type(counter) is not int:
+                raise CoordinatorProcessProtocolError(
+                    f"committed step {name} byte delta must be an exact integer or None"
+                )
+        try:
+            detached.append(
+                StepChannelByteEvidence(
+                    rank=item.rank,
+                    sent_frame_bytes=item.sent_frame_bytes,
+                    received_frame_bytes=item.received_frame_bytes,
+                )
+            )
+        except (TypeError, ValueError) as error:
+            raise CoordinatorProcessProtocolError(
+                "committed step byte evidence is invalid"
+            ) from error
+    return tuple(detached)
+
+
+def _unavailable_step_channel_bytes(
+    world_size: int,
+) -> tuple[ChannelByteDelta, ...]:
+    return tuple(
+        ChannelByteDelta(
+            rank=rank,
+            sent_frame_bytes=None,
+            received_frame_bytes=None,
+        )
+        for rank in range(world_size)
+    )
 
 
 def _encode_result_candidate_adapter(
@@ -926,6 +1001,7 @@ def _drive_lifecycle(
             writer=writer,
         )
         result: DistributedStepResult | None = None
+        step_channel_bytes = _unavailable_step_channel_bytes(config.world_size)
         postcommit_error: BaseException | None = None
         try:
             result = coordinator.run_step(
@@ -949,6 +1025,7 @@ def _drive_lifecycle(
                     "distributed step returned no committed result"
                 )
             else:
+                step_channel_bytes = result.channel_bytes
                 try:
                     _require_live_identity(config, identity)
                     coordinator.shutdown(channels, step=result.global_step)
@@ -961,6 +1038,7 @@ def _drive_lifecycle(
                 context=context,
                 candidate_sha256=handshake.candidate_sha256,
                 accepted_evidence_sha256=accepted_sha256,
+                step_channel_bytes=step_channel_bytes,
             )
             writer.send_lifecycle(
                 _frame(

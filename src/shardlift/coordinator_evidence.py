@@ -30,10 +30,10 @@ from shardlift.messages import ControlKind, ControlMessage, encode_control_messa
 from shardlift.protocol import Envelope, EnvelopeError
 
 ACCEPTED_WORKER_EVIDENCE_SCHEMA: Final = "shardlift.coordinator.accepted-worker-evidence.v1"
-CHANNEL_EVIDENCE_SCHEMA: Final = "shardlift.coordinator.channel-evidence-blob.v1"
+CHANNEL_EVIDENCE_SCHEMA: Final = "shardlift.coordinator.channel-evidence-blob.v2"
 
 # The lifecycle payload permits up to 1 MiB.  This semantic format is much
-# smaller even at every v1 maximum (12 workers and 64 cleanup errors).
+# smaller even at every v2 maximum (12 workers and 64 cleanup errors).
 MAX_CHANNEL_EVIDENCE_BYTES: Final = 512 * 1024
 MAX_CHANNEL_EVIDENCE_DEPTH: Final = 4
 MAX_CHANNEL_EVIDENCE_ITEMS: Final = 512
@@ -64,6 +64,7 @@ _ROOT_KEYS: Final = frozenset(
         "run_id",
         "schema",
         "session_id",
+        "step_channel_bytes",
         "workers",
         "world_size",
     )
@@ -90,6 +91,13 @@ _HELLO_KEYS: Final = frozenset(
         "step",
         "worker_id",
         "world_size",
+    )
+)
+_STEP_CHANNEL_BYTE_KEYS: Final = frozenset(
+    (
+        "rank",
+        "received_frame_bytes",
+        "sent_frame_bytes",
     )
 )
 
@@ -489,6 +497,37 @@ class ChannelWorkerEvidence:
         )
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StepChannelByteEvidence:
+    """Canonical frame-byte deltas for one worker during the retained step."""
+
+    rank: int
+    sent_frame_bytes: int | None
+    received_frame_bytes: int | None
+
+    def __post_init__(self) -> None:
+        if type(self) is not StepChannelByteEvidence:
+            raise CoordinatorEvidenceError(
+                "step channel byte evidence must be exact StepChannelByteEvidence"
+            )
+        rank = _plain_integer(self.rank, name="step_channel_bytes.rank", maximum=31)
+        sent = _optional_integer(
+            self.sent_frame_bytes,
+            name=f"step_channel_bytes[{rank}].sent_frame_bytes",
+            maximum=MAX_CHANNEL_FRAME_BYTES,
+        )
+        received = _optional_integer(
+            self.received_frame_bytes,
+            name=f"step_channel_bytes[{rank}].received_frame_bytes",
+            maximum=MAX_CHANNEL_FRAME_BYTES,
+        )
+        if (sent is None) != (received is None):
+            raise CoordinatorEvidenceError(
+                "step channel sent and received frame-byte deltas must both be integers "
+                "or both be None"
+            )
+
+
 def _cleanup_error(value: object, *, index: int) -> str:
     rendered = _string(value, name=f"cleanup_errors[{index}]")
     if not rendered or len(rendered) > MAX_CHANNEL_CLEANUP_ERROR_CHARACTERS:
@@ -678,6 +717,76 @@ def _copy_worker(value: ChannelWorkerEvidence) -> ChannelWorkerEvidence:
         hello=_copy_hello(value.hello),
         hello_control_sha256=value.hello_control_sha256,
     )
+
+
+def _step_channel_bytes_observation(value: object) -> tuple[tuple[object, ...], ...]:
+    if type(value) is not tuple:
+        raise CoordinatorEvidenceError("step_channel_bytes must be an exact tuple")
+    records: list[tuple[object, ...]] = []
+    for item in value:
+        if type(item) is not StepChannelByteEvidence:
+            raise CoordinatorEvidenceError(
+                "step_channel_bytes must contain exact StepChannelByteEvidence values"
+            )
+        records.append(
+            (
+                item.rank,
+                item.sent_frame_bytes,
+                item.received_frame_bytes,
+            )
+        )
+    return tuple(records)
+
+
+def _copy_step_channel_bytes(
+    value: object,
+    *,
+    snapshot: ChannelEvidenceSnapshot,
+    world_size: int,
+) -> tuple[StepChannelByteEvidence, ...]:
+    initial_observation = _step_channel_bytes_observation(value)
+    if len(initial_observation) != world_size:
+        raise CoordinatorEvidenceError("step_channel_bytes must cover the trusted world_size")
+    for rank, item in enumerate(cast(tuple[StepChannelByteEvidence, ...], value)):
+        item.__post_init__()
+        if item.rank != rank:
+            raise CoordinatorEvidenceError(
+                "step_channel_bytes must be contiguous in canonical rank order"
+            )
+    validated_observation = _step_channel_bytes_observation(value)
+    if validated_observation != initial_observation:
+        raise CoordinatorEvidenceError("step channel byte evidence changed while being snapshotted")
+    copied = tuple(
+        StepChannelByteEvidence(
+            rank=cast(int, record[0]),
+            sent_frame_bytes=cast(int | None, record[1]),
+            received_frame_bytes=cast(int | None, record[2]),
+        )
+        for record in initial_observation
+    )
+    final_observation = _step_channel_bytes_observation(value)
+    if (
+        final_observation != initial_observation
+        or _step_channel_bytes_observation(copied) != initial_observation
+    ):
+        raise CoordinatorEvidenceError("step channel byte evidence changed while being snapshotted")
+    for rank, (delta, worker) in enumerate(zip(copied, snapshot.workers, strict=True)):
+        if delta.sent_frame_bytes is None:
+            continue
+        sent_total = worker.sent_frame_bytes
+        received_total = worker.received_frame_bytes
+        if type(sent_total) is not int or type(received_total) is not int:
+            raise CoordinatorEvidenceError(
+                f"step_channel_bytes[{rank}] requires exact final worker byte totals"
+            )
+        if (
+            delta.sent_frame_bytes >= sent_total
+            or cast(int, delta.received_frame_bytes) >= received_total
+        ):
+            raise CoordinatorEvidenceError(
+                f"step_channel_bytes[{rank}] deltas must be less than final worker totals"
+            )
+    return copied
 
 
 def _snapshot_observation(value: object) -> tuple[object, ...]:
@@ -1060,6 +1169,7 @@ def accepted_local_step_coordinator_evidence_sha256(
 def _evidence_document(
     snapshot: ChannelEvidenceSnapshot,
     expectations: ChannelEvidenceExpectations,
+    step_channel_bytes: tuple[StepChannelByteEvidence, ...],
 ) -> dict[str, JSONValue]:
     context = expectations.context
     return {
@@ -1081,6 +1191,14 @@ def _evidence_document(
         "run_id": context.run_id,
         "schema": CHANNEL_EVIDENCE_SCHEMA,
         "session_id": context.session_id,
+        "step_channel_bytes": [
+            {
+                "rank": item.rank,
+                "received_frame_bytes": item.received_frame_bytes,
+                "sent_frame_bytes": item.sent_frame_bytes,
+            }
+            for item in step_channel_bytes
+        ],
         "workers": [
             {
                 "channel_closed": worker.channel_closed,
@@ -1102,11 +1220,18 @@ def _evidence_document(
 def encode_channel_evidence(
     snapshot: ChannelEvidenceSnapshot,
     expectations: ChannelEvidenceExpectations,
+    *,
+    step_channel_bytes: tuple[StepChannelByteEvidence, ...],
 ) -> bytes:
     """Encode final postcommit evidence under exact trusted continuity anchors."""
 
     trusted = _copy_expectations(expectations)
     detached = _validate_snapshot_against_context(snapshot, trusted.context)
+    detached_step_channel_bytes = _copy_step_channel_bytes(
+        step_channel_bytes,
+        snapshot=detached,
+        world_size=trusted.context.world_size,
+    )
     if not detached.cleanup_attempted:
         raise CoordinatorEvidenceError(
             "final channel evidence requires an attempted coordinator cleanup"
@@ -1121,7 +1246,7 @@ def encode_channel_evidence(
         )
     try:
         return encode_canonical_json(
-            _evidence_document(detached, trusted),
+            _evidence_document(detached, trusted, detached_step_channel_bytes),
             max_bytes=MAX_CHANNEL_EVIDENCE_BYTES,
             max_depth=MAX_CHANNEL_EVIDENCE_DEPTH,
             max_items=MAX_CHANNEL_EVIDENCE_ITEMS,
@@ -1139,12 +1264,18 @@ def encode_channel_evidence(
 def encode_local_step_coordinator_evidence(
     value: object,
     expectations: ChannelEvidenceExpectations,
+    *,
+    step_channel_bytes: tuple[StepChannelByteEvidence, ...],
 ) -> bytes:
     """Snapshot and encode an exact LocalStepCoordinatorEvidence instance."""
 
     trusted = _copy_expectations(expectations)
     snapshot = snapshot_local_step_coordinator_evidence(value, trusted.context)
-    return encode_channel_evidence(snapshot, trusted)
+    return encode_channel_evidence(
+        snapshot,
+        trusted,
+        step_channel_bytes=step_channel_bytes,
+    )
 
 
 def _exact_document(value: JSONValue, *, name: str) -> dict[str, JSONValue]:
@@ -1232,6 +1363,39 @@ def _decode_workers(value: JSONValue) -> tuple[ChannelWorkerEvidence, ...]:
     return tuple(workers)
 
 
+def _decode_step_channel_bytes(
+    value: JSONValue,
+) -> tuple[StepChannelByteEvidence, ...]:
+    if type(value) is not list:
+        raise CoordinatorEvidenceError("step_channel_bytes must be an exact array")
+    evidence: list[StepChannelByteEvidence] = []
+    for index, item in enumerate(value):
+        document = _exact_document(item, name=f"step_channel_bytes[{index}]")
+        if set(document) != _STEP_CHANNEL_BYTE_KEYS:
+            raise CoordinatorEvidenceError("step channel byte evidence schema is not closed")
+        rank = _plain_integer(
+            document["rank"],
+            name=f"step_channel_bytes[{index}].rank",
+            maximum=31,
+        )
+        evidence.append(
+            StepChannelByteEvidence(
+                rank=rank,
+                sent_frame_bytes=_optional_integer(
+                    document["sent_frame_bytes"],
+                    name=f"step_channel_bytes[{index}].sent_frame_bytes",
+                    maximum=MAX_CHANNEL_FRAME_BYTES,
+                ),
+                received_frame_bytes=_optional_integer(
+                    document["received_frame_bytes"],
+                    name=f"step_channel_bytes[{index}].received_frame_bytes",
+                    maximum=MAX_CHANNEL_FRAME_BYTES,
+                ),
+            )
+        )
+    return tuple(evidence)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CoordinatorChannelEvidence:
     """Fully decoded and independently continuity-validated evidence blob."""
@@ -1240,6 +1404,7 @@ class CoordinatorChannelEvidence:
     candidate_sha256: str
     accepted_evidence_sha256: str
     snapshot: ChannelEvidenceSnapshot
+    step_channel_bytes: tuple[StepChannelByteEvidence, ...]
 
     def __post_init__(self) -> None:
         if type(self) is not CoordinatorChannelEvidence:
@@ -1256,6 +1421,11 @@ class CoordinatorChannelEvidence:
             name="accepted_evidence_sha256",
         )
         snapshot = _validate_snapshot_against_context(self.snapshot, context)
+        step_channel_bytes = _copy_step_channel_bytes(
+            self.step_channel_bytes,
+            snapshot=snapshot,
+            world_size=context.world_size,
+        )
         if not snapshot.cleanup_attempted:
             raise CoordinatorEvidenceError("decoded final evidence must record attempted cleanup")
         actual_accepted = accepted_worker_evidence_sha256(snapshot, context)
@@ -1265,6 +1435,7 @@ class CoordinatorChannelEvidence:
             )
         # Make accidental removal of these validations visible to strict tools.
         _ = candidate_sha256
+        object.__setattr__(self, "step_channel_bytes", step_channel_bytes)
 
 
 def decode_channel_evidence(
@@ -1377,6 +1548,11 @@ def decode_channel_evidence(
         ),
     )
     detached = _validate_snapshot_against_context(snapshot, context)
+    step_channel_bytes = _copy_step_channel_bytes(
+        _decode_step_channel_bytes(document["step_channel_bytes"]),
+        snapshot=detached,
+        world_size=context.world_size,
+    )
     actual_accepted_sha256 = accepted_worker_evidence_sha256(detached, context)
     if not hmac.compare_digest(
         actual_accepted_sha256,
@@ -1390,6 +1566,7 @@ def decode_channel_evidence(
         candidate_sha256=trusted.candidate_sha256,
         accepted_evidence_sha256=trusted.accepted_evidence_sha256,
         snapshot=_copy_snapshot(detached),
+        step_channel_bytes=step_channel_bytes,
     )
 
 
@@ -1424,6 +1601,7 @@ __all__ = [
     "CoordinatorChannelEvidence",
     "CoordinatorEvidenceError",
     "CoordinatorEvidenceLimitError",
+    "StepChannelByteEvidence",
     "accepted_local_step_coordinator_evidence_sha256",
     "accepted_worker_evidence_sha256",
     "channel_evidence_sha256",

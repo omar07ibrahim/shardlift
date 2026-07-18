@@ -20,7 +20,10 @@ import pytest
 
 import shardlift.coordinator_supervisor as supervisor
 import shardlift.processes as processes_module
-from shardlift.coordinator_evidence import CoordinatorChannelEvidence
+from shardlift.coordinator_evidence import (
+    CoordinatorChannelEvidence,
+    StepChannelByteEvidence,
+)
 from shardlift.coordinator_io import (
     CoordinatorIOTimeoutError,
     CoordinatorPipeReader,
@@ -1124,6 +1127,15 @@ def test_accepted_digest_is_the_final_validation_before_commit_go() -> None:
         go_index,
     )
     assert 0 <= identity_index < digest_index < go_index
+
+
+def test_channel_evidence_is_decoded_postcommit_but_gated_before_done() -> None:
+    source = inspect.getsource(supervisor._run_supervised)
+    committed_index = source.index("latch.accept_committed()")
+    decode_index = source.index("decoded_evidence = decode_channel_evidence(")
+    gate_index = source.index("_require_clean_channel_evidence(decoded_evidence)")
+    done_index = source.index('operation="receiving DONE"')
+    assert committed_index < decode_index < gate_index < done_index
 
 
 def test_fault_script_accepts_only_exact_prefix_and_leaves_target_unacked(
@@ -2446,8 +2458,37 @@ def test_fault_exit_contract_requires_sigkill_and_complete_bounded_stderr() -> N
         )
 
 
-def test_parent_clean_channel_gate_rejects_codec_valid_cleanup_warning() -> None:
+def _forged_step_channel_bytes(
+    rank: object,
+    sent_frame_bytes: object,
+    received_frame_bytes: object,
+) -> StepChannelByteEvidence:
+    value = object.__new__(StepChannelByteEvidence)
+    object.__setattr__(value, "rank", rank)
+    object.__setattr__(value, "sent_frame_bytes", sent_frame_bytes)
+    object.__setattr__(value, "received_frame_bytes", received_frame_bytes)
+    return value
+
+
+def _channel_gate_evidence(
+    *,
+    step_channel_bytes: tuple[StepChannelByteEvidence, ...] | None = None,
+    worker_totals: tuple[tuple[object, object, object], ...] | None = None,
+    cleanup_errors: tuple[str, ...] = (),
+) -> CoordinatorChannelEvidence:
     evidence = object.__new__(CoordinatorChannelEvidence)
+    object.__setattr__(evidence, "context", SimpleNamespace(world_size=2))
+    object.__setattr__(
+        evidence,
+        "step_channel_bytes",
+        step_channel_bytes
+        if step_channel_bytes is not None
+        else (
+            _forged_step_channel_bytes(0, 101, 103),
+            _forged_step_channel_bytes(1, 107, 109),
+        ),
+    )
+    totals = worker_totals or ((0, 201, 203), (1, 207, 211))
     object.__setattr__(
         evidence,
         "snapshot",
@@ -2455,11 +2496,108 @@ def test_parent_clean_channel_gate_rejects_codec_valid_cleanup_warning() -> None
             acceptance_complete=True,
             cleanup_attempted=True,
             cleanup_complete=True,
-            cleanup_errors=("warning",),
+            cleanup_errors=cleanup_errors,
             cleanup_errors_truncated=False,
+            workers=tuple(
+                SimpleNamespace(
+                    rank=rank,
+                    sent_frame_bytes=sent_frame_bytes,
+                    received_frame_bytes=received_frame_bytes,
+                )
+                for rank, sent_frame_bytes, received_frame_bytes in totals
+            ),
         ),
     )
+    return evidence
+
+
+def test_parent_clean_channel_gate_accepts_exact_bounded_step_telemetry() -> None:
+    supervisor._require_clean_channel_evidence(_channel_gate_evidence())
+
+
+def test_parent_clean_channel_gate_rejects_codec_valid_cleanup_warning() -> None:
+    evidence = _channel_gate_evidence(cleanup_errors=("warning",))
     with pytest.raises(supervisor.CoordinatorSupervisorProtocolError, match="independently clean"):
+        supervisor._require_clean_channel_evidence(evidence)
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "missing-rank",
+        "duplicate-rank",
+        "none",
+        "zero-sent",
+        "zero-received",
+        "bool-sent",
+        "bool-received",
+        "sent-equals-total",
+        "received-exceeds-total",
+        "final-sent-none",
+        "final-received-bool",
+        "worker-rank-mismatch",
+    ),
+)
+def test_parent_clean_channel_gate_rejects_incomplete_or_unbounded_step_telemetry(
+    case: str,
+) -> None:
+    steps: tuple[StepChannelByteEvidence, ...] = (
+        _forged_step_channel_bytes(0, 101, 103),
+        _forged_step_channel_bytes(1, 107, 109),
+    )
+    totals: tuple[tuple[object, object, object], ...] = (
+        (0, 201, 203),
+        (1, 207, 211),
+    )
+    if case == "missing-rank":
+        steps = steps[:1]
+    elif case == "duplicate-rank":
+        steps = (steps[0], _forged_step_channel_bytes(0, 107, 109))
+    elif case == "none":
+        steps = (_forged_step_channel_bytes(0, None, None), steps[1])
+    elif case == "zero-sent":
+        steps = (_forged_step_channel_bytes(0, 0, 103), steps[1])
+    elif case == "zero-received":
+        steps = (_forged_step_channel_bytes(0, 101, 0), steps[1])
+    elif case == "bool-sent":
+        steps = (_forged_step_channel_bytes(0, True, 103), steps[1])
+    elif case == "bool-received":
+        steps = (_forged_step_channel_bytes(0, 101, True), steps[1])
+    elif case == "sent-equals-total":
+        steps = (_forged_step_channel_bytes(0, 201, 103), steps[1])
+    elif case == "received-exceeds-total":
+        steps = (_forged_step_channel_bytes(0, 101, 204), steps[1])
+    elif case == "final-sent-none":
+        totals = ((0, None, 203), totals[1])
+    elif case == "final-received-bool":
+        totals = ((0, 201, True), totals[1])
+    elif case == "worker-rank-mismatch":
+        totals = ((1, 201, 203), totals[1])
+    else:
+        raise AssertionError(f"unhandled case: {case}")
+
+    evidence = _channel_gate_evidence(
+        step_channel_bytes=steps,
+        worker_totals=totals,
+    )
+    with pytest.raises(
+        supervisor.CoordinatorSupervisorProtocolError,
+        match=r"step channel telemetry|step bytes",
+    ):
+        supervisor._require_clean_channel_evidence(evidence)
+
+
+def test_parent_clean_channel_gate_requires_an_exact_step_telemetry_tuple() -> None:
+    evidence = _channel_gate_evidence()
+    object.__setattr__(
+        evidence,
+        "step_channel_bytes",
+        list(evidence.step_channel_bytes),
+    )
+    with pytest.raises(
+        supervisor.CoordinatorSupervisorProtocolError,
+        match="exact per-rank step channel telemetry",
+    ):
         supervisor._require_clean_channel_evidence(evidence)
 
 
@@ -2522,6 +2660,23 @@ def _real_config(
     return config, workload
 
 
+def _assert_bounded_step_channel_telemetry(evidence: CoordinatorChannelEvidence) -> None:
+    world_size = evidence.context.world_size
+    assert tuple(item.rank for item in evidence.step_channel_bytes) == tuple(range(world_size))
+    assert tuple(worker.rank for worker in evidence.snapshot.workers) == tuple(range(world_size))
+    for item, worker in zip(
+        evidence.step_channel_bytes,
+        evidence.snapshot.workers,
+        strict=True,
+    ):
+        assert type(item.sent_frame_bytes) is int
+        assert type(item.received_frame_bytes) is int
+        assert type(worker.sent_frame_bytes) is int
+        assert type(worker.received_frame_bytes) is int
+        assert 0 < item.sent_frame_bytes < worker.sent_frame_bytes
+        assert 0 < item.received_frame_bytes < worker.received_frame_bytes
+
+
 @pytest.mark.ml
 @pytest.mark.process
 @pytest.mark.slow
@@ -2558,6 +2713,7 @@ def test_real_normal_lifecycle_and_recovery_continuation(tmp_path: Path) -> None
     assert tuple(worker.returncode for worker in first.cleanup.workers) == (0,)
     assert first.channel_evidence.snapshot.cleanup_complete
     assert not first.channel_evidence.snapshot.cleanup_errors
+    _assert_bounded_step_channel_telemetry(first.channel_evidence)
 
     ledger = DataLedger(
         workload.sample_ids,
@@ -2635,6 +2791,7 @@ def test_real_normal_lifecycle_and_recovery_continuation(tmp_path: Path) -> None
     assert second.trusted_ready.prior_logical_state_sha256 == candidate.logical_root
     assert second.candidate.global_step == 2
     assert second.cleanup.complete
+    _assert_bounded_step_channel_telemetry(second.channel_evidence)
 
 
 @pytest.mark.ml

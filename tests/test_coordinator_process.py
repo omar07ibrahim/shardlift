@@ -43,6 +43,7 @@ from shardlift.coordinator_wire import (
     encode_coordinator_config,
     lifecycle_kind_sequence,
 )
+from shardlift.distributed_step import ChannelByteDelta
 from shardlift.fashion_mnist import load_fashion_mnist
 from shardlift.ledger import DataLedger, LedgerCursor
 from shardlift.local_cluster import (
@@ -342,7 +343,18 @@ class _FakeCandidate:
 
 @dataclass(frozen=True)
 class _FakeResult(_FakeCandidate):
-    pass
+    channel_bytes: tuple[ChannelByteDelta, ...] = (
+        ChannelByteDelta(
+            rank=0,
+            sent_frame_bytes=17,
+            received_frame_bytes=31,
+        ),
+        ChannelByteDelta(
+            rank=1,
+            sent_frame_bytes=19,
+            received_frame_bytes=37,
+        ),
+    )
 
 
 class _FakeCoordinator:
@@ -352,10 +364,12 @@ class _FakeCoordinator:
         shutdown_error: BaseException | None = None,
         run_step_error_after_commit: BaseException | None = None,
         return_none_after_commit: bool = False,
+        channel_bytes: tuple[ChannelByteDelta, ...] | None = None,
     ) -> None:
         self.shutdown_error = shutdown_error
         self.run_step_error_after_commit = run_step_error_after_commit
         self.return_none_after_commit = return_none_after_commit
+        self.channel_bytes = channel_bytes
         self.accepted_roster: object = None
         self.channels = (object(), object())
         self.accepted_evidence = object()
@@ -380,7 +394,11 @@ class _FakeCoordinator:
     ) -> _FakeResult | None:
         del channels, step_fault_emitter
         candidate = _FakeCandidate()
-        result = _FakeResult()
+        result = (
+            _FakeResult()
+            if self.channel_bytes is None
+            else _FakeResult(channel_bytes=self.channel_bytes)
+        )
         cast(Any, on_prepared)(candidate)
         cast(Any, on_commit)(result)
         if self.run_step_error_after_commit is not None:
@@ -409,6 +427,7 @@ def _drive(
     coordinator: _FakeCoordinator | None = None,
     writer: _FakeWriter | None = None,
     clean: bool = True,
+    real_final_adapter: bool = False,
 ) -> tuple[_FakeWriter, _FakeCoordinator, str]:
     config = _config()
     ready = _ready(config)
@@ -445,15 +464,16 @@ def _drive(
         "_encode_result_candidate_adapter",
         lambda result, expectations: b"candidate-wire",
     )
-    monkeypatch.setattr(
-        process_module,
-        "_encode_final_evidence_adapter",
-        lambda evidence, **kwargs: (
-            (b"channel-evidence", EVIDENCE_SHA256, clean)
-            if evidence is fake_coordinator.final_evidence
-            else pytest.fail("unexpected final evidence")
-        ),
-    )
+    if not real_final_adapter:
+        monkeypatch.setattr(
+            process_module,
+            "_encode_final_evidence_adapter",
+            lambda evidence, **kwargs: (
+                (b"channel-evidence", EVIDENCE_SHA256, clean)
+                if evidence is fake_coordinator.final_evidence
+                else pytest.fail("unexpected final evidence")
+            ),
+        )
     prepared = process_module._PreparedCoordinator(
         coordinator=cast(Any, fake_coordinator),
         ready=ready,
@@ -848,12 +868,14 @@ def test_final_evidence_adapter_round_trips_mandatory_accepted_binding(
         cleanup_attempted=True,
         channel_closed=True,
     )
+    step_channel_bytes = _FakeResult().channel_bytes
 
     encoded, digest, clean = process_module._encode_final_evidence_adapter(
         evidence,
         context=context,
         candidate_sha256=CANDIDATE_SHA256,
         accepted_evidence_sha256=accepted_sha256,
+        step_channel_bytes=step_channel_bytes,
     )
     expectations = ChannelEvidenceExpectations(
         context=context,
@@ -866,6 +888,12 @@ def test_final_evidence_adapter_round_trips_mandatory_accepted_binding(
     assert clean
     assert decoded.accepted_evidence_sha256 == accepted_sha256
     assert decoded.candidate_sha256 == CANDIDATE_SHA256
+    assert tuple(
+        (item.rank, item.sent_frame_bytes, item.received_frame_bytes)
+        for item in decoded.step_channel_bytes
+    ) == tuple(
+        (item.rank, item.sent_frame_bytes, item.received_frame_bytes) for item in step_channel_bytes
+    )
 
     incomplete = _local_evidence(
         context,
@@ -877,12 +905,13 @@ def test_final_evidence_adapter_round_trips_mandatory_accepted_binding(
         context=context,
         candidate_sha256=CANDIDATE_SHA256,
         accepted_evidence_sha256=accepted_sha256,
+        step_channel_bytes=step_channel_bytes,
     )
     assert not incomplete_clean
     monkeypatch.setattr(
         process_module,
         "encode_local_step_coordinator_evidence",
-        lambda live, trusted: incomplete_wire,
+        lambda live, trusted, *, step_channel_bytes: incomplete_wire,
     )
 
     emitted, _, clean_from_emitted_blob = process_module._encode_final_evidence_adapter(
@@ -890,10 +919,229 @@ def test_final_evidence_adapter_round_trips_mandatory_accepted_binding(
         context=context,
         candidate_sha256=CANDIDATE_SHA256,
         accepted_evidence_sha256=accepted_sha256,
+        step_channel_bytes=step_channel_bytes,
     )
 
     assert emitted == incomplete_wire
     assert not clean_from_emitted_blob
+
+
+@pytest.mark.parametrize(
+    "step_channel_bytes",
+    [
+        pytest.param(
+            (
+                ChannelByteDelta(
+                    rank=0,
+                    sent_frame_bytes=None,
+                    received_frame_bytes=None,
+                ),
+                ChannelByteDelta(
+                    rank=1,
+                    sent_frame_bytes=None,
+                    received_frame_bytes=None,
+                ),
+            ),
+            id="unavailable",
+        ),
+        pytest.param(
+            (
+                ChannelByteDelta(
+                    rank=0,
+                    sent_frame_bytes=0,
+                    received_frame_bytes=31,
+                ),
+                ChannelByteDelta(
+                    rank=1,
+                    sent_frame_bytes=19,
+                    received_frame_bytes=37,
+                ),
+            ),
+            id="zero-delta",
+        ),
+    ],
+)
+def test_final_evidence_is_not_clean_without_positive_full_step_byte_deltas(
+    step_channel_bytes: tuple[ChannelByteDelta, ...],
+) -> None:
+    config = _config()
+    context = ChannelEvidenceContext(ready=_ready(config), roster=_roster(config))
+    accepted_sha256 = expected_accepted_worker_evidence_sha256(context)
+    evidence = _local_evidence(
+        context,
+        cleanup_attempted=True,
+        channel_closed=True,
+    )
+
+    encoded, _, clean = process_module._encode_final_evidence_adapter(
+        evidence,
+        context=context,
+        candidate_sha256=CANDIDATE_SHA256,
+        accepted_evidence_sha256=accepted_sha256,
+        step_channel_bytes=step_channel_bytes,
+    )
+    decoded = decode_channel_evidence(
+        encoded,
+        ChannelEvidenceExpectations(
+            context=context,
+            candidate_sha256=CANDIDATE_SHA256,
+            accepted_evidence_sha256=accepted_sha256,
+        ),
+    )
+
+    assert not clean
+    assert tuple(
+        (item.sent_frame_bytes, item.received_frame_bytes) for item in decoded.step_channel_bytes
+    ) == tuple((item.sent_frame_bytes, item.received_frame_bytes) for item in step_channel_bytes)
+
+
+@pytest.mark.parametrize(
+    "step_channel_bytes",
+    [
+        pytest.param(
+            [
+                ChannelByteDelta(0, 17, 31),
+                ChannelByteDelta(1, 19, 37),
+            ],
+            id="non-tuple",
+        ),
+        pytest.param(
+            (
+                cast(Any, object()),
+                ChannelByteDelta(1, 19, 37),
+            ),
+            id="non-delta-entry",
+        ),
+        pytest.param(
+            (
+                ChannelByteDelta(1, 17, 31),
+                ChannelByteDelta(0, 19, 37),
+            ),
+            id="rank-order",
+        ),
+        pytest.param(
+            (
+                ChannelByteDelta(cast(Any, True), 17, 31),
+                ChannelByteDelta(1, 19, 37),
+            ),
+            id="boolean-rank",
+        ),
+        pytest.param(
+            (
+                ChannelByteDelta(0, cast(Any, True), 31),
+                ChannelByteDelta(1, 19, 37),
+            ),
+            id="boolean-counter",
+        ),
+        pytest.param(
+            (
+                ChannelByteDelta(0, 17, None),
+                ChannelByteDelta(1, 19, 37),
+            ),
+            id="unpaired-counter",
+        ),
+    ],
+)
+def test_step_byte_adapter_rejects_rank_and_exact_type_mismatches(
+    step_channel_bytes: object,
+) -> None:
+    with pytest.raises(process_module.CoordinatorProcessProtocolError):
+        process_module._step_channel_bytes_adapter(
+            step_channel_bytes,
+            world_size=2,
+        )
+
+
+def test_real_step_byte_values_reach_the_final_lifecycle_blob(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+    context = ChannelEvidenceContext(ready=_ready(config), roster=_roster(config))
+    coordinator = _FakeCoordinator()
+    coordinator.final_evidence = _local_evidence(
+        context,
+        cleanup_attempted=True,
+        channel_closed=True,
+    )
+
+    writer, _, accepted_sha256 = _drive(
+        monkeypatch,
+        coordinator=coordinator,
+        real_final_adapter=True,
+    )
+    encoded = writer.blobs[-1][0]
+    decoded = decode_channel_evidence(
+        encoded,
+        ChannelEvidenceExpectations(
+            context=context,
+            candidate_sha256=CANDIDATE_SHA256,
+            accepted_evidence_sha256=accepted_sha256,
+        ),
+    )
+
+    assert tuple(
+        (item.rank, item.sent_frame_bytes, item.received_frame_bytes)
+        for item in decoded.step_channel_bytes
+    ) == (
+        (0, 17, 31),
+        (1, 19, 37),
+    )
+    assert writer.frames[-1].kind is CoordinatorLifecycleKind.DONE
+
+
+def test_missing_result_emits_ranked_none_step_bytes_and_cannot_be_clean(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+    context = ChannelEvidenceContext(ready=_ready(config), roster=_roster(config))
+    coordinator = _FakeCoordinator(return_none_after_commit=True)
+    coordinator.final_evidence = _local_evidence(
+        context,
+        cleanup_attempted=True,
+        channel_closed=True,
+    )
+    writer = _FakeWriter()
+    observed_clean: list[bool] = []
+    encode_final = process_module._encode_final_evidence_adapter
+
+    def capture_clean(
+        evidence: LocalStepCoordinatorEvidence, **kwargs: object
+    ) -> tuple[bytes, str, bool]:
+        outcome = encode_final(evidence, **cast(Any, kwargs))
+        observed_clean.append(outcome[2])
+        return outcome
+
+    monkeypatch.setattr(process_module, "_encode_final_evidence_adapter", capture_clean)
+
+    with pytest.raises(
+        process_module.CoordinatorProcessProtocolError,
+        match="no committed result",
+    ):
+        _drive(
+            monkeypatch,
+            coordinator=coordinator,
+            writer=writer,
+            real_final_adapter=True,
+        )
+
+    accepted_sha256 = expected_accepted_worker_evidence_sha256(context)
+    decoded = decode_channel_evidence(
+        writer.blobs[-1][0],
+        ChannelEvidenceExpectations(
+            context=context,
+            candidate_sha256=CANDIDATE_SHA256,
+            accepted_evidence_sha256=accepted_sha256,
+        ),
+    )
+    assert observed_clean == [False]
+    assert tuple(
+        (item.rank, item.sent_frame_bytes, item.received_frame_bytes)
+        for item in decoded.step_channel_bytes
+    ) == (
+        (0, None, None),
+        (1, None, None),
+    )
+    assert CoordinatorLifecycleKind.DONE not in [frame.kind for frame in writer.frames]
 
 
 def test_wrong_first_parent_kind_fails_before_worker_acceptance_and_closes(
@@ -1207,6 +1455,82 @@ def test_postcommit_shutdown_failure_still_emits_final_evidence_without_done(
         CoordinatorLifecycleKind.CHANNEL_EVIDENCE,
     ]
     assert writer.blobs[-1][0] == b"channel-evidence"
+    assert coordinator.close_calls == 1
+
+
+def test_shutdown_failure_preserves_real_step_bytes_and_exact_primary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+    context = ChannelEvidenceContext(ready=_ready(config), roster=_roster(config))
+    primary = RuntimeError("shutdown failed after real telemetry")
+    coordinator = _FakeCoordinator(shutdown_error=primary)
+    coordinator.final_evidence = _local_evidence(
+        context,
+        cleanup_attempted=True,
+        channel_closed=True,
+    )
+    writer = _FakeWriter()
+
+    with pytest.raises(RuntimeError, match="real telemetry") as caught:
+        _drive(
+            monkeypatch,
+            coordinator=coordinator,
+            writer=writer,
+            real_final_adapter=True,
+        )
+
+    decoded = decode_channel_evidence(
+        writer.blobs[-1][0],
+        ChannelEvidenceExpectations(
+            context=context,
+            candidate_sha256=CANDIDATE_SHA256,
+            accepted_evidence_sha256=expected_accepted_worker_evidence_sha256(context),
+        ),
+    )
+    assert caught.value is primary
+    assert tuple(
+        (item.rank, item.sent_frame_bytes, item.received_frame_bytes)
+        for item in decoded.step_channel_bytes
+    ) == (
+        (0, 17, 31),
+        (1, 19, 37),
+    )
+    assert CoordinatorLifecycleKind.DONE not in [frame.kind for frame in writer.frames]
+
+
+def test_invalid_step_bytes_never_replace_the_postcommit_primary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+    context = ChannelEvidenceContext(ready=_ready(config), roster=_roster(config))
+    primary = RuntimeError("primary shutdown failure")
+    coordinator = _FakeCoordinator(
+        shutdown_error=primary,
+        channel_bytes=(
+            ChannelByteDelta(1, 17, 31),
+            ChannelByteDelta(0, 19, 37),
+        ),
+    )
+    coordinator.final_evidence = _local_evidence(
+        context,
+        cleanup_attempted=True,
+        channel_closed=True,
+    )
+    writer = _FakeWriter()
+
+    with pytest.raises(RuntimeError, match="primary shutdown failure") as caught:
+        _drive(
+            monkeypatch,
+            coordinator=coordinator,
+            writer=writer,
+            real_final_adapter=True,
+        )
+
+    assert caught.value is primary
+    assert writer.frames[-1].kind is CoordinatorLifecycleKind.COMMITTED
+    assert CoordinatorLifecycleKind.CHANNEL_EVIDENCE not in [frame.kind for frame in writer.frames]
+    assert CoordinatorLifecycleKind.DONE not in [frame.kind for frame in writer.frames]
     assert coordinator.close_calls == 1
 
 

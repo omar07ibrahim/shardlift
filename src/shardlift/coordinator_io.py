@@ -159,6 +159,15 @@ def _validate_timeout_seconds(value: object) -> float:
     return converted
 
 
+def _operation_timeout_seconds(
+    default_timeout_seconds: float,
+    override_timeout_seconds: object,
+) -> float:
+    if override_timeout_seconds is None:
+        return default_timeout_seconds
+    return _validate_timeout_seconds(override_timeout_seconds)
+
+
 def _validate_raw_fd(value: object, *, allow_stdio: bool) -> int:
     if type(value) is not int or not 0 <= value <= _MAX_C_INT:
         raise CoordinatorIOValidationError(
@@ -652,12 +661,17 @@ class CoordinatorPipeReader(_CoordinatorPipeEndpoint):
             _token=_ADOPTION_TOKEN,
         )
 
-    def recv_lifecycle(self) -> CoordinatorLifecycleFrame:
-        """Read exactly one header and its bounded payload without read-ahead."""
+    def recv_lifecycle(
+        self,
+        *,
+        timeout_seconds: float | int | None = None,
+    ) -> CoordinatorLifecycleFrame:
+        """Read one frame under the adopted or one-operation timeout."""
 
+        timeout = _operation_timeout_seconds(self._timeout_seconds, timeout_seconds)
         with self._operation():
             try:
-                deadline = _deadline(self._timeout_seconds)
+                deadline = _deadline(timeout)
                 header = _read_exact(
                     self,
                     COORDINATOR_LIFECYCLE_HEADER_BYTES,
@@ -700,13 +714,20 @@ class CoordinatorPipeReader(_CoordinatorPipeEndpoint):
             except BaseException:
                 raise
 
-    def recv_blob(self, length: int, *, max_bytes: int) -> bytes:
-        """Read one exact raw candidate/evidence blob under a caller cap."""
+    def recv_blob(
+        self,
+        length: int,
+        *,
+        max_bytes: int,
+        timeout_seconds: float | int | None = None,
+    ) -> bytes:
+        """Read one exact blob under a caller cap and optional operation timeout."""
 
+        timeout = _operation_timeout_seconds(self._timeout_seconds, timeout_seconds)
         maximum = _validate_blob_cap(max_bytes)
         exact_length = _validate_blob_length(length, maximum=maximum)
         with self._operation():
-            deadline = _deadline(self._timeout_seconds)
+            deadline = _deadline(timeout)
             return _read_exact(
                 self,
                 exact_length,
@@ -759,9 +780,15 @@ class CoordinatorPipeWriter(_CoordinatorPipeEndpoint):
             _token=_ADOPTION_TOKEN,
         )
 
-    def send_lifecycle(self, frame: CoordinatorLifecycleFrame) -> None:
-        """Encode then write exactly one complete lifecycle frame."""
+    def send_lifecycle(
+        self,
+        frame: CoordinatorLifecycleFrame,
+        *,
+        timeout_seconds: float | int | None = None,
+    ) -> None:
+        """Write one frame under the adopted or one-operation timeout."""
 
+        timeout = _operation_timeout_seconds(self._timeout_seconds, timeout_seconds)
         try:
             encoded = encode_coordinator_lifecycle_frame(frame)
         except CoordinatorLifecycleError as error:
@@ -769,7 +796,7 @@ class CoordinatorPipeWriter(_CoordinatorPipeEndpoint):
                 "lifecycle frame failed closed wire encoding"
             ) from error
         with self._operation():
-            deadline = _deadline(self._timeout_seconds)
+            deadline = _deadline(timeout)
             _write_all(
                 self,
                 encoded,
@@ -777,15 +804,22 @@ class CoordinatorPipeWriter(_CoordinatorPipeEndpoint):
                 operation="sending a lifecycle frame",
             )
 
-    def send_blob(self, encoded: bytes, *, max_bytes: int) -> None:
-        """Write one exact raw candidate/evidence blob under a caller cap."""
+    def send_blob(
+        self,
+        encoded: bytes,
+        *,
+        max_bytes: int,
+        timeout_seconds: float | int | None = None,
+    ) -> None:
+        """Write one exact blob under a caller cap and optional operation timeout."""
 
+        timeout = _operation_timeout_seconds(self._timeout_seconds, timeout_seconds)
         maximum = _validate_blob_cap(max_bytes)
         if type(encoded) is not bytes:
             raise CoordinatorIOValidationError("raw coordinator blob must be exact bytes")
         _validate_blob_length(len(encoded), maximum=maximum)
         with self._operation():
-            deadline = _deadline(self._timeout_seconds)
+            deadline = _deadline(timeout)
             _write_all(
                 self,
                 encoded,

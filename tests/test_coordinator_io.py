@@ -324,6 +324,134 @@ def test_real_pipe_preserves_lifecycle_blob_lifecycle_boundaries() -> None:
         writer.close()
 
 
+def test_operation_timeout_overrides_use_one_deadline_and_restore_adopted_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    reader = CoordinatorPipeReader.adopt(read_fd, timeout_seconds=8)
+    writer = CoordinatorPipeWriter.adopt(write_fd, timeout_seconds=9)
+    actual_deadline = coordinator_io._deadline
+    observed: list[tuple[float, float]] = []
+    monkeypatch.setattr(coordinator_io, "_monotonic", lambda: 100.0)
+
+    def record_deadline(timeout_seconds: float) -> object:
+        deadline = actual_deadline(timeout_seconds)
+        observed.append((timeout_seconds, deadline.expires_at))
+        return deadline
+
+    monkeypatch.setattr(coordinator_io, "_deadline", record_deadline)
+    try:
+        writer.send_lifecycle(_frame(), timeout_seconds=0.25)
+        assert reader.recv_lifecycle(timeout_seconds=0.5) == _frame()
+        writer.send_blob(b"override", max_bytes=16, timeout_seconds=0.75)
+        assert reader.recv_blob(8, max_bytes=16, timeout_seconds=1) == b"override"
+
+        writer.send_blob(b"default", max_bytes=16)
+        assert reader.recv_blob(7, max_bytes=16) == b"default"
+
+        assert reader.timeout_seconds == 8.0
+        assert writer.timeout_seconds == 9.0
+        assert observed == [
+            (0.25, 100.25),
+            (0.5, 100.5),
+            (0.75, 100.75),
+            (1.0, 101.0),
+            (9.0, 109.0),
+            (8.0, 108.0),
+        ]
+    finally:
+        reader.close()
+        writer.close()
+
+
+def test_shorter_lifecycle_override_is_one_deadline_across_header_and_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    encoded = encode_coordinator_lifecycle_frame(_frame())
+    read_fd, write_fd = os.pipe()
+    assert os.write(write_fd, encoded) == len(encoded)
+    reader = CoordinatorPipeReader.adopt(read_fd, timeout_seconds=5)
+    clock = iter((0.0, 0.1, 0.4, 0.6))
+    read_requests: list[int] = []
+    actual_read = os.read
+    monkeypatch.setattr(coordinator_io, "_monotonic", lambda: next(clock))
+
+    def record_read(file_descriptor: int, size: int) -> bytes:
+        read_requests.append(size)
+        return actual_read(file_descriptor, size)
+
+    monkeypatch.setattr(coordinator_io, "_read_fd", record_read)
+    try:
+        with pytest.raises(CoordinatorIOTimeoutError, match="lifecycle payload"):
+            reader.recv_lifecycle(timeout_seconds=0.5)
+        assert read_requests == [28]
+        assert reader.closed
+        _assert_fd_closed(read_fd)
+    finally:
+        reader.close()
+        _close_raw(write_fd)
+
+
+@pytest.mark.parametrize(
+    "invalid_timeout",
+    [True, 0, -1, float("nan"), float("inf"), 61, "1", object(), 10**1_000],
+)
+@pytest.mark.parametrize(
+    "operation",
+    ["recv_lifecycle", "recv_blob", "send_lifecycle", "send_blob"],
+)
+def test_invalid_operation_timeout_fails_before_io_without_poisoning_endpoint(
+    operation: str,
+    invalid_timeout: object,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    reader = CoordinatorPipeReader.adopt(read_fd, timeout_seconds=8)
+    writer = CoordinatorPipeWriter.adopt(write_fd, timeout_seconds=9)
+    try:
+        if operation == "recv_lifecycle":
+            writer.send_lifecycle(_frame())
+            with pytest.raises(CoordinatorIOValidationError):
+                reader.recv_lifecycle(timeout_seconds=cast(Any, invalid_timeout))
+            assert not reader.closed
+            assert reader.timeout_seconds == 8.0
+            assert reader.recv_lifecycle() == _frame()
+        elif operation == "recv_blob":
+            writer.send_blob(b"x", max_bytes=1)
+            with pytest.raises(CoordinatorIOValidationError):
+                reader.recv_blob(
+                    1,
+                    max_bytes=1,
+                    timeout_seconds=cast(Any, invalid_timeout),
+                )
+            assert not reader.closed
+            assert reader.timeout_seconds == 8.0
+            assert reader.recv_blob(1, max_bytes=1) == b"x"
+        elif operation == "send_lifecycle":
+            with pytest.raises(CoordinatorIOValidationError):
+                writer.send_lifecycle(
+                    _frame(),
+                    timeout_seconds=cast(Any, invalid_timeout),
+                )
+            assert not writer.closed
+            assert writer.timeout_seconds == 9.0
+            writer.send_lifecycle(_frame())
+            assert reader.recv_lifecycle() == _frame()
+        else:
+            with pytest.raises(CoordinatorIOValidationError):
+                writer.send_blob(
+                    b"x",
+                    max_bytes=1,
+                    timeout_seconds=cast(Any, invalid_timeout),
+                )
+            assert not writer.closed
+            assert writer.timeout_seconds == 9.0
+            writer.send_blob(b"x", max_bytes=1)
+            assert reader.recv_blob(1, max_bytes=1) == b"x"
+    finally:
+        reader.close()
+        writer.close()
+
+
 def test_one_byte_read_and_write_progress_round_trips(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -741,13 +869,24 @@ def test_deadline_baseexception_after_operation_entry_closes_owned_fd(
     try:
         with pytest.raises(KeyboardInterrupt, match="deadline"):
             if operation == "recv_lifecycle":
-                cast(CoordinatorPipeReader, endpoint).recv_lifecycle()
+                cast(CoordinatorPipeReader, endpoint).recv_lifecycle(timeout_seconds=1)
             elif operation == "recv_blob":
-                cast(CoordinatorPipeReader, endpoint).recv_blob(1, max_bytes=1)
+                cast(CoordinatorPipeReader, endpoint).recv_blob(
+                    1,
+                    max_bytes=1,
+                    timeout_seconds=1,
+                )
             elif operation == "send_lifecycle":
-                cast(CoordinatorPipeWriter, endpoint).send_lifecycle(_frame())
+                cast(CoordinatorPipeWriter, endpoint).send_lifecycle(
+                    _frame(),
+                    timeout_seconds=1,
+                )
             else:
-                cast(CoordinatorPipeWriter, endpoint).send_blob(b"x", max_bytes=1)
+                cast(CoordinatorPipeWriter, endpoint).send_blob(
+                    b"x",
+                    max_bytes=1,
+                    timeout_seconds=1,
+                )
         assert endpoint.closed
         _assert_fd_closed(owned_fd)
     finally:

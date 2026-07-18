@@ -165,9 +165,7 @@ def _ledger_snapshot(ledger: DataLedger) -> _LedgerSnapshot:
     except (AttributeError, TypeError, ValueError) as error:
         raise CoordinatorCandidateError("ledger identity is not usable") from error
     if declared_identity != rebuilt_identity:
-        raise CoordinatorCandidateError(
-            "ledger cached identity differs from its semantic source"
-        )
+        raise CoordinatorCandidateError("ledger cached identity differs from its semantic source")
     return _LedgerSnapshot(
         sample_ids=sample_ids,
         run_seed=rebuilt.run_seed,
@@ -235,8 +233,7 @@ class PreparedCandidateExpectations:
             )
             registry_is_frozen = (
                 self.registry == frozen_registry
-                and self.registry.model_schema_sha256
-                == frozen_registry.model_schema_sha256
+                and self.registry.model_schema_sha256 == frozen_registry.model_schema_sha256
             )
         except (AttributeError, TypeError, ValueError) as error:
             raise CoordinatorCandidateError(

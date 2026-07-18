@@ -282,7 +282,7 @@ def test_real_four_to_three_checkpoint_recovery_matches_continuation_oracle() ->
 
     with tempfile.TemporaryDirectory(
         prefix=".sl-real-4-to-3-",
-        dir=Path.cwd(),
+        dir="/tmp",
     ) as raw_gate:
         gate_root = Path(raw_gate)
         runtime_four = gate_root / "runtime-four"

@@ -1246,6 +1246,17 @@ def _expected_invocation_sha256(
     return invocation_argv_sha256(expected_argv)
 
 
+def _checkpoint_barrier_for_cli(raw: str) -> object:
+    from shardlift.killer_demo import DemoCrashBarrier
+
+    try:
+        return DemoCrashBarrier(raw).checkpoint_barrier
+    except ValueError as error:
+        raise CanonicalEvidenceError(
+            f"canonical evidence uses an unsupported demo crash barrier: {raw!r}"
+        ) from error
+
+
 def _verify_bundle_impl(
     run_directory: Path,
     *,
@@ -1302,7 +1313,10 @@ def _verify_bundle_impl(
         ),
         "audit invocation does not bind the installed-wheel source checkout contract",
     )
-    _require(body.fault.event.barrier.value == barrier, "audit records the wrong crash barrier")
+    _require(
+        body.fault.event.barrier is _checkpoint_barrier_for_cli(barrier),
+        "audit records the wrong crash barrier",
+    )
     _require(
         body.checkpoints.candidate_installed is candidate_installed,
         "audit records the wrong crash visibility",

@@ -29,6 +29,19 @@ jobs:
           python-version: "3.14"
           cache: pip
           cache-dependency-path: pyproject.toml
+      - name: Create the private test runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          runtime="$RUNNER_TEMP/shardlift-test-runtime"
+          test ! -e "$runtime"
+          python -m venv --copies "$runtime"
+          test -f "$runtime/bin/python"
+          test ! -L "$runtime/bin/python"
+          test "$(stat --format=%u "$runtime/bin/python")" = "$(id -u)"
+          test "$(stat --format=%a "$runtime/bin/python")" = "755"
+          printf '%s\n' "$runtime/bin" >> "$GITHUB_PATH"
       - name: Install core development dependencies
         run: python -m pip install -e ".[dev]"
       - name: Install verified PyTorch CPU runtime
@@ -60,8 +73,17 @@ jobs:
       - name: Check canonical evidence verifier types
         run: python -m mypy --strict scripts/verify_canonical_evidence.py
       - name: Run core tests with coverage
-        run: >-
-          python -m pytest -q --cov=shardlift --cov-report=term-missing
+        shell: bash
+        run: |
+          set -euo pipefail
+          pytest_basetemp="$(mktemp -d /tmp/sl.XXXXXX)"
+          test "$(stat --format=%u "$pytest_basetemp")" = "$(id -u)"
+          test "$(stat --format=%a "$pytest_basetemp")" = "700"
+          trap 'rm -rf -- "$pytest_basetemp"' EXIT
+          python -m pytest -q \
+            --basetemp="$pytest_basetemp" \
+            --cov=shardlift \
+            --cov-report=term-missing
 
   compatibility:
     name: Core compatibility / Python ${{ matrix.python-version }}
@@ -85,6 +107,19 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
           cache-dependency-path: pyproject.toml
+      - name: Create the private test runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          runtime="$RUNNER_TEMP/shardlift-test-runtime"
+          test ! -e "$runtime"
+          python -m venv --copies "$runtime"
+          test -f "$runtime/bin/python"
+          test ! -L "$runtime/bin/python"
+          test "$(stat --format=%u "$runtime/bin/python")" = "$(id -u)"
+          test "$(stat --format=%a "$runtime/bin/python")" = "755"
+          printf '%s\n' "$runtime/bin" >> "$GITHUB_PATH"
       - name: Install core development dependencies
         run: python -m pip install -e ".[dev]"
       - name: Install pinned PyTorch CPU runtime
@@ -93,7 +128,16 @@ jobs:
           --index-url https://download.pytorch.org/whl/cpu
           "torch==2.13.0+cpu"
       - name: Run core tests
-        run: python -m pytest -q -m "not slow"
+        shell: bash
+        run: |
+          set -euo pipefail
+          pytest_basetemp="$(mktemp -d /tmp/sl.XXXXXX)"
+          test "$(stat --format=%u "$pytest_basetemp")" = "$(id -u)"
+          test "$(stat --format=%a "$pytest_basetemp")" = "700"
+          trap 'rm -rf -- "$pytest_basetemp"' EXIT
+          python -m pytest -q \
+            --basetemp="$pytest_basetemp" \
+            -m "not slow"
 
   wheel:
     name: Core wheel / clean install
@@ -185,7 +229,7 @@ jobs:
           test "$(python -c 'import platform; print(platform.python_version())')" = "3.14.4"
           test "$(uname -s)" = "Linux"
           test "$(uname -m)" = "x86_64"
-          evidence_root="$(realpath -m "$GITHUB_WORKSPACE/../shardlift-canonical-evidence")"
+          evidence_root=/tmp/sl-evidence
           test ! -e "$evidence_root"
           mkdir -m 700 "$evidence_root"
           mkdir -m 700 "$evidence_root/cache"
@@ -196,14 +240,18 @@ jobs:
           mkdir -m 700 "$evidence_root/provenance/shardlift-distributions"
           mkdir -m 700 "$evidence_root/runs"
           test "$(findmnt --first-only --noheadings --output FSTYPE --target "$evidence_root")" = "ext4"
-          python -m venv "$evidence_root/runtime"
+          python -m venv --copies "$evidence_root/runtime"
+          test -f "$evidence_root/runtime/bin/python"
+          test ! -L "$evidence_root/runtime/bin/python"
+          test "$(stat --format=%u "$evidence_root/runtime/bin/python")" = "$(id -u)"
+          test "$(stat --format=%a "$evidence_root/runtime/bin/python")" = "755"
           printf '%s\n' "$evidence_root" > "$RUNNER_TEMP/shardlift-evidence-root"
           printf '%s\n' "$evidence_root/runtime/bin" >> "$GITHUB_PATH"
       - name: Download the exact verified ShardLift distributions
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: shardlift-distributions
-          path: ${{ github.workspace }}/../shardlift-canonical-evidence/provenance/shardlift-distributions
+          path: /tmp/sl-evidence/provenance/shardlift-distributions
       - name: Install the exact hash-locked CPU runtime
         shell: bash
         run: |
@@ -370,7 +418,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: shardlift-file-fsync-evidence-${{ github.sha }}
-          path: ${{ github.workspace }}/../shardlift-canonical-evidence/uploads/commit-after-file-fsync/
+          path: /tmp/sl-evidence/uploads/commit-after-file-fsync/
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 14
@@ -378,7 +426,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: shardlift-rename-evidence-${{ github.sha }}
-          path: ${{ github.workspace }}/../shardlift-canonical-evidence/uploads/commit-after-rename/
+          path: /tmp/sl-evidence/uploads/commit-after-rename/
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 14
@@ -386,7 +434,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: shardlift-canonical-provenance-${{ github.sha }}
-          path: ${{ github.workspace }}/../shardlift-canonical-evidence/provenance/
+          path: /tmp/sl-evidence/provenance/
           if-no-files-found: error
           include-hidden-files: true
           retention-days: 14

@@ -42,6 +42,7 @@ from shardlift.checkpoint_authority import (
     PointerStatus,
     RollbackAnchors,
     VerifiedCheckpointHead,
+    validate_verified_checkpoint_head,
 )
 from shardlift.checkpoint_fs import DIRECTORY_MODE, PinnedCheckpointRoot
 from shardlift.checkpoint_plans import (
@@ -53,6 +54,25 @@ from shardlift.checkpoint_plans import (
 from shardlift.checkpoint_schema import CheckpointCommit, LatestPointer, manifest_sha256
 from shardlift.checkpoint_store import CheckpointStore
 from shardlift.checkpoint_writer import CheckpointPublishResult, CheckpointWriter
+from shardlift.coordinator_candidate import (
+    PreparedCandidateExpectations,
+    decode_prepared_candidate,
+    prepared_candidate_sha256,
+)
+from shardlift.coordinator_evidence import (
+    ChannelEvidenceContext,
+    ChannelEvidenceExpectations,
+    ChannelWorkerEvidence,
+    CoordinatorChannelEvidence,
+    StepChannelByteEvidence,
+    decode_channel_evidence,
+)
+from shardlift.coordinator_supervisor import (
+    CoordinatorStepEvidence,
+    CoordinatorSupervisorCleanupEvidence,
+    run_coordinator_step,
+)
+from shardlift.coordinator_wire import CoordinatorProcessConfig, CoordinatorRecoverySource
 from shardlift.demo_artifacts import DemoArtifactBundle, publish_bundle
 from shardlift.demo_audit_builder import (
     DemoAuditBuilderInputs,
@@ -74,6 +94,12 @@ from shardlift.demo_recovery_supervisor import (
     run_fresh_recovery_observed,
 )
 from shardlift.demo_supervisor import PublisherCrashEvidence, kill_checkpoint_publisher
+from shardlift.distributed_step import (
+    ChannelByteDelta,
+    DistributedStepResult,
+    PreparedStepCandidate,
+    StepEventCounts,
+)
 from shardlift.evaluation import (
     EvaluationEvidence,
     evaluate_verified_checkpoint,
@@ -93,9 +119,12 @@ from shardlift.killer_demo import (
     KillerDemoConfig,
     ProductionWorkerCommand,
 )
-from shardlift.ledger import BatchPlan, DataLedger
-from shardlift.local_cluster import LocalClusterResult, LocalProcessCluster
-from shardlift.processes import MAX_TERMINATE_GRACE_SECONDS
+from shardlift.ledger import LOGICAL_SLOT_COUNT, BatchPlan, DataLedger, LedgerCursor
+from shardlift.local_cluster import LocalClusterResult, WorkerEvidence
+from shardlift.processes import MAX_TERMINATE_GRACE_SECONDS, WorkerStatus
+from shardlift.protocol import Envelope
+from shardlift.state_roots import ChunkPayload, StateRootRegistry
+from shardlift.step_faults import MAX_STEP_FAULT_TIMEOUT_SECONDS
 from shardlift.tensor_runtime import configure_deterministic_torch
 from shardlift.workload import FashionMNISTWorkload
 
@@ -665,6 +694,461 @@ def _require_empty_runtime(runtime: Path) -> None:
         raise DemoOrchestratorError("cannot inspect worker runtime cleanup") from error
 
 
+def _coordinator_recovery_source(
+    checkpoint_root: Path | None,
+    head: VerifiedCheckpointHead | None,
+    expectations: CheckpointExpectations,
+) -> CoordinatorRecoverySource | None:
+    """Bind one explicit checkpoint namespace to one independently verified head."""
+
+    if (checkpoint_root is None) != (head is None):
+        raise DemoOrchestratorError(
+            "coordinator recovery requires an explicit checkpoint root and head pair"
+        )
+    if checkpoint_root is None or head is None:
+        return None
+    try:
+        verified = validate_verified_checkpoint_head(head, expectations)
+        return CoordinatorRecoverySource(
+            checkpoint_root=checkpoint_root,
+            minimum_generation=verified.manifest.generation,
+            required_ancestor_commit_sha256=verified.head.commit_sha256,
+            expected_generation=verified.manifest.generation,
+            expected_global_step=verified.manifest.global_step,
+            expected_commit_sha256=verified.head.commit_sha256,
+            expected_manifest_sha256=verified.head.verified_manifest.manifest_sha256,
+            expected_logical_state_sha256=(verified.manifest.roots.logical_state_sha256),
+        )
+    except DemoOrchestratorError:
+        raise
+    except (AttributeError, RuntimeError, TypeError, ValueError) as error:
+        raise DemoOrchestratorError(
+            "coordinator recovery head could not be independently bound"
+        ) from error
+
+
+def _coordinator_process_config(
+    workload: FashionMNISTWorkload,
+    *,
+    world_size: int,
+    layout: _RunLayout,
+    command: ProductionWorkerCommand,
+    run_id: str,
+    session_id: str,
+    membership_epoch: int,
+    timeout_seconds: float,
+    recovery_root: Path | None = None,
+    recovery_head: VerifiedCheckpointHead | None = None,
+) -> CoordinatorProcessConfig:
+    """Map one demo phase to the closed isolated-coordinator configuration."""
+
+    if type(workload) is not FashionMNISTWorkload:
+        raise DemoOrchestratorError("coordinator workload must use its exact type")
+    if type(command) is not ProductionWorkerCommand:
+        raise DemoOrchestratorError("coordinator worker command must use its exact type")
+    if command.subset_count != len(workload.sample_ids) or command.run_seed != workload.run_seed:
+        raise DemoOrchestratorError("worker command differs from the trusted workload")
+    expectations = _expectations(workload, run_id)
+    recovery = _coordinator_recovery_source(
+        recovery_root,
+        recovery_head,
+        expectations,
+    )
+    try:
+        return CoordinatorProcessConfig(
+            runtime_directory=layout.runtime,
+            cache_directory=command.cache_directory,
+            supervisor_pid=os.getpid(),
+            supervisor_uid=os.geteuid(),
+            supervisor_gid=os.getegid(),
+            run_id=run_id,
+            session_id=session_id,
+            membership_epoch=membership_epoch,
+            world_size=world_size,
+            subset_count=len(workload.sample_ids),
+            run_seed=workload.run_seed,
+            model_seed=workload.model_seed,
+            timeout_seconds=timeout_seconds,
+            dataset_sha256=workload.dataset_sha256,
+            config_sha256=workload.config_sha256,
+            workload_sha256=workload.workload_sha256,
+            recovery=recovery,
+        )
+    except (AttributeError, RuntimeError, TypeError, ValueError) as error:
+        raise DemoOrchestratorError("coordinator process configuration is invalid") from error
+
+
+def _local_result_from_supervisor(
+    evidence: CoordinatorStepEvidence,
+    config: CoordinatorProcessConfig,
+    workload: FashionMNISTWorkload,
+) -> LocalClusterResult:
+    """Adapt retained supervisor evidence without weakening the public audit contract."""
+
+    if type(evidence) is not CoordinatorStepEvidence:
+        raise DemoOrchestratorError("coordinator result must use exact step evidence")
+    if type(config) is not CoordinatorProcessConfig:
+        raise DemoOrchestratorError("coordinator config must use its exact type")
+    if type(workload) is not FashionMNISTWorkload:
+        raise DemoOrchestratorError("coordinator workload must use its exact type")
+    try:
+        evidence.__post_init__()
+        CoordinatorProcessConfig.__post_init__(config)
+        ready = evidence.trusted_ready
+        roster = evidence.roster
+        candidate = evidence.candidate
+        channel = evidence.channel_evidence
+        cleanup = evidence.cleanup
+        if type(channel) is not CoordinatorChannelEvidence:
+            raise DemoOrchestratorError(
+                "coordinator channel evidence must use its exact decoded type"
+            )
+        CoordinatorChannelEvidence.__post_init__(channel)
+        CoordinatorSupervisorCleanupEvidence.__post_init__(cleanup)
+
+        workload_identity = (
+            len(workload.sample_ids),
+            workload.run_seed,
+            workload.model_seed,
+            workload.dataset_sha256,
+            workload.config_sha256,
+            workload.workload_sha256,
+        )
+        config_identity = (
+            config.subset_count,
+            config.run_seed,
+            config.model_seed,
+            config.dataset_sha256,
+            config.config_sha256,
+            config.workload_sha256,
+        )
+        if workload_identity != config_identity:
+            raise DemoOrchestratorError("coordinator config differs from the trusted workload")
+        ready_fence = (
+            ready.run_id,
+            ready.session_id,
+            ready.membership_epoch,
+            ready.world_size,
+        )
+        config_fence = (
+            config.run_id,
+            config.session_id,
+            config.membership_epoch,
+            config.world_size,
+        )
+        if ready_fence != config_fence:
+            raise DemoOrchestratorError("coordinator READY differs from the configured fence")
+        if (
+            ready.coordinator_uid != config.supervisor_uid
+            or ready.coordinator_gid != config.supervisor_gid
+            or ready.model_schema_sha256 != workload.model_spec.sha256
+            or ready.restore_required is not (config.recovery is not None)
+        ):
+            raise DemoOrchestratorError("coordinator READY authority is inconsistent")
+        if (
+            roster.run_id,
+            roster.session_id,
+            roster.membership_epoch,
+            roster.world_size,
+        ) != config_fence:
+            raise DemoOrchestratorError("coordinator roster differs from the configured fence")
+
+        prior_cursor = LedgerCursor(
+            epoch=ready.prior_cursor_epoch,
+            batch=ready.prior_cursor_batch,
+        )
+        ledger = DataLedger(
+            workload.sample_ids,
+            run_seed=workload.run_seed,
+            dataset_sha256=workload.dataset_sha256,
+            config_sha256=workload.config_sha256,
+        )
+        recovery = config.recovery
+        expected_prior_step = 0 if recovery is None else recovery.expected_global_step
+        expected_prior_cursor = LedgerCursor(
+            epoch=expected_prior_step // ledger.batches_per_epoch,
+            batch=expected_prior_step % ledger.batches_per_epoch,
+        )
+        if ready.prior_global_step != expected_prior_step or prior_cursor != expected_prior_cursor:
+            raise DemoOrchestratorError(
+                "coordinator READY step and cursor differ from deterministic recovery state"
+            )
+        if recovery is None:
+            if prior_cursor != ledger.initial_cursor():
+                raise DemoOrchestratorError("cold coordinator READY is not the genesis state")
+        elif ready.prior_logical_state_sha256 != recovery.expected_logical_state_sha256:
+            raise DemoOrchestratorError(
+                "recovered coordinator READY differs from the configured checkpoint"
+            )
+        candidate_expectations = PreparedCandidateExpectations(
+            coordinator_pid=ready.coordinator_pid,
+            run_id=config.run_id,
+            session_id=config.session_id,
+            membership_epoch=config.membership_epoch,
+            world_size=config.world_size,
+            config_sha256=config.config_sha256,
+            dataset_sha256=config.dataset_sha256,
+            prior_global_step=ready.prior_global_step,
+            prior_cursor=prior_cursor,
+            prior_logical_root=ready.prior_logical_state_sha256,
+            ledger=ledger,
+            registry=StateRootRegistry(model_spec=workload.model_spec),
+            hyperparameters=workload.adamw,
+        )
+        decoded_candidate = decode_prepared_candidate(
+            evidence.candidate_wire,
+            candidate_expectations,
+        )
+        candidate_digest = prepared_candidate_sha256(evidence.candidate_wire)
+        if (
+            type(candidate) is not PreparedStepCandidate
+            or decoded_candidate != candidate
+            or channel.candidate_sha256 != candidate_digest
+        ):
+            raise DemoOrchestratorError(
+                "retained coordinator candidate differs from its canonical wire evidence"
+            )
+        candidate = decoded_candidate
+
+        channel_context = ChannelEvidenceContext(ready=ready, roster=roster)
+        channel_expectations = ChannelEvidenceExpectations(
+            context=channel_context,
+            candidate_sha256=candidate_digest,
+            accepted_evidence_sha256=evidence.accepted_evidence_sha256,
+        )
+        decoded_channel = decode_channel_evidence(
+            evidence.channel_evidence_wire,
+            channel_expectations,
+        )
+        if decoded_channel != channel:
+            raise DemoOrchestratorError(
+                "retained coordinator channel evidence differs from its canonical wire"
+            )
+        channel = decoded_channel
+        snapshot = channel.snapshot
+        if roster != channel.context.roster or ready != channel.context.ready:
+            raise DemoOrchestratorError(
+                "coordinator channel evidence differs from trusted READY and roster"
+            )
+        if evidence.accepted_evidence_sha256 != channel.accepted_evidence_sha256:
+            raise DemoOrchestratorError(
+                "coordinator accepted-worker evidence binding is inconsistent"
+            )
+        if not snapshot.cleanup_complete or snapshot.cleanup_errors:
+            raise DemoOrchestratorError("coordinator channel cleanup is incomplete")
+        if snapshot.cleanup_errors_truncated:
+            raise DemoOrchestratorError("coordinator channel cleanup evidence is truncated")
+
+        committed_plan = ledger.plan(prior_cursor, world_size=config.world_size)
+        if (
+            candidate.global_step != ready.prior_global_step + 1
+            or candidate.next_cursor != committed_plan.next_cursor
+        ):
+            raise DemoOrchestratorError(
+                "coordinator candidate does not advance the trusted prior state exactly once"
+            )
+
+        workers = snapshot.workers
+        deltas = channel.step_channel_bytes
+        statuses = cleanup.workers
+        if not (
+            len(roster.workers) == len(workers) == len(deltas) == len(statuses) == config.world_size
+        ):
+            raise DemoOrchestratorError(
+                "coordinator worker evidence does not cover the configured topology"
+            )
+        coordinator_status = cleanup.coordinator
+        if coordinator_status is not None:
+            coordinator_status.__post_init__()
+        if (
+            coordinator_status is None
+            or coordinator_status.pid != ready.coordinator_pid
+            or coordinator_status.running
+            or coordinator_status.returncode != 0
+            or coordinator_status.stderr != b""
+            or coordinator_status.stderr_bytes_seen != 0
+            or coordinator_status.stderr_truncated
+            or not coordinator_status.stderr_complete
+            or coordinator_status.stderr_drain_error is not None
+            or not coordinator_status.reaped
+        ):
+            raise DemoOrchestratorError("coordinator process exit evidence is incomplete")
+
+        worker_evidence: list[WorkerEvidence] = []
+        channel_bytes: list[ChannelByteDelta] = []
+        for rank, (roster_worker, worker, delta, status) in enumerate(
+            zip(roster.workers, workers, deltas, statuses, strict=True)
+        ):
+            if (
+                type(worker) is not ChannelWorkerEvidence
+                or type(delta) is not StepChannelByteEvidence
+                or type(status) is not WorkerStatus
+            ):
+                raise DemoOrchestratorError(
+                    f"coordinator worker {rank} evidence uses an invalid exact type"
+                )
+            worker.__post_init__()
+            delta.__post_init__()
+            hello = worker.hello
+            identity = (rank, roster_worker.pid, roster_worker.uid, roster_worker.gid)
+            if (
+                (
+                    roster_worker.rank,
+                    worker.peer_pid,
+                    worker.peer_uid,
+                    worker.peer_gid,
+                )
+                != identity
+                or type(status.rank) is not int
+                or status.rank != rank
+                or type(status.pid) is not int
+                or status.pid != roster_worker.pid
+            ):
+                raise DemoOrchestratorError(
+                    f"coordinator worker {rank} identity evidence is inconsistent"
+                )
+            if (
+                roster_worker.uid != config.supervisor_uid
+                or roster_worker.gid != config.supervisor_gid
+            ):
+                raise DemoOrchestratorError(
+                    f"coordinator worker {rank} credentials differ from the supervisor"
+                )
+            if (
+                worker.rank != rank
+                or hello.rank != rank
+                or delta.rank != rank
+                or (
+                    hello.run_id,
+                    hello.session_id,
+                    hello.membership_epoch,
+                    hello.world_size,
+                )
+                != config_fence
+                or hello.step != 0
+            ):
+                raise DemoOrchestratorError(
+                    f"coordinator worker {rank} channel fence is inconsistent"
+                )
+            sent_total = worker.sent_frame_bytes
+            received_total = worker.received_frame_bytes
+            sent_delta = delta.sent_frame_bytes
+            received_delta = delta.received_frame_bytes
+            if (
+                type(sent_total) is not int
+                or sent_total <= 0
+                or type(received_total) is not int
+                or received_total <= 0
+                or type(sent_delta) is not int
+                or sent_delta <= 0
+                or sent_delta >= sent_total
+                or type(received_delta) is not int
+                or received_delta <= 0
+                or received_delta >= received_total
+                or worker.channel_closed is not True
+            ):
+                raise DemoOrchestratorError(
+                    f"coordinator worker {rank} channel evidence is incomplete"
+                )
+            if (
+                type(status.argv) is not tuple
+                or not status.argv
+                or not all(type(argument) is str and argument for argument in status.argv)
+                or status.running is not False
+                or type(status.returncode) is not int
+                or status.returncode != 0
+                or type(status.stderr) is not bytes
+                or status.stderr != b""
+                or type(status.stderr_bytes_seen) is not int
+                or status.stderr_bytes_seen != 0
+                or status.stderr_truncated is not False
+                or status.stderr_complete is not True
+                or status.stderr_drain_error is not None
+            ):
+                raise DemoOrchestratorError(
+                    f"coordinator worker {rank} process exit evidence is incomplete"
+                )
+            hello_envelope = Envelope(
+                run_id=hello.run_id,
+                session_id=hello.session_id,
+                membership_epoch=hello.membership_epoch,
+                worker_id=hello.worker_id,
+                rank=hello.rank,
+                world_size=hello.world_size,
+                step=hello.step,
+            )
+            worker_evidence.append(
+                WorkerEvidence(
+                    rank=rank,
+                    pid=roster_worker.pid,
+                    running=status.running,
+                    returncode=status.returncode,
+                    stderr=status.stderr,
+                    stderr_bytes_seen=status.stderr_bytes_seen,
+                    stderr_truncated=status.stderr_truncated,
+                    stderr_complete=status.stderr_complete,
+                    stderr_drain_error=status.stderr_drain_error,
+                    peer_pid=worker.peer_pid,
+                    peer_uid=worker.peer_uid,
+                    peer_gid=worker.peer_gid,
+                    sent_frame_bytes=sent_total,
+                    received_frame_bytes=received_total,
+                    channel_closed=worker.channel_closed,
+                    hello_envelope=hello_envelope,
+                )
+            )
+            channel_bytes.append(
+                ChannelByteDelta(
+                    rank=rank,
+                    sent_frame_bytes=sent_delta,
+                    received_frame_bytes=received_delta,
+                )
+            )
+
+        chunk_count = len(candidate.states)
+        if chunk_count == 0:
+            raise DemoOrchestratorError("coordinator candidate contains no model chunks")
+        distributed_step = DistributedStepResult(
+            global_step=candidate.global_step,
+            next_cursor=candidate.next_cursor,
+            states=candidate.states,
+            model_chunks=tuple(
+                ChunkPayload(chunk_id=state.chunk_id, payload=state.parameter)
+                for state in candidate.states
+            ),
+            model_root=candidate.model_root,
+            optimizer_root=candidate.optimizer_root,
+            training_root=candidate.training_root,
+            logical_root=candidate.logical_root,
+            events=StepEventCounts(
+                step_plans=config.world_size,
+                gradient_ready=config.world_size,
+                gradient_pulls=chunk_count * LOGICAL_SLOT_COUNT,
+                gradient_chunks_received=chunk_count * LOGICAL_SLOT_COUNT,
+                gradient_relays=chunk_count * LOGICAL_SLOT_COUNT,
+                owner_update_tensors=chunk_count * 3,
+                install_chunks=chunk_count * config.world_size,
+                install_acks=chunk_count * config.world_size,
+                step_ready=config.world_size,
+                step_commits=config.world_size,
+                step_commit_acks=config.world_size,
+            ),
+            channel_bytes=tuple(channel_bytes),
+        )
+        return LocalClusterResult(
+            distributed_step=distributed_step,
+            committed_plan=committed_plan,
+            initial_logical_root=ready.prior_logical_state_sha256,
+            workers=tuple(worker_evidence),
+        )
+    except DemoOrchestratorError:
+        raise
+    except (AttributeError, RuntimeError, TypeError, ValueError) as error:
+        raise DemoOrchestratorError(
+            "coordinator evidence could not be adapted to the demo audit contract"
+        ) from error
+
+
 def _run_cluster(
     workload: FashionMNISTWorkload,
     *,
@@ -675,20 +1159,34 @@ def _run_cluster(
     session_id: str,
     membership_epoch: int,
     timeout_seconds: float,
+    recovery_root: Path | None = None,
     recovery_head: VerifiedCheckpointHead | None = None,
 ) -> LocalClusterResult:
     _validate_layout(layout)
-    result = LocalProcessCluster(
+    coordinator_config = _coordinator_process_config(
         workload,
         world_size=world_size,
-        runtime_directory=layout.runtime,
-        command_factory=command,
+        layout=layout,
+        command=command,
         run_id=run_id,
         session_id=session_id,
         membership_epoch=membership_epoch,
         timeout_seconds=timeout_seconds,
+        recovery_root=recovery_root,
         recovery_head=recovery_head,
-    ).run_one_step()
+    )
+    coordinator_evidence = run_coordinator_step(
+        coordinator_config,
+        executable=command.executable,
+        # The CLI value bounds each blocking operation; this independently caps
+        # the complete multi-operation supervisor trajectory.
+        supervisor_timeout_seconds=MAX_STEP_FAULT_TIMEOUT_SECONDS,
+    )
+    result = _local_result_from_supervisor(
+        coordinator_evidence,
+        coordinator_config,
+        workload,
+    )
     _require_empty_runtime(layout.runtime)
     _validate_layout(layout)
     return result
@@ -1035,6 +1533,7 @@ def run_killer_demo(
         session_id=sessions["w4-step2"],
         membership_epoch=1,
         timeout_seconds=config.timeout_seconds,
+        recovery_root=layout.reference_checkpoint,
         recovery_head=reference_genesis,
     )
     reference_step2_publication = prepare_training_publication(
@@ -1068,6 +1567,7 @@ def run_killer_demo(
         session_id=sessions["w4-step3"],
         membership_epoch=2,
         timeout_seconds=config.timeout_seconds,
+        recovery_root=layout.reference_checkpoint,
         recovery_head=reference_step2,
     )
     # Retain exactly the W4 head that is evaluated and recorded in the bundle.
@@ -1179,6 +1679,7 @@ def run_killer_demo(
         session_id=sessions["w4-recovered"],
         membership_epoch=3,
         timeout_seconds=config.timeout_seconds,
+        recovery_root=layout.checkpoint,
         recovery_head=recovered,
     )
     _require_same_reference_state(
@@ -1222,6 +1723,7 @@ def run_killer_demo(
         session_id=sessions["w3-continuation"],
         membership_epoch=4,
         timeout_seconds=config.timeout_seconds,
+        recovery_root=layout.checkpoint,
         recovery_head=reshard_head,
     )
     _require_same_reference_state(

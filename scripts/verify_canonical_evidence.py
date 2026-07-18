@@ -4,14 +4,22 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import csv
+import email.parser
 import hashlib
 import importlib.metadata
+import io
 import json
 import os
 import platform
+import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
+import tarfile
+import zipfile
 from pathlib import Path
 from typing import Any, Final
 
@@ -24,6 +32,7 @@ _EXPECTED_RUNTIME_DISTRIBUTIONS: Final = {
     "networkx": "3.6.1",
     "pip": "26.1.2",
     "setuptools": "83.0.0",
+    "shardlift": "0.1.0.dev0",
     "sympy": "1.14.0",
     "torch": "2.13.0+cpu",
     "typing-extensions": "4.16.0",
@@ -65,11 +74,18 @@ _EXPECTED_RUNTIME_WHEELS: Final = {
     ),
 }
 _EXPECTED_TORCH_VERSION: Final = _EXPECTED_RUNTIME_DISTRIBUTIONS["torch"]
+_EXPECTED_SHARDLIFT_VERSION: Final = _EXPECTED_RUNTIME_DISTRIBUTIONS["shardlift"]
+_EXPECTED_SHARDLIFT_WHEEL: Final = "shardlift-0.1.0.dev0-py3-none-any.whl"
+_EXPECTED_SHARDLIFT_SDIST: Final = "shardlift-0.1.0.dev0.tar.gz"
 _EXPECTED_PYTHON_VERSION: Final = (3, 14, 4)
 _DEMO_RUN_ID_SCHEMA: Final = "shardlift.killer-demo.run-id.v1"
 _MAX_BUNDLE_FILES: Final = 5_000
 _MAX_BUNDLE_BYTES: Final = 256 * 1024 * 1024
 _MAX_CLI_OUTPUT_BYTES: Final = 4_096
+_MAX_SHARDLIFT_WHEEL_BYTES: Final = 16 * 1024 * 1024
+_MAX_SHARDLIFT_WHEEL_MEMBERS: Final = 512
+_MAX_SHARDLIFT_WHEEL_MEMBER_BYTES: Final = 2 * 1024 * 1024
+_MAX_SHARDLIFT_WHEEL_UNCOMPRESSED_BYTES: Final = 32 * 1024 * 1024
 _READ_BYTES: Final = 1024 * 1024
 
 
@@ -99,7 +115,12 @@ def _absolute_existing_path(raw: str, *, directory: bool) -> Path:
     return path
 
 
-def _command(command: list[str], *, cwd: Path | None = None) -> bytes:
+def _command(
+    command: list[str],
+    *,
+    cwd: Path | None = None,
+    environment: dict[str, str] | None = None,
+) -> bytes:
     try:
         completed = subprocess.run(
             command,
@@ -107,6 +128,7 @@ def _command(command: list[str], *, cwd: Path | None = None) -> bytes:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
+            env=environment,
             timeout=30.0,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -114,6 +136,31 @@ def _command(command: list[str], *, cwd: Path | None = None) -> bytes:
     _require(completed.returncode == 0, f"provenance command failed: {command[0]}")
     _require(not completed.stderr, f"provenance command wrote stderr: {command[0]}")
     return completed.stdout
+
+
+def _git_command(arguments: list[str], *, repository: Path) -> bytes:
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    environment.update(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+    )
+    return _command(
+        [
+            "git",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            f"core.hooksPath={os.devnull}",
+            *arguments,
+        ],
+        cwd=repository,
+        environment=environment,
+    )
 
 
 def _filesystem_type(path: Path) -> str:
@@ -199,6 +246,672 @@ def _verify_runtime_wheelhouse(directory: Path) -> list[dict[str, Any]]:
     ).encode("ascii")
     _require(checksum_bytes == expected_checksums, "runtime checksum manifest is not canonical")
     return records
+
+
+def _verify_shardlift_distributions(
+    directory: Path,
+    repository: Path,
+    revision: str,
+) -> dict[str, Any]:
+    try:
+        metadata = directory.stat(follow_symlinks=False)
+        entries = {entry.name: entry for entry in directory.iterdir()}
+    except OSError as error:
+        raise CanonicalEvidenceError("cannot inspect retained ShardLift distributions") from error
+    _require(stat.S_ISDIR(metadata.st_mode), "ShardLift distribution root is not a directory")
+    _require(metadata.st_uid == os.geteuid(), "ShardLift distribution root has the wrong owner")
+    _require(
+        stat.S_IMODE(metadata.st_mode) == 0o700,
+        "ShardLift distribution root is not mode 0700",
+    )
+    expected_names = {
+        _EXPECTED_SHARDLIFT_WHEEL,
+        _EXPECTED_SHARDLIFT_SDIST,
+        "SHA256SUMS",
+    }
+    _require(
+        set(entries) == expected_names,
+        "ShardLift distribution root contains an unexpected artifact",
+    )
+    artifacts: list[dict[str, Any]] = []
+    digests: dict[str, str] = {}
+    for filename in (_EXPECTED_SHARDLIFT_WHEEL, _EXPECTED_SHARDLIFT_SDIST):
+        path = entries[filename]
+        file_metadata = path.stat(follow_symlinks=False)
+        _require(
+            stat.S_ISREG(file_metadata.st_mode), f"ShardLift artifact is not regular: {filename}"
+        )
+        _require(
+            file_metadata.st_uid == os.geteuid(), f"ShardLift artifact owner differs: {filename}"
+        )
+        _require(file_metadata.st_nlink == 1, f"ShardLift artifact is multiply linked: {filename}")
+        _require(
+            stat.S_IMODE(file_metadata.st_mode) == 0o600,
+            f"ShardLift artifact is not mode 0600: {filename}",
+        )
+        _require(
+            0 < file_metadata.st_size <= _MAX_SHARDLIFT_WHEEL_BYTES,
+            f"ShardLift artifact exceeds its byte budget: {filename}",
+        )
+        digest = _sha256(path)
+        digests[filename] = digest
+        artifacts.append({"bytes": file_metadata.st_size, "filename": filename, "sha256": digest})
+    checksum_path = entries["SHA256SUMS"]
+    try:
+        checksum_metadata = checksum_path.stat(follow_symlinks=False)
+        checksum_bytes = checksum_path.read_bytes()
+    except OSError as error:
+        raise CanonicalEvidenceError("cannot read retained ShardLift checksums") from error
+    _require(stat.S_ISREG(checksum_metadata.st_mode), "ShardLift checksum is not regular")
+    _require(checksum_metadata.st_uid == os.geteuid(), "ShardLift checksum owner differs")
+    _require(checksum_metadata.st_nlink == 1, "ShardLift checksum is multiply linked")
+    _require(
+        stat.S_IMODE(checksum_metadata.st_mode) == 0o600,
+        "ShardLift checksum is not mode 0600",
+    )
+    _require(
+        0 < checksum_metadata.st_size <= 4_096,
+        "ShardLift checksum exceeds its byte budget",
+    )
+    expected_checksums = "".join(
+        f"{digests[filename]}  {filename}\n"
+        for filename in (_EXPECTED_SHARDLIFT_WHEEL, _EXPECTED_SHARDLIFT_SDIST)
+    ).encode("ascii")
+    _require(checksum_bytes == expected_checksums, "ShardLift checksum manifest is not canonical")
+
+    wheel_path = entries[_EXPECTED_SHARDLIFT_WHEEL]
+    checkout_binding = _verify_wheel_checkout(wheel_path, repository, revision)
+    sdist_binding = _verify_sdist_checkout(
+        entries[_EXPECTED_SHARDLIFT_SDIST],
+        wheel_path,
+        repository,
+        revision,
+    )
+    installation_binding = _verify_installed_wheel(
+        wheel_path,
+        digests[_EXPECTED_SHARDLIFT_WHEEL],
+    )
+    console_binding = _verify_console_script()
+
+    try:
+        import shardlift
+
+        package_path = Path(shardlift.__file__).resolve(strict=True)
+        purelib = Path(sysconfig.get_path("purelib")).resolve(strict=True)
+        distribution = importlib.metadata.distribution("shardlift")
+        installed_package_path = Path(
+            str(distribution.locate_file("shardlift/__init__.py"))
+        ).resolve(strict=True)
+    except (ImportError, OSError, TypeError, importlib.metadata.PackageNotFoundError) as error:
+        raise CanonicalEvidenceError("cannot resolve the installed ShardLift package") from error
+    _require(package_path.is_relative_to(purelib), "ShardLift was not imported from site-packages")
+    _require(
+        package_path == installed_package_path,
+        "imported ShardLift does not match the installed wheel distribution",
+    )
+    _require(
+        not package_path.is_relative_to(repository),
+        "ShardLift leaked into the runtime from the source checkout",
+    )
+    _require(
+        importlib.metadata.version("shardlift") == _EXPECTED_SHARDLIFT_VERSION,
+        "installed ShardLift metadata version differs",
+    )
+    return {
+        "artifacts": artifacts,
+        "checkout_binding": checkout_binding,
+        "console_binding": console_binding,
+        "import_path": os.fspath(package_path),
+        "installation_binding": installation_binding,
+        "sdist_binding": sdist_binding,
+        "version": _EXPECTED_SHARDLIFT_VERSION,
+    }
+
+
+def _wheel_members(path: Path) -> tuple[zipfile.ZipInfo, ...]:
+    try:
+        metadata = path.stat(follow_symlinks=False)
+        _require(stat.S_ISREG(metadata.st_mode), "ShardLift wheel is not a regular file")
+        _require(
+            0 < metadata.st_size <= _MAX_SHARDLIFT_WHEEL_BYTES,
+            "ShardLift wheel exceeds its byte budget",
+        )
+        with zipfile.ZipFile(path) as archive:
+            members = tuple(archive.infolist())
+    except (OSError, zipfile.BadZipFile) as error:
+        raise CanonicalEvidenceError("cannot inspect the retained ShardLift wheel") from error
+    _require(
+        1 <= len(members) <= _MAX_SHARDLIFT_WHEEL_MEMBERS,
+        "ShardLift wheel exceeds its member budget",
+    )
+    _require(
+        sum(member.file_size for member in members) <= _MAX_SHARDLIFT_WHEEL_UNCOMPRESSED_BYTES,
+        "ShardLift wheel exceeds its uncompressed byte budget",
+    )
+    names = tuple(member.filename for member in members)
+    _require(len(set(names)) == len(names), "ShardLift wheel contains duplicate member names")
+    for member in members:
+        path_parts = Path(member.filename).parts
+        _require(
+            bool(path_parts)
+            and not member.filename.startswith("/")
+            and ".." not in path_parts
+            and "\\" not in member.filename,
+            "ShardLift wheel contains an unsafe member path",
+        )
+        _require(not member.is_dir(), "ShardLift wheel contains an unexpected directory member")
+        _require(member.flag_bits & 0x1 == 0, "ShardLift wheel contains an encrypted member")
+        _require(
+            0 <= member.file_size <= _MAX_SHARDLIFT_WHEEL_MEMBER_BYTES,
+            "ShardLift wheel member exceeds its byte budget",
+        )
+    return members
+
+
+def _read_wheel_member(archive: zipfile.ZipFile, member: zipfile.ZipInfo) -> bytes:
+    try:
+        payload = archive.read(member)
+    except (OSError, RuntimeError, zipfile.BadZipFile) as error:
+        raise CanonicalEvidenceError(
+            f"cannot read ShardLift wheel member: {member.filename}"
+        ) from error
+    _require(len(payload) == member.file_size, "ShardLift wheel member length changed")
+    return payload
+
+
+def _committed_shardlift_sources(repository: Path, revision: str) -> dict[str, bytes]:
+    encoded = _git_command(
+        [
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            revision,
+            "--",
+            "src/shardlift",
+        ],
+        repository=repository,
+    )
+    _require(
+        0 < len(encoded) <= _MAX_SHARDLIFT_WHEEL_BYTES and encoded.endswith(b"\0"),
+        "committed ShardLift source inventory is invalid",
+    )
+    result: dict[str, bytes] = {}
+    total_bytes = 0
+    for raw in encoded[:-1].split(b"\0"):
+        try:
+            header, raw_path = raw.split(b"\t", 1)
+            mode, object_type, object_id = header.split(b" ", 2)
+            tracked = raw_path.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as error:
+            raise CanonicalEvidenceError("committed ShardLift path is not UTF-8") from error
+        except ValueError as error:
+            raise CanonicalEvidenceError("committed ShardLift tree record is malformed") from error
+        _require(
+            tracked.startswith("src/shardlift/") and ".." not in Path(tracked).parts,
+            "committed ShardLift path escaped the package root",
+        )
+        _require(
+            mode == b"100644"
+            and object_type == b"blob"
+            and len(object_id) == 40
+            and set(object_id) <= set(b"0123456789abcdef"),
+            "committed ShardLift tree entry is not one regular blob",
+        )
+        wheel_name = tracked.removeprefix("src/")
+        _require(wheel_name not in result, "committed ShardLift path is duplicated")
+        payload = _git_command(
+            ["cat-file", "blob", object_id.decode("ascii")],
+            repository=repository,
+        )
+        _require(
+            len(payload) <= _MAX_SHARDLIFT_WHEEL_MEMBER_BYTES,
+            "committed ShardLift source exceeds its byte budget",
+        )
+        total_bytes += len(payload)
+        _require(
+            total_bytes <= _MAX_SHARDLIFT_WHEEL_BYTES,
+            "committed ShardLift package exceeds its byte budget",
+        )
+        result[wheel_name] = payload
+    _require(bool(result), "committed ShardLift source inventory is empty")
+    return result
+
+
+def _committed_repository_files(repository: Path, revision: str) -> dict[str, bytes]:
+    encoded = _git_command(
+        ["ls-tree", "-r", "-z", "--full-tree", revision],
+        repository=repository,
+    )
+    _require(
+        0 < len(encoded) <= _MAX_SHARDLIFT_WHEEL_BYTES and encoded.endswith(b"\0"),
+        "committed repository inventory is invalid",
+    )
+    result: dict[str, bytes] = {}
+    total_bytes = 0
+    for raw in encoded[:-1].split(b"\0"):
+        try:
+            header, raw_path = raw.split(b"\t", 1)
+            mode, object_type, object_id = header.split(b" ", 2)
+            path = raw_path.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as error:
+            raise CanonicalEvidenceError("committed repository path is not UTF-8") from error
+        except ValueError as error:
+            raise CanonicalEvidenceError("committed repository tree record is malformed") from error
+        _require(
+            bool(path)
+            and not path.startswith("/")
+            and ".." not in Path(path).parts
+            and "\\" not in path,
+            "committed repository path is unsafe",
+        )
+        _require(
+            mode == b"100644"
+            and object_type == b"blob"
+            and len(object_id) == 40
+            and set(object_id) <= set(b"0123456789abcdef"),
+            "committed repository entry is not one regular blob",
+        )
+        _require(path not in result, "committed repository path is duplicated")
+        payload = _git_command(
+            ["cat-file", "blob", object_id.decode("ascii")],
+            repository=repository,
+        )
+        _require(
+            len(payload) <= _MAX_SHARDLIFT_WHEEL_MEMBER_BYTES,
+            "committed repository file exceeds its byte budget",
+        )
+        total_bytes += len(payload)
+        _require(
+            total_bytes <= _MAX_SHARDLIFT_WHEEL_UNCOMPRESSED_BYTES,
+            "committed repository exceeds its byte budget",
+        )
+        result[path] = payload
+    _require(bool(result), "committed repository inventory is empty")
+    return result
+
+
+def _verify_sdist_checkout(
+    sdist: Path,
+    wheel: Path,
+    repository: Path,
+    revision: str,
+) -> dict[str, Any]:
+    committed = _committed_repository_files(repository, revision)
+    prefix = "shardlift-0.1.0.dev0/"
+    package_info_name = f"{prefix}PKG-INFO"
+    expected_names = {f"{prefix}{name}" for name in committed} | {package_info_name}
+    try:
+        with tarfile.open(sdist, mode="r:gz") as archive:
+            members = tuple(archive.getmembers())
+            _require(
+                1 <= len(members) <= _MAX_SHARDLIFT_WHEEL_MEMBERS,
+                "ShardLift sdist exceeds its member budget",
+            )
+            names = tuple(member.name for member in members)
+            _require(len(set(names)) == len(names), "ShardLift sdist contains duplicate paths")
+            _require(
+                set(names) == expected_names, "ShardLift sdist inventory differs from the commit"
+            )
+            _require(
+                all(member.isfile() for member in members), "ShardLift sdist has a non-file member"
+            )
+            _require(
+                sum(member.size for member in members) <= _MAX_SHARDLIFT_WHEEL_UNCOMPRESSED_BYTES,
+                "ShardLift sdist exceeds its uncompressed byte budget",
+            )
+            total_bytes = 0
+            for name, expected in committed.items():
+                member = archive.getmember(f"{prefix}{name}")
+                _require(
+                    0 <= member.size <= _MAX_SHARDLIFT_WHEEL_MEMBER_BYTES,
+                    "ShardLift sdist member exceeds its byte budget",
+                )
+                stream = archive.extractfile(member)
+                if stream is None:
+                    raise CanonicalEvidenceError("ShardLift sdist member cannot be read")
+                payload = stream.read(_MAX_SHARDLIFT_WHEEL_MEMBER_BYTES + 1)
+                _require(payload == expected, f"ShardLift sdist differs from commit: {name}")
+                total_bytes += len(payload)
+            package_info_member = archive.getmember(package_info_name)
+            package_info_stream = archive.extractfile(package_info_member)
+            if package_info_stream is None:
+                raise CanonicalEvidenceError("ShardLift sdist PKG-INFO cannot be read")
+            package_info = package_info_stream.read(_MAX_SHARDLIFT_WHEEL_MEMBER_BYTES + 1)
+    except (OSError, tarfile.TarError, KeyError) as error:
+        raise CanonicalEvidenceError("cannot verify the retained ShardLift sdist") from error
+
+    wheel_members = _wheel_members(wheel)
+    metadata_name = "shardlift-0.1.0.dev0.dist-info/METADATA"
+    member_by_name = {member.filename: member for member in wheel_members}
+    _require(metadata_name in member_by_name, "ShardLift wheel metadata is missing")
+    try:
+        with zipfile.ZipFile(wheel) as archive:
+            wheel_metadata = _read_wheel_member(archive, member_by_name[metadata_name])
+    except (OSError, zipfile.BadZipFile) as error:
+        raise CanonicalEvidenceError("cannot read ShardLift wheel metadata") from error
+    _require(package_info == wheel_metadata, "ShardLift sdist and wheel metadata differ")
+    return {"bytes": total_bytes, "files": len(committed), "revision": revision}
+
+
+def _verify_wheel_record(
+    archive: zipfile.ZipFile,
+    member_by_name: dict[str, zipfile.ZipInfo],
+    record_name: str,
+) -> None:
+    record_bytes = _read_wheel_member(archive, member_by_name[record_name])
+    try:
+        rows = tuple(csv.reader(io.StringIO(record_bytes.decode("utf-8", errors="strict"))))
+    except (UnicodeDecodeError, csv.Error) as error:
+        raise CanonicalEvidenceError("ShardLift wheel RECORD is invalid") from error
+    _require(all(len(row) == 3 for row in rows), "ShardLift wheel RECORD row is malformed")
+    records = {row[0]: (row[1], row[2]) for row in rows}
+    _require(len(records) == len(rows), "ShardLift wheel RECORD contains duplicate paths")
+    _require(set(records) == set(member_by_name), "ShardLift wheel RECORD inventory is not closed")
+    for name, member in member_by_name.items():
+        digest, size = records[name]
+        if name == record_name:
+            _require(not digest and not size, "ShardLift wheel RECORD self-entry is not empty")
+            continue
+        payload = _read_wheel_member(archive, member)
+        encoded_digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).rstrip(b"=")
+        _require(
+            digest == f"sha256={encoded_digest.decode('ascii')}" and size == str(len(payload)),
+            f"ShardLift wheel RECORD digest differs: {name}",
+        )
+
+
+def _verify_wheel_checkout(wheel: Path, repository: Path, revision: str) -> dict[str, Any]:
+    members = _wheel_members(wheel)
+    member_by_name = {member.filename: member for member in members}
+    committed = _committed_shardlift_sources(repository, revision)
+    dist_info = "shardlift-0.1.0.dev0.dist-info"
+    metadata_names = {
+        f"{dist_info}/METADATA",
+        f"{dist_info}/WHEEL",
+        f"{dist_info}/entry_points.txt",
+        f"{dist_info}/licenses/LICENSE",
+        f"{dist_info}/RECORD",
+    }
+    _require(
+        set(member_by_name) == {*committed, *metadata_names},
+        "ShardLift wheel inventory differs from the closed distribution contract",
+    )
+    total_bytes = 0
+    try:
+        with zipfile.ZipFile(wheel) as archive:
+            _verify_wheel_record(archive, member_by_name, f"{dist_info}/RECORD")
+            for name in sorted(committed):
+                payload = _read_wheel_member(archive, member_by_name[name])
+                _require(
+                    payload == committed[name], f"ShardLift wheel differs from checkout: {name}"
+                )
+                total_bytes += len(payload)
+            metadata = email.parser.BytesParser().parsebytes(
+                _read_wheel_member(archive, member_by_name[f"{dist_info}/METADATA"])
+            )
+            _require(
+                metadata.get_all("Name") == ["shardlift"]
+                and metadata.get_all("Version") == [_EXPECTED_SHARDLIFT_VERSION],
+                "ShardLift wheel metadata identity differs",
+            )
+            wheel_metadata = email.parser.BytesParser().parsebytes(
+                _read_wheel_member(archive, member_by_name[f"{dist_info}/WHEEL"])
+            )
+            _require(
+                wheel_metadata.get_all("Wheel-Version") == ["1.0"]
+                and wheel_metadata.get_all("Root-Is-Purelib") == ["true"]
+                and wheel_metadata.get_all("Tag") == ["py3-none-any"],
+                "ShardLift wheel compatibility metadata differs",
+            )
+            _require(
+                _read_wheel_member(archive, member_by_name[f"{dist_info}/entry_points.txt"])
+                == b"[console_scripts]\nshardlift = shardlift.cli:main\n",
+                "ShardLift wheel console entry point differs",
+            )
+            committed_license = _git_command(
+                ["cat-file", "blob", f"{revision}:LICENSE"],
+                repository=repository,
+            )
+            _require(
+                _read_wheel_member(archive, member_by_name[f"{dist_info}/licenses/LICENSE"])
+                == committed_license,
+                "ShardLift wheel license differs from the commit",
+            )
+    except (OSError, zipfile.BadZipFile) as error:
+        raise CanonicalEvidenceError(
+            "cannot compare the ShardLift wheel to the checkout"
+        ) from error
+    _require(total_bytes <= _MAX_SHARDLIFT_WHEEL_BYTES, "ShardLift package exceeds its byte budget")
+    return {"bytes": total_bytes, "files": len(committed), "revision": revision}
+
+
+def _verify_installed_package_inventory(
+    distribution: importlib.metadata.Distribution,
+    expected_names: set[str],
+) -> int:
+    try:
+        installed_init = Path(str(distribution.locate_file("shardlift/__init__.py")))
+        package_root = installed_init.parent
+        root_metadata = package_root.stat(follow_symlinks=False)
+        resolved_root = package_root.resolve(strict=True)
+    except OSError as error:
+        raise CanonicalEvidenceError("cannot inspect the installed ShardLift package") from error
+    _require(stat.S_ISDIR(root_metadata.st_mode), "installed ShardLift root is not a directory")
+    _require(package_root == resolved_root, "installed ShardLift root traverses a symlink")
+    _require(root_metadata.st_uid == os.geteuid(), "installed ShardLift root has the wrong owner")
+
+    observed: set[str] = set()
+    pending = [package_root]
+    entries_seen = 0
+    total_bytes = 0
+    while pending:
+        directory = pending.pop()
+        try:
+            entries = tuple(directory.iterdir())
+        except OSError as error:
+            raise CanonicalEvidenceError(
+                "cannot enumerate the installed ShardLift package"
+            ) from error
+        for entry in entries:
+            entries_seen += 1
+            _require(
+                entries_seen <= _MAX_SHARDLIFT_WHEEL_MEMBERS,
+                "installed ShardLift package exceeds its entry budget",
+            )
+            try:
+                metadata = entry.stat(follow_symlinks=False)
+            except OSError as error:
+                raise CanonicalEvidenceError(
+                    "cannot inspect an installed ShardLift package entry"
+                ) from error
+            _require(
+                metadata.st_uid == os.geteuid(),
+                "installed ShardLift package entry has the wrong owner",
+            )
+            if stat.S_ISDIR(metadata.st_mode):
+                try:
+                    resolved = entry.resolve(strict=True)
+                except OSError as error:
+                    raise CanonicalEvidenceError(
+                        "cannot resolve an installed ShardLift directory"
+                    ) from error
+                _require(resolved == entry, "installed ShardLift directory traverses a symlink")
+                pending.append(entry)
+                continue
+            _require(
+                stat.S_ISREG(metadata.st_mode),
+                "installed ShardLift package contains a non-regular entry",
+            )
+            _require(
+                metadata.st_nlink == 1,
+                "installed ShardLift package file is multiply linked",
+            )
+            try:
+                resolved = entry.resolve(strict=True)
+            except OSError as error:
+                raise CanonicalEvidenceError(
+                    "cannot resolve an installed ShardLift package file"
+                ) from error
+            _require(resolved == entry, "installed ShardLift package file traverses a symlink")
+            relative = entry.relative_to(package_root).as_posix()
+            archive_name = f"shardlift/{relative}"
+            _require(not archive_name.endswith(".pyc"), "installed ShardLift bytecode is present")
+            _require(archive_name not in observed, "installed ShardLift package path is duplicated")
+            observed.add(archive_name)
+            total_bytes += metadata.st_size
+            _require(
+                total_bytes <= _MAX_SHARDLIFT_WHEEL_UNCOMPRESSED_BYTES,
+                "installed ShardLift package exceeds its byte budget",
+            )
+    _require(
+        observed == expected_names,
+        "installed ShardLift package inventory differs from the retained wheel",
+    )
+    return len(observed)
+
+
+def _verify_installed_wheel(wheel: Path, wheel_sha256: str) -> dict[str, Any]:
+    try:
+        distribution = importlib.metadata.distribution("shardlift")
+        raw_direct_url = distribution.read_text("direct_url.json")
+    except importlib.metadata.PackageNotFoundError as error:
+        raise CanonicalEvidenceError("installed ShardLift distribution is missing") from error
+    if type(raw_direct_url) is not str or not 0 < len(raw_direct_url.encode("utf-8")) <= 4_096:
+        raise CanonicalEvidenceError("installed ShardLift direct URL is missing or oversized")
+    try:
+        direct_url = json.loads(raw_direct_url)
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise CanonicalEvidenceError("installed ShardLift direct URL is invalid") from error
+    expected_archive = {
+        "hash": f"sha256={wheel_sha256}",
+        "hashes": {"sha256": wheel_sha256},
+    }
+    _require(
+        direct_url == {"archive_info": expected_archive, "url": wheel.as_uri()},
+        "installed ShardLift direct URL does not bind the retained wheel",
+    )
+
+    members = _wheel_members(wheel)
+    package_files = _verify_installed_package_inventory(
+        distribution,
+        {member.filename for member in members if member.filename.startswith("shardlift/")},
+    )
+    matched = 0
+    try:
+        with zipfile.ZipFile(wheel) as archive:
+            for member in members:
+                if member.filename.endswith(".dist-info/RECORD"):
+                    continue
+                installed_path = Path(str(distribution.locate_file(member.filename)))
+                installed_metadata = installed_path.stat(follow_symlinks=False)
+                _require(
+                    stat.S_ISREG(installed_metadata.st_mode),
+                    f"installed ShardLift wheel member is not regular: {member.filename}",
+                )
+                _require(
+                    installed_path.resolve(strict=True) == installed_path,
+                    f"installed ShardLift wheel member traverses a symlink: {member.filename}",
+                )
+                try:
+                    installed_payload = installed_path.read_bytes()
+                except OSError as error:
+                    raise CanonicalEvidenceError(
+                        f"cannot read installed ShardLift wheel member: {member.filename}"
+                    ) from error
+                _require(
+                    installed_payload == _read_wheel_member(archive, member),
+                    f"installed ShardLift member differs from retained wheel: {member.filename}",
+                )
+                matched += 1
+    except (OSError, zipfile.BadZipFile) as error:
+        raise CanonicalEvidenceError("cannot bind the installed ShardLift wheel") from error
+    return {
+        "direct_url_sha256": hashlib.sha256(raw_direct_url.encode()).hexdigest(),
+        "files": matched,
+        "package_files": package_files,
+    }
+
+
+def _verify_console_script() -> dict[str, Any]:
+    script = Path(sys.executable).parent / "shardlift"
+    try:
+        metadata = script.stat(follow_symlinks=False)
+        payload = script.read_bytes()
+        selected = shutil.which("shardlift")
+    except OSError as error:
+        raise CanonicalEvidenceError(
+            "cannot inspect the installed ShardLift console script"
+        ) from error
+    _require(stat.S_ISREG(metadata.st_mode), "ShardLift console script is not regular")
+    _require(metadata.st_uid == os.geteuid(), "ShardLift console script has the wrong owner")
+    _require(metadata.st_nlink == 1, "ShardLift console script is multiply linked")
+    _require(stat.S_IMODE(metadata.st_mode) == 0o700, "ShardLift console script is not mode 0700")
+    _require(
+        type(selected) is str
+        and Path(selected).resolve(strict=True) == script.resolve(strict=True),
+        "PATH does not select the installed ShardLift console script",
+    )
+    expected = (
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "from shardlift.cli import main\n"
+        "if __name__ == '__main__':\n"
+        "    sys.argv[0] = sys.argv[0].removesuffix('.exe')\n"
+        "    sys.exit(main())\n"
+    ).encode()
+    _require(
+        payload == expected, "ShardLift console script bytes differ from the pinned pip template"
+    )
+    return {
+        "bytes": len(payload),
+        "path": os.fspath(script),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+
+
+def _verify_shardlift_import_origins(repository: Path) -> dict[str, str]:
+    try:
+        purelib = Path(sysconfig.get_path("purelib")).resolve(strict=True)
+        distribution = importlib.metadata.distribution("shardlift")
+        installed_init = Path(str(distribution.locate_file("shardlift/__init__.py"))).resolve(
+            strict=True
+        )
+    except (OSError, TypeError, importlib.metadata.PackageNotFoundError) as error:
+        raise CanonicalEvidenceError("cannot resolve the runtime site-packages root") from error
+    package_root = installed_init.parent
+    _require(package_root.is_relative_to(purelib), "installed ShardLift root escaped site-packages")
+    origins: dict[str, str] = {}
+    for name in sorted(sys.modules):
+        if name != "shardlift" and not name.startswith("shardlift."):
+            continue
+        module = sys.modules[name]
+        raw_origin = getattr(module, "__file__", None)
+        if type(raw_origin) is not str:
+            raise CanonicalEvidenceError(f"ShardLift module has no exact file origin: {name}")
+        try:
+            origin = Path(raw_origin).resolve(strict=True)
+        except OSError as error:
+            raise CanonicalEvidenceError(
+                f"cannot resolve ShardLift module origin: {name}"
+            ) from error
+        _require(origin.is_relative_to(purelib), f"ShardLift module escaped site-packages: {name}")
+        if name == "shardlift":
+            _require(
+                origin == installed_init, "imported ShardLift root differs from its distribution"
+            )
+        else:
+            _require(
+                origin.is_relative_to(package_root),
+                f"ShardLift submodule escaped the installed package root: {name}",
+            )
+        _require(
+            not origin.is_relative_to(repository),
+            f"ShardLift module leaked from the source checkout: {name}",
+        )
+        origins[name] = os.fspath(origin)
+    _require("shardlift" in origins, "the installed ShardLift package was not imported")
+    return origins
 
 
 def _normalized_distribution_name(name: str) -> str:
@@ -494,6 +1207,33 @@ def _recover_expected_head(
     }
 
 
+def _expected_invocation_sha256(
+    *,
+    run_directory: Path,
+    cache_directory: Path,
+    barrier: str,
+    repository: Path,
+    revision: str,
+) -> str:
+    from shardlift.demo_audit_builder import invocation_argv_sha256
+
+    expected_argv = (
+        "shardlift",
+        "killer-demo",
+        "--run-directory",
+        os.fspath(run_directory),
+        "--cache-directory",
+        os.fspath(cache_directory),
+        "--barrier",
+        barrier,
+        "--repository",
+        os.fspath(repository),
+        "--expected-revision",
+        revision,
+    )
+    return invocation_argv_sha256(expected_argv)
+
+
 def _verify_bundle_impl(
     run_directory: Path,
     *,
@@ -504,6 +1244,7 @@ def _verify_bundle_impl(
     actual_python: str,
     actual_torch: str,
     cache_directory: Path,
+    repository: Path,
 ) -> dict[str, Any]:
     from shardlift.audit import (
         AUDIT_CONTRACT_SHA256,
@@ -536,6 +1277,18 @@ def _verify_bundle_impl(
     _require(
         body.invocation.model_seed == DEMO_MODEL_SEED == workload.model_seed,
         "audit model seed differs from the trusted frozen model seed",
+    )
+
+    _require(
+        body.invocation.argv_sha256
+        == _expected_invocation_sha256(
+            run_directory=run_directory,
+            cache_directory=cache_directory,
+            barrier=barrier,
+            repository=repository,
+            revision=revision,
+        ),
+        "audit invocation does not bind the installed-wheel source checkout contract",
     )
     _require(body.fault.event.barrier.value == barrier, "audit records the wrong crash barrier")
     _require(
@@ -688,6 +1441,7 @@ def _verify_bundle(
     actual_python: str,
     actual_torch: str,
     cache_directory: Path,
+    repository: Path,
 ) -> dict[str, Any]:
     try:
         return _verify_bundle_impl(
@@ -699,6 +1453,7 @@ def _verify_bundle(
             actual_python=actual_python,
             actual_torch=actual_torch,
             cache_directory=cache_directory,
+            repository=repository,
         )
     except CanonicalEvidenceError:
         raise
@@ -747,24 +1502,43 @@ def _verify_cli_output(
 
 
 def _git_revision(repository: Path) -> str:
-    raw = _command(["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=repository)
+    raw_root = _git_command(["rev-parse", "--show-toplevel"], repository=repository)
     try:
-        revision = raw.decode("ascii", errors="strict").strip()
+        root_text = raw_root.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as error:
+        raise CanonicalEvidenceError("Git checkout root is not UTF-8") from error
+    _require(
+        root_text.endswith("\n") and "\n" not in root_text[:-1],
+        "Git checkout root output is not canonical",
+    )
+    try:
+        checkout_root = Path(root_text[:-1]).resolve(strict=True)
+    except OSError as error:
+        raise CanonicalEvidenceError("cannot resolve the Git checkout root") from error
+    _require(checkout_root == repository, "repository path is not the Git checkout root")
+
+    raw = _git_command(["rev-parse", "--verify", "HEAD^{commit}"], repository=repository)
+    try:
+        revision_text = raw.decode("ascii", errors="strict")
     except UnicodeDecodeError as error:
         raise CanonicalEvidenceError("Git revision is not ASCII") from error
+    _require(
+        len(revision_text) == 41 and revision_text.endswith("\n"),
+        "Git revision output is not canonical",
+    )
+    revision = revision_text[:-1]
     _require(len(revision) == 40 and revision.isascii(), "Git revision is not a full object ID")
     _require(
         all(character in "0123456789abcdef" for character in revision), "Git revision is invalid"
     )
-    status = _command(
+    status = _git_command(
         [
-            "git",
             "status",
             "--porcelain=v1",
             "--untracked-files=normal",
             "--ignore-submodules=none",
         ],
-        cwd=repository,
+        repository=repository,
     )
     _require(not status, "canonical evidence checkout is dirty")
     return revision
@@ -777,11 +1551,19 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--file-fsync-run", required=True)
     parser.add_argument("--rename-run", required=True)
     parser.add_argument("--runtime-wheel-directory", required=True)
+    parser.add_argument("--shardlift-distribution-directory", required=True)
     parser.add_argument("--expected-revision", required=True)
     return parser.parse_args()
 
 
 def main() -> int:
+    _require(sys.dont_write_bytecode is True, "canonical verifier requires bytecode suppression")
+    _require(sys.flags.safe_path == 1, "canonical verifier requires safe-path mode")
+    _require(sys.flags.no_user_site == 1, "canonical verifier requires user-site isolation")
+    _require(
+        "PYTHONHOME" not in os.environ and "PYTHONPATH" not in os.environ,
+        "canonical verifier inherited Python path routing",
+    )
     arguments = _arguments()
     repository = _absolute_existing_path(arguments.repository, directory=True)
     evidence_root = _absolute_existing_path(arguments.evidence_root, directory=True)
@@ -791,12 +1573,22 @@ def main() -> int:
         arguments.runtime_wheel_directory,
         directory=True,
     )
+    shardlift_distribution_directory = _absolute_existing_path(
+        arguments.shardlift_distribution_directory,
+        directory=True,
+    )
     cache_directory = _absolute_existing_path(
         os.fspath(evidence_root / "cache"),
         directory=True,
     )
     _require(file_fsync_run != rename_run, "the two barriers must use distinct run directories")
-    for path in (file_fsync_run, rename_run, runtime_wheel_directory, cache_directory):
+    for path in (
+        file_fsync_run,
+        rename_run,
+        runtime_wheel_directory,
+        shardlift_distribution_directory,
+        cache_directory,
+    ):
         _require(path.is_relative_to(evidence_root), "canonical evidence escaped its retained root")
 
     _require(sys.implementation.name == "cpython", "canonical evidence requires CPython")
@@ -806,15 +1598,26 @@ def main() -> int:
     )
     _require(platform.system() == "Linux", "canonical evidence requires Linux")
     _require(platform.machine() == "x86_64", "canonical evidence requires x86_64")
+    revision = _git_revision(repository)
+    expected_revision = arguments.expected_revision
+    _require(
+        revision == expected_revision, "checked-out revision differs from the workflow revision"
+    )
     for path in (
         evidence_root,
         file_fsync_run,
         rename_run,
         runtime_wheel_directory,
+        shardlift_distribution_directory,
         cache_directory,
     ):
         _filesystem_type(path)
     runtime_wheels = _verify_runtime_wheelhouse(runtime_wheel_directory)
+    shardlift_distribution = _verify_shardlift_distributions(
+        shardlift_distribution_directory,
+        repository,
+        revision,
+    )
     installed_distributions = _verify_runtime_distributions()
     package_provenance = _verify_freeze_provenance(
         evidence_root / "provenance" / "python-packages.txt"
@@ -831,11 +1634,6 @@ def main() -> int:
     )
     _require(torch.cuda.is_available() is False, "canonical evidence must use the CPU runtime")
 
-    revision = _git_revision(repository)
-    expected_revision = arguments.expected_revision
-    _require(
-        revision == expected_revision, "checked-out revision differs from the workflow revision"
-    )
     retained_locks = {
         "complete": _verify_retained_lock(
             evidence_root / "provenance" / "canonical-cp314-x86_64.lock",
@@ -856,6 +1654,7 @@ def main() -> int:
             actual_python=actual_python,
             actual_torch=actual_torch,
             cache_directory=cache_directory,
+            repository=repository,
         ),
         _verify_bundle(
             rename_run,
@@ -866,6 +1665,7 @@ def main() -> int:
             actual_python=actual_python,
             actual_torch=actual_torch,
             cache_directory=cache_directory,
+            repository=repository,
         ),
     )
     _require(
@@ -885,6 +1685,7 @@ def main() -> int:
             bundle=bundles[1],
         ),
     )
+    shardlift_import_origins = _verify_shardlift_import_origins(repository)
 
     record = {
         "bundles": [
@@ -912,6 +1713,8 @@ def main() -> int:
             "distributions": installed_distributions,
             "locks": retained_locks,
             "package_provenance": package_provenance,
+            "shardlift": shardlift_distribution,
+            "shardlift_import_origins": shardlift_import_origins,
             "wheels": runtime_wheels,
         },
     }

@@ -1797,10 +1797,21 @@ def test_git_ignore_provenance_wraps_resolution_and_subprocess_failures(
         )
 
 
-def test_ignored_run_namespace_inside_repository_is_accepted() -> None:
+def test_ignored_run_namespace_inside_repository_is_accepted(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    ignored_parent = repository / ".shardlift"
+    ignored_parent.mkdir(parents=True)
+    (repository / ".gitignore").write_text("/.shardlift/\n", encoding="utf-8")
+    subprocess.run(
+        ("git", "init", "--quiet"),
+        cwd=repository,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     orchestrator._require_ignored_if_inside_repository(
-        _REPOSITORY_ROOT,
-        _REPOSITORY_ROOT / ".shardlift" / "future-demo",
+        repository,
+        ignored_parent / "future-demo",
         fresh_leaf=True,
         label="run directory",
     )

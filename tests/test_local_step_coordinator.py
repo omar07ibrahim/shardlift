@@ -574,6 +574,7 @@ def test_bind_configs_accept_reversed_roster_and_run_hooks(
     coordinator.shutdown(channels, step=result.global_step)
     evidence = coordinator.close()
     assert evidence.roster_authenticated
+    assert evidence.acceptance_complete
     assert evidence.cleanup_complete
     assert tuple(worker.rank for worker in evidence.workers) == (0, 1, 2)
     assert tuple(worker.peer_pid for worker in evidence.workers) == tuple(
@@ -1190,8 +1191,10 @@ def test_evidence_is_deep_stable_and_live_getter_failures_never_escape(
     assert coordinator.evidence() == final
     exported_envelope = final.workers[0].hello_envelope
     assert exported_envelope is not None
+    object.__setattr__(final, "acceptance_complete", False)
     object.__setattr__(exported_envelope, "run_id", "f" * 64)
     stable = coordinator.evidence()
+    assert stable.acceptance_complete
     assert stable.workers[0].hello_envelope is not None
     assert stable.workers[0].hello_envelope.run_id == RUN_ID
     assert tuple(cast(_FakeChannel, channel).rank for channel in channels) == (0, 1, 2)
@@ -1440,6 +1443,7 @@ def test_wrong_hello_sends_zero_welcomes_and_does_not_authenticate_roster(
     evidence = coordinator.evidence()
     assert not any(event.endswith(":WELCOME") for event in environment.events)
     assert not evidence.roster_authenticated
+    assert not evidence.acceptance_complete
     assert evidence.cleanup_complete
 
 
@@ -1484,6 +1488,7 @@ def test_recovery_ack_failure_retains_authenticated_roster_evidence(
         coordinator.accept_roster({rank: peers[rank] for rank in range(WORLD_SIZE)})
     evidence = coordinator.evidence()
     assert evidence.roster_authenticated
+    assert not evidence.acceptance_complete
     assert evidence.cleanup_complete
     assert tuple(worker.peer_pid for worker in evidence.workers) == tuple(
         peer.pid for peer in peers
@@ -1511,6 +1516,7 @@ def test_corrupt_recovery_assignment_sends_zero_restore_begin_frames(
     assert not any(event.endswith(":RESTORE_BEGIN") for event in environment.events)
     evidence = coordinator.evidence()
     assert evidence.roster_authenticated
+    assert not evidence.acceptance_complete
     assert evidence.cleanup_complete
 
 

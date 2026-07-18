@@ -151,6 +151,7 @@ class LocalStepCoordinatorEvidence:
     inflight_transport_present: bool
     inflight_transport_closed: bool | None
     roster_authenticated: bool
+    acceptance_complete: bool
     workers: tuple[CoordinatorWorkerEvidence, ...]
     cleanup_errors: tuple[str, ...]
     cleanup_errors_truncated: bool
@@ -789,6 +790,7 @@ def _copy_coordinator_evidence(
         inflight_transport_present=value.inflight_transport_present,
         inflight_transport_closed=value.inflight_transport_closed,
         roster_authenticated=value.roster_authenticated,
+        acceptance_complete=value.acceptance_complete,
         workers=tuple(_copy_worker_evidence(worker) for worker in value.workers),
         cleanup_errors=tuple(value.cleanup_errors),
         cleanup_errors_truncated=value.cleanup_errors_truncated,
@@ -805,6 +807,7 @@ class LocalStepCoordinator:
     """
 
     __slots__ = (
+        "_acceptance_complete",
         "_advertisement",
         "_channels",
         "_checkpoint_expectations",
@@ -939,6 +942,7 @@ class LocalStepCoordinator:
         self._listener_closed = False
         self._listener_path_cleanup_complete = False
         self._roster_authenticated = False
+        self._acceptance_complete = False
         self._step_started = False
         self._step_committed = False
         self._shutdown_started = False
@@ -1686,6 +1690,7 @@ class LocalStepCoordinator:
                 self._send_welcome(channel, rank=rank)
             if self._restore_required:
                 self._restore_all(channels)
+            self._acceptance_complete = True
             return channels
         except BaseException:
             self.close()
@@ -1882,6 +1887,7 @@ class LocalStepCoordinator:
             inflight_transport_present=self._inflight_transport_present,
             inflight_transport_closed=self._inflight_transport_closed,
             roster_authenticated=self._roster_authenticated,
+            acceptance_complete=self._acceptance_complete,
             workers=workers,
             cleanup_errors=tuple(self._cleanup_errors),
             cleanup_errors_truncated=self._cleanup_errors_truncated,

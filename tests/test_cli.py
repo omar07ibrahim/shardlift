@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import argparse
+import json
+import os
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 import shardlift.cli as cli
+import shardlift.demo_orchestrator as demo_orchestrator
 from shardlift.cli import build_parser, main
 
 
@@ -41,6 +48,23 @@ def test_killer_demo_parser_exposes_only_the_two_frozen_barriers() -> None:
     assert arguments.command == "killer-demo"
     assert arguments.barrier == "commit-after-rename"
     assert arguments.timeout_seconds == 60.0
+
+
+def test_argument_converters_fail_closed_and_return_exact_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(argparse.ArgumentTypeError, match="non-empty"):
+        cli._absolute_path_argument("")
+    with pytest.raises(argparse.ArgumentTypeError, match="must be a number"):
+        cli._timeout_argument("not-a-number")
+    assert cli._timeout_argument("0.5") == 0.5
+
+    def reject_encoding(_value: object) -> bytes:
+        raise UnicodeEncodeError("utf-8", "x", 0, 1, "synthetic")
+
+    monkeypatch.setattr(os, "fsencode", reject_encoding)
+    with pytest.raises(argparse.ArgumentTypeError, match="filesystem-encodable"):
+        cli._absolute_path_argument("/tmp/run")
 
 
 @pytest.mark.parametrize(
@@ -97,6 +121,81 @@ def test_killer_demo_dispatch_preserves_the_exact_invocation_vector(
 
     assert main(argv) == 0
     assert observed == [argv]
+
+
+def test_killer_demo_internal_dispatch_emits_one_canonical_success_record(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    observed: list[tuple[Path, tuple[str, ...]]] = []
+    final = SimpleNamespace(commit_sha256="b" * 64, global_step=3)
+    bundle = SimpleNamespace(
+        audit=SimpleNamespace(
+            body_sha256="a" * 64,
+            body=SimpleNamespace(
+                checkpoints=SimpleNamespace(final=final),
+            ),
+        ),
+    )
+
+    def run(config: Any, *, invocation_argv: tuple[str, ...]) -> Any:
+        observed.append((config.run_directory, invocation_argv))
+        return bundle
+
+    monkeypatch.setattr(demo_orchestrator, "run_killer_demo", run)
+    argv = (
+        "killer-demo",
+        "--run-directory",
+        "/tmp/run",
+        "--cache-directory",
+        "/tmp/cache",
+        "--barrier",
+        "commit-after-rename",
+    )
+    arguments = build_parser().parse_args(argv)
+
+    assert cli._run_killer_demo(arguments, argv) == 0
+    assert observed == [(Path("/tmp/run"), ("shardlift", *argv))]
+    assert json.loads(capsys.readouterr().out) == {
+        "audit_body_sha256": "a" * 64,
+        "audit_path": "/tmp/run/audit.json",
+        "barrier": "commit-after-rename",
+        "final_commit_sha256": "b" * 64,
+        "final_global_step": 3,
+        "run_directory": "/tmp/run",
+        "status": "ok",
+    }
+
+
+def test_killer_demo_internal_dispatch_rejects_incomplete_namespace() -> None:
+    with pytest.raises(RuntimeError, match="arguments are incomplete"):
+        cli._run_killer_demo(argparse.Namespace(), ())
+
+
+def test_keyboard_interrupt_has_a_distinct_exit_status(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def interrupt(_arguments: object, _argv: tuple[str, ...]) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_run_killer_demo", interrupt)
+    result = main(
+        (
+            "killer-demo",
+            "--run-directory",
+            "/tmp/run",
+            "--cache-directory",
+            "/tmp/cache",
+            "--barrier",
+            "commit-after-rename",
+        )
+    )
+
+    captured = capsys.readouterr()
+    assert result == 130
+    assert captured.out == ""
+    assert captured.err == ("shardlift: killer-demo interrupted; partial run directory retained\n")
 
 
 def test_runtime_failure_is_bounded_sanitized_and_keeps_stdout_empty(

@@ -36,6 +36,8 @@ from shardlift.checkpoint_plans import (
     snapshot_object_state,
 )
 from shardlift.checkpoint_schema import (
+    MAX_SCHEMA_INTEGER,
+    DataCursorRecord,
     ManifestObjectState,
     TensorObject,
     commit_sha256,
@@ -555,3 +557,262 @@ def test_publication_plan_contains_only_exact_tensor_objects() -> None:
     assert type(publication.plan.objects) is tuple
     assert all(type(item) is TensorObject for item in publication.plan.objects)
     assert len(publication.plan.objects) == len(publication.plan.manifest.chunks) * 3
+
+
+def test_prepared_publication_rejects_subclasses_and_inexact_members() -> None:
+    expectations = make_expectations()
+    publication = prepare_snapshot_publication(_state(_genesis(expectations)), expectations)
+
+    class PublicationSubclass(PreparedCheckpointPublication):
+        pass
+
+    with pytest.raises(CheckpointPlanError, match="exact PreparedCheckpointPublication"):
+        PublicationSubclass(
+            plan=publication.plan,
+            expected_parent=publication.expected_parent,
+        )
+
+    invalid_plan = object.__new__(PreparedCheckpointPublication)
+    object.__setattr__(invalid_plan, "plan", object())
+    object.__setattr__(invalid_plan, "expected_parent", publication.expected_parent)
+    with pytest.raises(CheckpointPlanError, match="plan has an invalid type"):
+        PreparedCheckpointPublication.__post_init__(invalid_plan)
+
+    invalid_parent = object.__new__(PreparedCheckpointPublication)
+    object.__setattr__(invalid_parent, "plan", publication.plan)
+    object.__setattr__(invalid_parent, "expected_parent", object())
+    with pytest.raises(CheckpointPlanError, match="parent fence has an invalid type"):
+        PreparedCheckpointPublication.__post_init__(invalid_parent)
+
+
+def test_internal_state_copy_normalizes_corrupted_exact_values() -> None:
+    expectations = make_expectations()
+    state = _state(_genesis(expectations))
+    chunk_count = len(state.object_state.model_chunks)
+
+    with pytest.raises(CheckpointPlanError, match="exact ManifestObjectState"):
+        checkpoint_plans._copy_object_state(
+            cast(ManifestObjectState, object()),
+            expected_chunk_count=chunk_count,
+        )
+    malformed_objects = copy(state.object_state)
+    object.__setattr__(
+        malformed_objects,
+        "model_chunks",
+        (*malformed_objects.model_chunks[:-1], object()),
+    )
+    with pytest.raises(CheckpointPlanError, match="independently snapshotted"):
+        checkpoint_plans._copy_object_state(
+            malformed_objects,
+            expected_chunk_count=chunk_count,
+        )
+
+    with pytest.raises(CheckpointPlanError, match="exact ManifestRoots"):
+        checkpoint_plans._copy_roots(cast(Any, object()))
+    malformed_roots = copy(state.roots)
+    object.__setattr__(malformed_roots, "model_state_sha256", object())
+    with pytest.raises(CheckpointPlanError, match="independently snapshotted"):
+        checkpoint_plans._copy_roots(malformed_roots)
+
+    malformed_state = copy(state)
+    malformed_cursor = copy(state.next_cursor)
+    object.__setattr__(malformed_cursor, "epoch", object())
+    object.__setattr__(malformed_state, "next_cursor", malformed_cursor)
+    with pytest.raises(CheckpointPlanError, match="independently snapshotted"):
+        checkpoint_plans._copy_state(
+            malformed_state,
+            expected_chunk_count=chunk_count,
+        )
+
+
+def test_internal_validation_guards_registry_cursor_and_expectation_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expectations = make_expectations()
+    state = _state(_genesis(expectations))
+    malformed_expectations = copy(expectations)
+    object.__setattr__(malformed_expectations, "model_spec", object())
+
+    with pytest.raises(CheckpointPlanError, match="registry could not be rebuilt"):
+        checkpoint_plans._validate_state(
+            state,
+            malformed_expectations,
+        )
+    with pytest.raises(CheckpointPlanError, match="expectations could not"):
+        checkpoint_plans._snapshot_expectations(cast(Any, object()))
+
+    batches_per_epoch = expectations.ledger.batches_per_epoch
+    overflowing_cursor = LedgerCursor(
+        epoch=MAX_SCHEMA_INTEGER // batches_per_epoch + 1,
+        batch=0,
+    )
+    overflowing_state = replace(state, next_cursor=overflowing_cursor)
+    canonical_cursor_record = _genesis(expectations).manifest.data_cursor
+    monkeypatch.setattr(
+        DataCursorRecord,
+        "from_ledger",
+        classmethod(lambda _cls, _ledger, _cursor: canonical_cursor_record),
+    )
+    with pytest.raises(CheckpointPlanError, match="signed 63-bit arithmetic"):
+        checkpoint_plans._validate_state(overflowing_state, expectations)
+
+
+def test_parent_snapshot_rechecks_local_chunk_and_digest_proofs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expectations = make_expectations()
+    genesis = _genesis(expectations)
+    head = _head(expectations, genesis)
+
+    with pytest.raises(CheckpointPlanError, match="exact VerifiedCheckpointHead"):
+        checkpoint_plans._snapshot_parent(
+            cast(VerifiedCheckpointHead, object()),
+            expectations,
+        )
+
+    real_objects_and_chunks = checkpoint_plans._objects_and_chunks
+
+    def missing_chunks(
+        *args: Any, **kwargs: Any
+    ) -> tuple[tuple[TensorObject, ...], tuple[Any, ...]]:
+        objects, _ = real_objects_and_chunks(*args, **kwargs)
+        return objects, ()
+
+    monkeypatch.setattr(checkpoint_plans, "_objects_and_chunks", missing_chunks)
+    with pytest.raises(CheckpointPlanError, match="object references changed"):
+        checkpoint_plans._snapshot_parent(head, expectations)
+    monkeypatch.setattr(checkpoint_plans, "_objects_and_chunks", real_objects_and_chunks)
+
+    monkeypatch.setattr(checkpoint_plans, "commit_sha256", lambda _value: "f" * 64)
+    with pytest.raises(CheckpointPlanError, match="commit digest changed"):
+        checkpoint_plans._snapshot_parent(head, expectations)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(checkpoint_plans, "manifest_sha256", lambda _value: "f" * 64)
+    with pytest.raises(CheckpointPlanError, match="manifest digest changed"):
+        checkpoint_plans._snapshot_parent(head, expectations)
+    monkeypatch.undo()
+
+    def invalid_head(*_args: Any, **_kwargs: Any) -> VerifiedCheckpointHead:
+        raise TypeError("corrupted proof")
+
+    monkeypatch.setattr(checkpoint_plans, "validate_verified_checkpoint_head", invalid_head)
+    with pytest.raises(CheckpointPlanError, match="proof is no longer valid"):
+        checkpoint_plans._snapshot_parent(head, expectations)
+
+
+def test_generation_and_derived_publication_failures_are_normalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expectations = make_expectations()
+    state = _state(_genesis(expectations))
+
+    with pytest.raises(CheckpointPlanError, match="signed 63-bit range"):
+        checkpoint_plans._next_generation(MAX_SCHEMA_INTEGER)
+
+    class ChangedVerification:
+        object_state = object()
+
+    monkeypatch.setattr(
+        checkpoint_plans,
+        "verify_manifest",
+        lambda *_args, **_kwargs: ChangedVerification(),
+    )
+    with pytest.raises(CheckpointPlanError, match="changed committed state bytes"):
+        checkpoint_plans._build_publication(
+            state,
+            expectations,
+            generation=0,
+            parent=None,
+            operation="snapshot",
+            target_world_size=state.world_size,
+        )
+    monkeypatch.undo()
+
+    def invalid_publication(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("invalid derived manifest")
+
+    monkeypatch.setattr(checkpoint_plans, "verify_manifest", invalid_publication)
+    with pytest.raises(CheckpointPlanError, match="derived checkpoint publication is invalid"):
+        checkpoint_plans._build_publication(
+            state,
+            expectations,
+            generation=0,
+            parent=None,
+            operation="snapshot",
+            target_world_size=state.world_size,
+        )
+
+
+def test_training_normalizes_ledger_successor_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expectations = make_expectations()
+    genesis = _genesis(expectations)
+    child = _child(expectations, genesis)
+    head = _head(expectations, genesis)
+    state = _state(child, source_root=genesis.manifest.roots.logical_state_sha256)
+    ledger_type = type(expectations.ledger)
+
+    def failed_successor(_self: object, _cursor: LedgerCursor) -> LedgerCursor:
+        raise ValueError("cannot advance")
+
+    monkeypatch.setattr(ledger_type, "next_cursor", failed_successor)
+    with pytest.raises(CheckpointPlanError, match="cursor cannot advance"):
+        prepare_training_publication(state, head, expectations)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(
+        ledger_type,
+        "next_cursor",
+        lambda _self, _cursor: genesis.manifest.data_cursor.cursor,
+    )
+    with pytest.raises(CheckpointPlanError, match="exact successor"):
+        prepare_training_publication(state, head, expectations)
+
+
+def test_offline_reshard_normalizes_partition_and_rewrite_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expectations = make_expectations()
+    genesis = _genesis(expectations)
+    head = _head(expectations, genesis)
+
+    def invalid_partition(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("no partition")
+
+    monkeypatch.setattr(checkpoint_plans, "balanced_ownership", invalid_partition)
+    with pytest.raises(CheckpointPlanError, match="no canonical ownership partition"):
+        prepare_offline_reshard_publication(head, expectations, target_world_size=3)
+    monkeypatch.undo()
+
+    real_build = checkpoint_plans._build_publication
+    collision = genesis.manifest.chunks[0].parameter_object_sha256
+
+    def build_then_collide(*args: Any, **kwargs: Any) -> PreparedCheckpointPublication:
+        publication = real_build(*args, **kwargs)
+        monkeypatch.setattr(checkpoint_plans, "object_sha256", lambda _value: collision)
+        return publication
+
+    monkeypatch.setattr(checkpoint_plans, "_build_publication", build_then_collide)
+    with pytest.raises(CheckpointPlanError, match="did not rewrite every"):
+        prepare_offline_reshard_publication(head, expectations, target_world_size=3)
+
+
+def test_runtime_object_sequences_reject_a_length_race() -> None:
+    expectations = make_expectations()
+    original = _state(_genesis(expectations)).object_state
+
+    class ShrinkingList(list[ChunkPayload]):
+        calls = 0
+
+        def __len__(self) -> int:
+            self.calls += 1
+            length = super().__len__()
+            return length if self.calls == 1 else length - 1
+
+    with pytest.raises(CheckpointPlanError, match="changed while being snapshotted"):
+        snapshot_object_state(
+            model_chunks=ShrinkingList(original.model_chunks),
+            optimizer_states=original.optimizer_states,
+        )

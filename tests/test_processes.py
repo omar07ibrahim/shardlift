@@ -212,6 +212,10 @@ def test_exact_supervision_callbacks_are_required_as_one_callable_pair() -> None
     workers = WorkerProcessSet(spawn_observer=observer, signal_sender=sender)
     assert workers.close() == ()
 
+    ordinary_workers = WorkerProcessSet()
+    assert ordinary_workers.observed_identities == ()
+    assert ordinary_workers.close() == ()
+
 
 def test_launch_uses_isolated_standard_streams_and_closes_unlisted_descriptors() -> None:
     read_fd, write_fd = os.pipe()
@@ -336,6 +340,7 @@ os.write(2, b'x' * int(sys.argv[3]))
 @pytest.mark.parametrize(
     ("pass_fds", "message"),
     [
+        ("3", "sequence of integers"),
         ((True,), r"pass_fds\[0\].*integer"),
         ((0,), r"pass_fds\[0\].*\[3"),
         ((1,), r"pass_fds\[0\].*\[3"),
@@ -1948,3 +1953,638 @@ def test_context_manager_reaps_normally_exited_child_and_closes_set() -> None:
     assert workers.closed
     assert workers.statuses[0].returncode == 0
     _assert_reaped(launched.pid)
+
+
+def test_stderr_drain_setup_cleans_partial_control_pipe_even_when_close_faults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    initial_fds = _open_fd_count()
+    data_read_fd, data_write_fd = os.pipe()
+    data_pipe = cast(IO[bytes], os.fdopen(data_read_fd, "rb", buffering=0))
+
+    def fail_pipe() -> NoReturn:
+        raise OSError("injected control-pipe creation failure")
+
+    monkeypatch.setattr(os, "pipe", fail_pipe)
+    with pytest.raises(OSError, match="control-pipe creation"):
+        processes_module._BoundedStderrDrain(data_pipe, limit=32, thread_name="unused")
+    assert data_pipe.closed
+    os.close(data_write_fd)
+    assert _open_fd_count() == initial_fds
+
+    monkeypatch.undo()
+    data_read_fd, data_write_fd = os.pipe()
+    data_pipe = cast(IO[bytes], os.fdopen(data_read_fd, "rb", buffering=0))
+    real_pipe = os.pipe
+    real_set_blocking = os.set_blocking
+    real_close = os.close
+    control_fds: list[int] = []
+
+    def tracked_pipe() -> tuple[int, int]:
+        descriptors = real_pipe()
+        control_fds.extend(descriptors)
+        return descriptors
+
+    def fail_second_control_setup(descriptor: int, blocking: bool) -> None:
+        if len(control_fds) == 2 and descriptor == control_fds[1]:
+            raise RuntimeError("injected control setup failure")
+        real_set_blocking(descriptor, blocking)
+
+    def close_then_report_error(descriptor: int) -> None:
+        real_close(descriptor)
+        if control_fds and descriptor == control_fds[0]:
+            raise OSError("injected cleanup close failure")
+
+    monkeypatch.setattr(os, "pipe", tracked_pipe)
+    monkeypatch.setattr(os, "set_blocking", fail_second_control_setup)
+    monkeypatch.setattr(os, "close", close_then_report_error)
+    with pytest.raises(RuntimeError, match="control setup failure"):
+        processes_module._BoundedStderrDrain(data_pipe, limit=32, thread_name="unused")
+    assert data_pipe.closed
+    os.close(data_write_fd)
+    assert _open_fd_count() == initial_fds
+
+
+def test_stderr_drain_eof_error_and_preexisting_close_error_branches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Pipe:
+        def __init__(self, *, close_failure: bool = False) -> None:
+            self.close_failure = close_failure
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            if self.close_failure:
+                raise OSError("injected data-pipe close failure")
+
+    drain = object.__new__(processes_module._BoundedStderrDrain)
+    pipe = Pipe()
+    cast(Any, drain)._data_fd = 101
+    cast(Any, drain)._stop_read_fd = 102
+    cast(Any, drain)._pipe = pipe
+    cast(Any, drain)._lock = threading.Lock()
+    cast(Any, drain)._error = None
+    cast(Any, drain)._complete = False
+    cast(Any, drain)._cut_short = False
+    monkeypatch.setattr(select, "select", lambda *args: ([102], [], []))
+    monkeypatch.setattr(os, "read", lambda descriptor, size: b"\0")
+    monkeypatch.setattr(os, "close", lambda descriptor: None)
+    monkeypatch.setattr(
+        processes_module._BoundedStderrDrain,
+        "_drain_available",
+        lambda self: True,
+    )
+
+    drain._run()
+
+    assert drain.complete
+    assert not cast(Any, drain)._cut_short
+    assert pipe.close_calls == 1
+
+    failing_drain = object.__new__(processes_module._BoundedStderrDrain)
+    failing_pipe = Pipe(close_failure=True)
+    cast(Any, failing_drain)._data_fd = 201
+    cast(Any, failing_drain)._stop_read_fd = 202
+    cast(Any, failing_drain)._pipe = failing_pipe
+    cast(Any, failing_drain)._lock = threading.Lock()
+    cast(Any, failing_drain)._error = None
+    cast(Any, failing_drain)._complete = False
+    cast(Any, failing_drain)._cut_short = False
+
+    def fail_select(*args: object) -> NoReturn:
+        del args
+        raise OSError("injected select failure")
+
+    monkeypatch.setattr(select, "select", fail_select)
+    failing_drain._run()
+    assert cast(Any, failing_drain)._error == "OSError"
+    assert failing_drain.complete
+
+    class StoppedThread:
+        @staticmethod
+        def is_alive() -> bool:
+            return False
+
+    closing_drain = object.__new__(processes_module._BoundedStderrDrain)
+    cast(Any, closing_drain)._thread = StoppedThread()
+    cast(Any, closing_drain)._lock = threading.Lock()
+    cast(Any, closing_drain)._stop_write_fd = 303
+    cast(Any, closing_drain)._error = "ValueError"
+
+    def fail_control_close(descriptor: int) -> NoReturn:
+        assert descriptor == 303
+        raise OSError("injected control close failure")
+
+    monkeypatch.setattr(os, "close", fail_control_close)
+    assert closing_drain.close()
+    assert cast(Any, closing_drain)._error == "ValueError"
+    assert cast(Any, closing_drain)._stop_write_fd == -1
+
+
+def test_worker_and_pending_signal_cleanup_branches_are_exact() -> None:
+    spec = WorkerSpec(4, (sys.executable,))
+
+    class Process:
+        def __init__(self, *, returncode: int | None = None, stderr: object = None) -> None:
+            self.pid = 24_004
+            self.returncode = returncode
+            self.stderr = stderr
+            self.poll_calls = 0
+            self.terminate_calls = 0
+            self.kill_calls = 0
+            self.lookup_on_terminate = False
+            self.lookup_on_kill = False
+
+        def poll(self) -> int | None:
+            self.poll_calls += 1
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            self.returncode = 0
+            return 0
+
+        def terminate(self) -> None:
+            self.terminate_calls += 1
+            if self.lookup_on_terminate:
+                self.returncode = 0
+                raise ProcessLookupError
+            self.returncode = -signal.SIGTERM
+
+        def kill(self) -> None:
+            self.kill_calls += 1
+            if self.lookup_on_kill:
+                self.returncode = 0
+                raise ProcessLookupError
+            self.returncode = -signal.SIGKILL
+
+    empty_pending = processes_module._PendingDirectChild(spec, exact_mode=False)
+    with pytest.raises(processes_module.WorkerProcessError, match="no spawned process"):
+        _ = empty_pending.pid
+
+    finished = Process(returncode=0, stderr=None)
+    pending = processes_module._PendingDirectChild(spec, exact_mode=False)
+    pending.attach_process(cast(Any, finished))
+    pending.prepare_cleanup()
+    object.__setattr__(pending, "_stderr_resource_error", "prior drain failure")
+    status = pending.status()
+    assert status.stderr_drain_error == "prior drain failure"
+    assert pending.cleanup_complete and pending.process_reaped
+
+    timed_out = Process(returncode=None, stderr=object())
+    pending_timeout = processes_module._PendingDirectChild(spec, exact_mode=False)
+    pending_timeout.attach_process(cast(Any, timed_out))
+    with pytest.raises(WorkerTimeoutError, match="stderr cleanup timed out"):
+        pending_timeout.wait_until(time.monotonic() + 1.0)
+
+    exact = processes_module._PendingDirectChild(spec, exact_mode=True)
+    exact.attach_process(cast(Any, Process()))
+    with pytest.raises(processes_module.WorkerProcessError, match="raw terminate"):
+        exact.terminate_if_running()
+    with pytest.raises(processes_module.WorkerProcessError, match="raw kill"):
+        exact.kill_if_running()
+
+    stopped = Process(returncode=0)
+    stopped_pending = processes_module._PendingDirectChild(spec, exact_mode=False)
+    stopped_pending.attach_process(cast(Any, stopped))
+    stopped_pending.terminate_if_running()
+    stopped_pending.kill_if_running()
+    assert stopped.terminate_calls == stopped.kill_calls == 0
+
+    terminate_race = Process()
+    terminate_race.lookup_on_terminate = True
+    terminate_pending = processes_module._PendingDirectChild(spec, exact_mode=False)
+    terminate_pending.attach_process(cast(Any, terminate_race))
+    terminate_pending.terminate_if_running()
+    assert terminate_race.poll_calls == 2
+
+    kill_race = Process()
+    kill_race.lookup_on_kill = True
+    kill_pending = processes_module._PendingDirectChild(spec, exact_mode=False)
+    kill_pending.attach_process(cast(Any, kill_race))
+    kill_pending.kill_if_running()
+    assert kill_race.poll_calls == 2
+
+    killed = Process()
+    killed_pending = processes_module._PendingDirectChild(spec, exact_mode=False)
+    killed_pending.attach_process(cast(Any, killed))
+    killed_pending.kill_if_running()
+    assert killed.kill_calls == 1
+
+    observed = Process()
+    observed_pending = processes_module._PendingDirectChild(spec, exact_mode=True)
+    observed_pending.attach_process(cast(Any, observed))
+    observed_pending.mark_authority_acquired()
+
+    def vanished_sender(rank: int, pid: int, selected_signal: signal.Signals) -> NoReturn:
+        assert (rank, pid, selected_signal) == (spec.rank, observed.pid, signal.SIGKILL)
+        observed.returncode = 0
+        raise ProcessLookupError
+
+    observed_pending.send_if_running(signal.SIGKILL, vanished_sender)
+    assert observed.poll_calls == 2
+
+    worker = object.__new__(processes_module._WorkerProcess)
+    cast(Any, worker).spec = spec
+    cast(Any, worker)._process = Process(returncode=0)
+    worker.send_if_running(signal.SIGTERM, lambda *args: pytest.fail("sent to exited worker"))
+    running_process = Process()
+    cast(Any, worker)._process = running_process
+
+    def vanished_worker_sender(
+        rank: int,
+        pid: int,
+        selected_signal: signal.Signals,
+    ) -> NoReturn:
+        assert (rank, pid, selected_signal) == (spec.rank, running_process.pid, signal.SIGTERM)
+        running_process.returncode = 0
+        raise ProcessLookupError
+
+    worker.send_if_running(signal.SIGTERM, vanished_worker_sender)
+    assert running_process.poll_calls == 2
+
+
+def test_pending_delegates_wait_and_records_stderr_close_failure() -> None:
+    spec = WorkerSpec(5, (sys.executable,))
+
+    class WrappedWorker:
+        def __init__(self) -> None:
+            self.wait_calls = 0
+
+        def wait_until(self, deadline: float) -> None:
+            assert deadline > 0.0
+            self.wait_calls += 1
+
+    pending = processes_module._PendingDirectChild(spec, exact_mode=False)
+    wrapped = WrappedWorker()
+    pending.attach_worker(cast(Any, wrapped))
+    pending.wait_until(1.0)
+    assert wrapped.wait_calls == 1
+
+    class FailingStderr:
+        closed = False
+
+        @staticmethod
+        def close() -> NoReturn:
+            raise OSError("injected stderr close failure")
+
+    class Process:
+        pid = 25_005
+        returncode = None
+        stderr = FailingStderr()
+
+        @staticmethod
+        def poll() -> None:
+            return None
+
+    unwrapped = processes_module._PendingDirectChild(spec, exact_mode=False)
+    unwrapped.attach_process(cast(Any, Process()))
+    with pytest.raises(OSError, match="stderr close failure"):
+        unwrapped.prepare_cleanup()
+    assert cast(Any, unwrapped)._stderr_resource_error == "OSError"
+    assert not cast(Any, unwrapped)._stderr_resource_closed
+
+
+def test_rollback_helpers_preserve_primary_across_every_cleanup_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = WorkerSpec(6, (sys.executable,))
+    primary = RuntimeError("initialization primary")
+
+    class ImmediateThread:
+        def __init__(
+            self,
+            *,
+            target: Any,
+            args: tuple[object, ...],
+            name: str,
+            daemon: bool,
+        ) -> None:
+            assert name.startswith("shardlift-deferred-reaper")
+            assert daemon
+            self.target = target
+            self.args = args
+
+        def start(self) -> None:
+            self.target(*self.args)
+
+    class ReapAfterFailureProcess:
+        pid = 26_006
+        stderr = None
+
+        def __init__(self) -> None:
+            self.kill_calls = 0
+            self.wait_calls: list[float | None] = []
+
+        @staticmethod
+        def poll() -> NoReturn:
+            raise OSError("injected poll failure")
+
+        def kill(self) -> None:
+            self.kill_calls += 1
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.wait_calls.append(timeout)
+            if timeout is not None:
+                raise RuntimeError("injected bounded reap failure")
+            return 0
+
+    monkeypatch.setattr(threading, "Thread", ImmediateThread)
+    process = ReapAfterFailureProcess()
+    processes_module._rollback_partial_spawn(
+        cast(Any, process),
+        spec,
+        primary,
+        exact_mode=False,
+        authority_acquired=False,
+        signal_sender=None,
+    )
+    assert process.kill_calls == 1
+    assert process.wait_calls == [processes_module._SPAWN_ROLLBACK_SECONDS, None]
+    notes = " ".join(getattr(primary, "__notes__", ()))
+    assert "polling partial worker" in notes
+    assert "reaping partial worker" in notes
+
+    class FailingStderr:
+        @staticmethod
+        def close() -> NoReturn:
+            raise OSError("injected partial stderr close failure")
+
+    class VanishedProcess:
+        pid = 26_106
+        stderr = FailingStderr()
+
+        def __init__(self) -> None:
+            self.poll_calls = 0
+
+        def poll(self) -> None:
+            self.poll_calls += 1
+            if self.poll_calls == 1:
+                return None
+            raise RuntimeError("injected vanished poll failure")
+
+        @staticmethod
+        def kill() -> NoReturn:
+            raise ProcessLookupError
+
+        @staticmethod
+        def wait(timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+    vanished_primary = ValueError("vanished primary")
+    vanished = VanishedProcess()
+    processes_module._rollback_partial_spawn(
+        cast(Any, vanished),
+        spec,
+        vanished_primary,
+        exact_mode=False,
+        authority_acquired=False,
+        signal_sender=None,
+    )
+    vanished_notes = " ".join(getattr(vanished_primary, "__notes__", ()))
+    assert "closing partial worker stderr" in vanished_notes
+    assert "polling vanished partial worker" in vanished_notes
+
+    class NoteRejectingError(Exception):
+        def add_note(self, note: str) -> None:
+            del note
+            raise RuntimeError("injected add-note failure")
+
+    processes_module._add_cleanup_note(
+        NoteRejectingError(),
+        "ignored operation",
+        RuntimeError(),
+    )
+
+    class ReapFailure:
+        @staticmethod
+        def wait() -> NoReturn:
+            raise KeyboardInterrupt("injected natural reap failure")
+
+    processes_module._deferred_natural_reap(cast(Any, ReapFailure()))
+
+    class StartFailingThread(ImmediateThread):
+        def start(self) -> NoReturn:
+            raise RuntimeError("injected reaper start failure")
+
+    start_primary = RuntimeError("start primary")
+    monkeypatch.setattr(threading, "Thread", StartFailingThread)
+    processes_module._start_deferred_reaper(
+        cast(Any, process),
+        spec,
+        start_primary,
+    )
+    assert "starting deferred natural reaper" in " ".join(getattr(start_primary, "__notes__", ()))
+
+
+def test_spawn_direct_paths_validate_callbacks_and_recover_broken_pending_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spec = WorkerSpec(7, _python("pass"))
+    with pytest.raises(WorkerValidationError, match="supplied together"):
+        processes_module._spawn(
+            spec,
+            pass_fds=(),
+            stderr_limit_bytes=32,
+            spawn_observer=lambda rank, pid: None,
+        )
+
+    worker = processes_module._spawn(
+        spec,
+        pass_fds=(),
+        stderr_limit_bytes=32,
+    )
+    worker.wait_until(time.monotonic() + 2.0)
+    assert worker.status().returncode == 0
+
+    primary = KeyboardInterrupt("injected pending attach interruption")
+
+    class BrokenPending:
+        __slots__ = ()
+
+        @staticmethod
+        def attach_process(process: object) -> NoReturn:
+            del process
+            raise primary
+
+    class Process:
+        pid = 27_007
+        stderr = None
+        returncode = 0
+
+        @staticmethod
+        def poll() -> int:
+            return 0
+
+        @staticmethod
+        def wait(timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: Process())
+    with pytest.raises(KeyboardInterrupt) as caught:
+        processes_module._spawn(
+            spec,
+            pass_fds=(),
+            stderr_limit_bytes=32,
+            pending_owner=cast(Any, BrokenPending()),
+        )
+    assert caught.value is primary
+    assert (
+        sum(
+            "recovering interrupted pending-worker ownership" in note
+            for note in getattr(primary, "__notes__", ())
+        )
+        == 2
+    )
+
+
+def test_abort_retries_each_transient_operation_without_wall_clock_waits() -> None:
+    class RetryWorker(_FakeTransactionalWorker):
+        def __init__(self) -> None:
+            super().__init__(8)
+            self.kill_attempts = 0
+            self.wait_attempts = 0
+            self.drain_attempts = 0
+
+        def terminate_if_running(self) -> None:
+            self.terminate_calls += 1
+
+        def kill_if_running(self) -> None:
+            self.kill_attempts += 1
+            if self.kill_attempts == 1:
+                raise OSError("transient kill failure")
+            self.returncode = -signal.SIGKILL
+
+        def wait_process_until(self, deadline: float) -> None:
+            assert deadline > 0.0
+            self.wait_attempts += 1
+            if self.wait_attempts == 1:
+                raise OSError("transient wait failure")
+
+        def stop_drain_until(self, deadline: float) -> bool:
+            assert deadline > 0.0
+            self.drain_attempts += 1
+            return self.drain_attempts == 2
+
+    worker = RetryWorker()
+    workers = WorkerProcessSet(terminate_grace_seconds=0.0)
+    cast(Any, workers)._workers = {worker.spec.rank: worker}
+
+    with pytest.raises(OSError, match="transient kill failure"):
+        workers.abort()
+
+    assert worker.kill_attempts == 2
+    assert worker.wait_attempts == 2
+    assert worker.drain_attempts == 2
+    assert workers.closed
+
+
+def test_abort_reports_cleanup_property_failure_incomplete_and_unreaped_workers() -> None:
+    class CleanupPropertyFailure(_FakeTransactionalWorker):
+        @property
+        def cleanup_complete(self) -> bool:
+            raise LookupError("cleanup property failed")
+
+    property_worker = CleanupPropertyFailure(9)
+    property_set = WorkerProcessSet(terminate_grace_seconds=0.0)
+    cast(Any, property_set)._workers = {9: property_worker}
+    with pytest.raises(LookupError, match="cleanup property failed"):
+        property_set.abort()
+    assert not cast(Any, property_set)._closed
+
+    class IncompleteWorker(_FakeTransactionalWorker):
+        @property
+        def cleanup_complete(self) -> bool:
+            return False
+
+    incomplete_worker = IncompleteWorker(10)
+    incomplete_set = WorkerProcessSet(terminate_grace_seconds=0.0)
+    cast(Any, incomplete_set)._workers = {10: incomplete_worker}
+    with pytest.raises(processes_module.WorkerProcessError, match="did not reap every"):
+        incomplete_set.abort()
+
+    class UnreapedWorker(_FakeTransactionalWorker):
+        def terminate_if_running(self) -> None:
+            self.terminate_calls += 1
+
+        def kill_if_running(self) -> None:
+            self.kill_calls += 1
+
+        def wait_process_until(self, deadline: float) -> NoReturn:
+            assert deadline > 0.0
+            raise WorkerTimeoutError("worker remains unreaped")
+
+    unreaped_worker = UnreapedWorker(11)
+    unreaped_set = WorkerProcessSet(terminate_grace_seconds=0.0)
+    cast(Any, unreaped_set)._workers = {11: unreaped_worker}
+    with pytest.raises(WorkerTimeoutError, match="remains unreaped"):
+        unreaped_set.abort()
+    assert unreaped_worker.kill_calls == 1
+    assert not unreaped_set.all_reaped
+
+
+def test_abort_preserves_pending_stderr_cleanup_failure() -> None:
+    primary = OSError("pending stderr cleanup failed")
+
+    class Stderr:
+        closed = False
+
+        @staticmethod
+        def close() -> NoReturn:
+            raise primary
+
+    class Process:
+        pid = 28_012
+        stderr = Stderr()
+        returncode: int | None = None
+
+        @classmethod
+        def poll(cls) -> int | None:
+            return cls.returncode
+
+        @classmethod
+        def terminate(cls) -> None:
+            cls.returncode = -signal.SIGTERM
+
+        @classmethod
+        def kill(cls) -> None:
+            cls.returncode = -signal.SIGKILL
+
+        @classmethod
+        def wait(cls, timeout: float | None = None) -> int:
+            del timeout
+            if cls.returncode is None:
+                cls.returncode = 0
+            return cls.returncode
+
+    pending = processes_module._PendingDirectChild(
+        WorkerSpec(12, (sys.executable,)),
+        exact_mode=False,
+    )
+    pending.attach_process(cast(Any, Process()))
+    workers = WorkerProcessSet(terminate_grace_seconds=0.0)
+    cast(Any, workers)._pending = pending
+
+    with pytest.raises(OSError) as caught:
+        workers.abort()
+    assert caught.value is primary
+    assert pending.process_reaped
+
+
+def test_context_exit_reraises_cleanup_failure_without_body_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cleanup = RuntimeError("injected standalone context cleanup failure")
+
+    def fail_close(workers: WorkerProcessSet) -> NoReturn:
+        del workers
+        raise cleanup
+
+    monkeypatch.setattr(WorkerProcessSet, "close", fail_close)
+    with pytest.raises(RuntimeError) as caught:
+        with WorkerProcessSet():
+            pass
+    assert caught.value is cleanup

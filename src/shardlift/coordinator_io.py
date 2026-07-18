@@ -184,6 +184,16 @@ def _validate_raw_fd(value: object, *, allow_stdio: bool) -> int:
     return file_descriptor
 
 
+def _is_consumed_fd_candidate(value: object, *, allow_stdio: bool) -> bool:
+    """Identify values whose ownership route is valid without running setup hooks."""
+
+    if type(value) is not int or not 0 <= value <= _MAX_C_INT:
+        return False
+    if allow_stdio:
+        return value in _STANDARD_FILE_DESCRIPTORS
+    return value not in _STANDARD_FILE_DESCRIPTORS
+
+
 def _validate_blob_cap(value: object) -> int:
     if type(value) is not int or not 1 <= value <= MAX_COORDINATOR_IO_BLOB_BYTES:
         raise CoordinatorIOValidationError(
@@ -203,6 +213,17 @@ def _close_raw_fd(file_descriptor: int) -> None:
         os.close(file_descriptor)
     except BaseException:
         pass
+
+
+def _raise_cleanup_interruption(
+    primary_error: BaseException,
+    *cleanup_errors: BaseException | None,
+) -> None:
+    if not isinstance(primary_error, Exception):
+        return
+    for cleanup_error in cleanup_errors:
+        if cleanup_error is not None and not isinstance(cleanup_error, Exception):
+            raise cleanup_error
 
 
 def _acquire_fork_guard() -> BaseException | None:
@@ -451,40 +472,80 @@ class _CoordinatorPipeEndpoint(_OwnedEndpoint):
         if _token is not _ADOPTION_TOKEN:
             raise CoordinatorIOStateError("pipe endpoints must be created through adopt()")
         timeout = _validate_timeout_seconds(timeout_seconds)
-        endpoint_lock = Lock()
-        adopted_fd = _validate_raw_fd(file_descriptor, allow_stdio=allow_stdio)
-        self._closed = True
-        self._fd = -1
-        self._pid = 0
-        self._timeout_seconds = timeout
-        self._lock = endpoint_lock
-        delayed_guard_error = _acquire_fork_guard()
+        fork_guard_acquired = False
         try:
+            endpoint_lock = Lock()
+            adopted_fd = _validate_raw_fd(file_descriptor, allow_stdio=allow_stdio)
+            self._closed = True
+            self._fd = -1
+            self._pid = 0
+            self._timeout_seconds = timeout
+            self._lock = endpoint_lock
+            delayed_guard_error = _acquire_fork_guard()
+            fork_guard_acquired = True
+            if delayed_guard_error is not None:
+                raise delayed_guard_error
+            self._pid = _getpid()
+            _configure_pipe(adopted_fd, readable=readable)
+            self._fd = adopted_fd
+            self._closed = False
+            _LIVE_ENDPOINTS.add(self)
+        except BaseException as primary_error:
+            rollback_error = self._rollback_adoption(
+                file_descriptor,
+                allow_stdio=allow_stdio,
+            )
+            release_error: BaseException | None = None
+            if fork_guard_acquired:
+                try:
+                    _FORK_GUARD.release()
+                except BaseException as error:
+                    release_error = error
+            _raise_cleanup_interruption(primary_error, rollback_error, release_error)
+            raise
+        if fork_guard_acquired:
             try:
-                if delayed_guard_error is not None:
-                    raise delayed_guard_error
-                self._pid = _getpid()
-                _configure_pipe(adopted_fd, readable=readable)
-                self._fd = adopted_fd
-                self._closed = False
-                _LIVE_ENDPOINTS.add(self)
-            except BaseException:
-                _close_raw_fd(adopted_fd)
-                try:
-                    self._closed = True
-                except BaseException:
-                    pass
-                try:
-                    self._fd = -1
-                except BaseException:
-                    pass
-                try:
-                    _LIVE_ENDPOINTS.discard(self)
-                except BaseException:
-                    pass
+                _FORK_GUARD.release()
+            except BaseException as primary_error:
+                rollback_error = self._rollback_adoption(
+                    file_descriptor,
+                    allow_stdio=allow_stdio,
+                )
+                _raise_cleanup_interruption(primary_error, rollback_error)
                 raise
-        finally:
-            _FORK_GUARD.release()
+
+    def _rollback_adoption(
+        self,
+        file_descriptor: object,
+        *,
+        allow_stdio: bool,
+    ) -> BaseException | None:
+        cleanup_error: BaseException | None = None
+        if _is_consumed_fd_candidate(file_descriptor, allow_stdio=allow_stdio):
+            try:
+                # Do not use the suppressing raw-close helper here: an asynchronous
+                # interruption delivered after close must participate in adoption
+                # exception precedence.  Retrying an ambiguous close could instead
+                # close an unrelated descriptor that reused the same integer.
+                os.close(cast(int, file_descriptor))
+            except BaseException as error:
+                cleanup_error = error
+        try:
+            self._closed = True
+        except BaseException as error:
+            if cleanup_error is None:
+                cleanup_error = error
+        try:
+            self._fd = -1
+        except BaseException as error:
+            if cleanup_error is None:
+                cleanup_error = error
+        try:
+            _LIVE_ENDPOINTS.discard(self)
+        except BaseException as error:
+            if cleanup_error is None:
+                cleanup_error = error
+        return cleanup_error
 
     @property
     def closed(self) -> bool:

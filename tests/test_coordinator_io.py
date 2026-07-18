@@ -153,6 +153,88 @@ def test_adoption_failure_consumes_wrong_direction_and_nonpipe_fds(tmp_path: Pat
     _assert_fd_closed(regular_fd)
 
 
+@pytest.mark.parametrize("endpoint_kind", ["reader", "writer"])
+@pytest.mark.parametrize("fault_site", ["lock", "raw_fd_validation"])
+def test_early_adoption_baseexception_closes_transferred_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint_kind: str,
+    fault_site: str,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    endpoint_type: type[CoordinatorPipeReader] | type[CoordinatorPipeWriter]
+    if endpoint_kind == "reader":
+        endpoint_type = CoordinatorPipeReader
+        owned_fd = read_fd
+        peer_fd = write_fd
+    else:
+        endpoint_type = CoordinatorPipeWriter
+        owned_fd = write_fd
+        peer_fd = read_fd
+    primary = KeyboardInterrupt(f"adoption interrupted in {fault_site}")
+
+    def interrupt_lock() -> Any:
+        raise primary
+
+    def interrupt_validation(value: object, *, allow_stdio: bool) -> int:
+        assert value == owned_fd
+        assert not allow_stdio
+        raise primary
+
+    if fault_site == "lock":
+        monkeypatch.setattr(coordinator_io, "Lock", interrupt_lock)
+    else:
+        monkeypatch.setattr(coordinator_io, "_validate_raw_fd", interrupt_validation)
+    try:
+        with pytest.raises(KeyboardInterrupt) as failure:
+            endpoint_type.adopt(owned_fd, timeout_seconds=1)
+        assert failure.value is primary
+        _assert_fd_closed(owned_fd)
+    finally:
+        _close_raw(owned_fd)
+        _close_raw(peer_fd)
+
+
+@pytest.mark.parametrize("primary_is_interrupt", [False, True])
+def test_early_adoption_cleanup_interruption_obeys_primary_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+    primary_is_interrupt: bool,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    primary: BaseException
+    if primary_is_interrupt:
+        primary = KeyboardInterrupt("primary interrupt")
+    else:
+        primary = RuntimeError("ordinary primary")
+    cleanup_interrupt = SystemExit(23)
+    expected = primary if primary_is_interrupt else cleanup_interrupt
+    original_close = os.close
+    target_close_attempted = False
+
+    def fail_lock() -> Any:
+        raise primary
+
+    def close_then_interrupt(file_descriptor: int) -> None:
+        nonlocal target_close_attempted
+        original_close(file_descriptor)
+        if file_descriptor == read_fd and not target_close_attempted:
+            target_close_attempted = True
+            raise cleanup_interrupt
+
+    monkeypatch.setattr(coordinator_io, "Lock", fail_lock)
+    monkeypatch.setattr(os, "close", close_then_interrupt)
+    observed: BaseException | None = None
+    try:
+        try:
+            CoordinatorPipeReader.adopt(read_fd, timeout_seconds=1)
+        except BaseException as error:
+            observed = error
+        assert observed is expected
+        _assert_fd_closed(read_fd)
+    finally:
+        _close_raw(read_fd)
+        _close_raw(write_fd)
+
+
 def test_setup_baseexception_closes_consumed_descriptor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -199,7 +281,7 @@ def test_failed_adoption_closes_consumed_fd_before_fork_guard_release(
     adoption_failures: list[BaseException] = []
     fork_failures: list[BaseException] = []
     child_exit_codes: list[int] = []
-    original_close_raw = coordinator_io._close_raw_fd
+    original_close = os.close
 
     class _TrackedForkGuard:
         def __init__(self) -> None:
@@ -232,9 +314,10 @@ def test_failed_adoption_closes_consumed_fd_before_fork_guard_release(
         raise RuntimeError("coordinated setup failure")
 
     def delayed_close(file_descriptor: int) -> None:
-        cleanup_entered.set()
-        allow_cleanup.wait(timeout=3)
-        original_close_raw(file_descriptor)
+        if file_descriptor == read_fd:
+            cleanup_entered.set()
+            allow_cleanup.wait(timeout=3)
+        original_close(file_descriptor)
 
     def adopt() -> None:
         try:
@@ -258,7 +341,7 @@ def test_failed_adoption_closes_consumed_fd_before_fork_guard_release(
 
     monkeypatch.setattr(coordinator_io, "_FORK_GUARD", _TrackedForkGuard())
     monkeypatch.setattr(coordinator_io, "_configure_pipe", fail_setup)
-    monkeypatch.setattr(coordinator_io, "_close_raw_fd", delayed_close)
+    monkeypatch.setattr(os, "close", delayed_close)
     adoption_thread = threading.Thread(target=adopt)
     fork_thread = threading.Thread(target=fork_and_inspect)
     try:

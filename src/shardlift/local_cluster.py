@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 from collections.abc import Callable, Mapping, Sequence
@@ -44,6 +45,7 @@ from shardlift.messages import (
     ControlMessage,
     TensorChunkMessage,
     TensorRole,
+    encode_control_message,
     step_cursor_sha256,
 )
 from shardlift.model_spec import ModelSpec
@@ -138,6 +140,7 @@ class CoordinatorWorkerEvidence:
     received_frame_bytes: int | None
     channel_closed: bool | None
     hello_envelope: Envelope | None
+    hello_control_sha256: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +185,7 @@ class _CoordinatorWorkerSnapshot:
     received_frame_bytes: int | None = None
     channel_closed: bool | None = None
     hello_envelope: Envelope | None = None
+    hello_control_sha256: str | None = None
     authenticated: bool = False
     cleanup_captured: bool = False
 
@@ -524,7 +528,9 @@ def _error_text(operation: str, error: BaseException) -> str:
         rendered = str(error)
     except BaseException:
         rendered = "<unprintable>"
-    return (f"{operation}: {type(error).__name__}: {rendered}")[:_MAX_COORDINATOR_ERROR_TEXT]
+    raw = f"{operation}: {type(error).__name__}: {rendered}"
+    safe = raw.encode("utf-8", errors="backslashreplace").decode("utf-8")
+    return safe[:_MAX_COORDINATOR_ERROR_TEXT]
 
 
 def _copy_envelope(value: Envelope | None) -> Envelope | None:
@@ -776,6 +782,7 @@ def _copy_worker_evidence(value: CoordinatorWorkerEvidence) -> CoordinatorWorker
         received_frame_bytes=value.received_frame_bytes,
         channel_closed=value.channel_closed,
         hello_envelope=_copy_envelope(value.hello_envelope),
+        hello_control_sha256=value.hello_control_sha256,
     )
 
 
@@ -1211,6 +1218,7 @@ class LocalStepCoordinator:
         *,
         rank: int,
         peer: PeerCredentials,
+        hello: ControlMessage,
     ) -> None:
         snapshot = self._evidence_snapshots[rank]
         try:
@@ -1234,10 +1242,18 @@ class LocalStepCoordinator:
             raise LocalClusterProtocolError(
                 f"rank {rank} HELLO envelope evidence differs from its session fence"
             )
+        try:
+            hello_control_sha256 = hashlib.sha256(encode_control_message(hello)).hexdigest()
+        except Exception as error:
+            self._record_cleanup_error(f"rank {rank}.hello_control", error)
+            raise LocalClusterProtocolError(
+                f"rank {rank} HELLO control evidence is unavailable"
+            ) from error
         snapshot.peer_pid = peer.pid
         snapshot.peer_uid = peer.uid
         snapshot.peer_gid = peer.gid
         snapshot.hello_envelope = copied_envelope
+        snapshot.hello_control_sha256 = hello_control_sha256
         sent = self._safe_value(
             f"rank {rank}.sent_frame_bytes@hello",
             lambda: channel.sent_frame_bytes,
@@ -1450,6 +1466,7 @@ class LocalStepCoordinator:
             channel,
             rank=rank,
             peer=copied_peer,
+            hello=hello,
         )
 
     def _send_welcome(self, channel: PeerChannel, *, rank: int) -> None:
@@ -1876,6 +1893,7 @@ class LocalStepCoordinator:
                 received_frame_bytes=snapshot.received_frame_bytes,
                 channel_closed=snapshot.channel_closed,
                 hello_envelope=_copy_envelope(snapshot.hello_envelope),
+                hello_control_sha256=snapshot.hello_control_sha256,
             )
             for _, snapshot in sorted(self._evidence_snapshots.items())
         )

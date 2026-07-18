@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -30,7 +31,12 @@ from shardlift.local_cluster import (
     LocalClusterValidationError,
     LocalStepCoordinator,
 )
-from shardlift.messages import ControlKind, ControlMessage, TensorChunkMessage
+from shardlift.messages import (
+    ControlKind,
+    ControlMessage,
+    TensorChunkMessage,
+    encode_control_message,
+)
 from shardlift.protocol import Envelope, MessageType, SessionFence
 from shardlift.step_faults import StepFaultEmitter, StepFaultRole
 from shardlift.transport import PeerCredentials
@@ -579,6 +585,21 @@ def test_bind_configs_accept_reversed_roster_and_run_hooks(
     assert tuple(worker.rank for worker in evidence.workers) == (0, 1, 2)
     assert tuple(worker.peer_pid for worker in evidence.workers) == tuple(
         peer.pid for peer in peers
+    )
+    assert tuple(worker.hello_control_sha256 for worker in evidence.workers) == tuple(
+        hashlib.sha256(
+            encode_control_message(
+                ControlMessage(
+                    ControlKind.HELLO,
+                    {
+                        "model_schema_sha256": environment.schema_sha256,
+                        "pid": peer.pid,
+                        "uid": peer.uid,
+                    },
+                )
+            )
+        ).hexdigest()
+        for peer in peers
     )
     assert not evidence.cleanup_errors
 
@@ -1192,12 +1213,27 @@ def test_evidence_is_deep_stable_and_live_getter_failures_never_escape(
     exported_envelope = final.workers[0].hello_envelope
     assert exported_envelope is not None
     object.__setattr__(final, "acceptance_complete", False)
+    object.__setattr__(final.workers[0], "hello_control_sha256", "f" * 64)
     object.__setattr__(exported_envelope, "run_id", "f" * 64)
     stable = coordinator.evidence()
     assert stable.acceptance_complete
     assert stable.workers[0].hello_envelope is not None
     assert stable.workers[0].hello_envelope.run_id == RUN_ID
+    assert stable.workers[0].hello_control_sha256 != "f" * 64
     assert tuple(cast(_FakeChannel, channel).rank for channel in channels) == (0, 1, 2)
+
+
+def test_cleanup_errors_escape_lone_surrogates_before_export(
+    tmp_path: Path,
+    workload: FashionMNISTWorkload,
+) -> None:
+    coordinator = _new_coordinator(workload, tmp_path)
+    coordinator._record_cleanup_error("probe", RuntimeError("bad \ud800 value"))
+
+    error = coordinator.evidence().cleanup_errors[0]
+
+    assert "bad \\ud800 value" in error
+    assert error.encode("utf-8").decode("utf-8") == error
 
 
 def test_cleanup_byte_evidence_is_monotonic_under_regressing_live_counters(
@@ -1444,7 +1480,42 @@ def test_wrong_hello_sends_zero_welcomes_and_does_not_authenticate_roster(
     assert not any(event.endswith(":WELCOME") for event in environment.events)
     assert not evidence.roster_authenticated
     assert not evidence.acceptance_complete
+    assert evidence.workers[0].hello_control_sha256 is not None
+    assert evidence.workers[1].hello_control_sha256 is None
+    assert evidence.workers[2].hello_control_sha256 is None
     assert evidence.cleanup_complete
+
+
+@pytest.mark.parametrize(
+    "failure",
+    (KeyboardInterrupt("HELLO evidence interrupted"), SystemExit("HELLO evidence exited")),
+)
+def test_hello_evidence_encoding_preserves_baseexception_and_closes_every_channel(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    workload: FashionMNISTWorkload,
+    failure: BaseException,
+) -> None:
+    peers = _peers()
+    environment, _ = _install_fakes(monkeypatch, tmp_path, peers)
+    coordinator = _new_coordinator(workload, tmp_path)
+    advertisement = coordinator.bind()
+    environment.schema_sha256 = advertisement.registry.model_schema_sha256
+
+    def interrupted_encoding(message: ControlMessage) -> bytes:
+        del message
+        raise failure
+
+    monkeypatch.setattr(local_cluster_module, "encode_control_message", interrupted_encoding)
+    with pytest.raises(type(failure)) as caught:
+        coordinator.accept_roster({rank: peers[rank] for rank in range(WORLD_SIZE)})
+
+    assert caught.value is failure
+    evidence = coordinator.evidence()
+    assert not evidence.roster_authenticated
+    assert not evidence.acceptance_complete
+    assert evidence.cleanup_complete
+    assert all(worker.hello_control_sha256 is None for worker in evidence.workers)
 
 
 def test_recovery_ack_failure_retains_authenticated_roster_evidence(
@@ -1493,6 +1564,7 @@ def test_recovery_ack_failure_retains_authenticated_roster_evidence(
     assert tuple(worker.peer_pid for worker in evidence.workers) == tuple(
         peer.pid for peer in peers
     )
+    assert all(worker.hello_control_sha256 is not None for worker in evidence.workers)
 
 
 def test_corrupt_recovery_assignment_sends_zero_restore_begin_frames(

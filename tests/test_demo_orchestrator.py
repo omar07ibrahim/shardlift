@@ -1676,6 +1676,8 @@ def test_git_provenance_commands_scrub_inherited_routing_and_config(
     )
     assert environment["GIT_CONFIG_GLOBAL"] == os.devnull
     assert environment["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert environment["HOME"] == os.fspath(tmp_path / ".shardlift-git-environment")
+    assert environment["XDG_CONFIG_HOME"] == environment["HOME"]
     assert observed["command"] == orchestrator._git_command(tmp_path, ("status",))
 
 

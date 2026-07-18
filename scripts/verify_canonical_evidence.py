@@ -139,6 +139,15 @@ def _command(
 
 
 def _git_command(arguments: list[str], *, repository: Path) -> bytes:
+    isolated_home = repository / ".shardlift-git-environment"
+    try:
+        os.lstat(isolated_home)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        raise CanonicalEvidenceError("cannot inspect the isolated Git environment") from error
+    else:
+        raise CanonicalEvidenceError("isolated Git environment path already exists")
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     environment.update(
         {
@@ -147,6 +156,9 @@ def _git_command(arguments: list[str], *, repository: Path) -> bytes:
             "GIT_NO_REPLACE_OBJECTS": "1",
             "GIT_OPTIONAL_LOCKS": "0",
             "GIT_TERMINAL_PROMPT": "0",
+            "HOME": os.fspath(isolated_home),
+            "LC_ALL": "C",
+            "XDG_CONFIG_HOME": os.fspath(isolated_home),
         }
     )
     return _command(

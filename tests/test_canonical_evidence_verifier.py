@@ -533,3 +533,10 @@ def test_git_revision_ignores_inherited_git_routing_and_requires_exact_root(
         match="not the Git checkout root",
     ):
         _callable("_git_revision")(nested)
+
+    (repository / ".shardlift-git-environment").write_text("occupied\n", encoding="utf-8")
+    with pytest.raises(
+        cast(type[Exception], _VERIFIER["CanonicalEvidenceError"]),
+        match="already exists",
+    ):
+        _callable("_git_revision")(repository)

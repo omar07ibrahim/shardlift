@@ -525,7 +525,16 @@ def _create_run_layout(config: KillerDemoConfig) -> _RunLayout:
     return layout
 
 
-def _git_environment() -> dict[str, str]:
+def _git_environment(repository: Path) -> dict[str, str]:
+    isolated_home = repository / ".shardlift-git-environment"
+    try:
+        os.lstat(isolated_home)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        raise DemoOrchestratorError("cannot inspect the isolated Git environment") from error
+    else:
+        raise DemoOrchestratorError("isolated Git environment path already exists")
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     environment.update(
         {
@@ -534,7 +543,9 @@ def _git_environment() -> dict[str, str]:
             "GIT_NO_REPLACE_OBJECTS": "1",
             "GIT_OPTIONAL_LOCKS": "0",
             "GIT_TERMINAL_PROMPT": "0",
+            "HOME": os.fspath(isolated_home),
             "LC_ALL": "C",
+            "XDG_CONFIG_HOME": os.fspath(isolated_home),
         }
     )
     return environment
@@ -560,7 +571,7 @@ def _run_git(repository: Path, arguments: tuple[str, ...]) -> bytes:
             command,
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            env=_git_environment(),
+            env=_git_environment(repository),
             timeout=_GIT_TIMEOUT_SECONDS,
             check=False,
         )
@@ -610,7 +621,7 @@ def _require_ignored_if_inside_repository(
             command,
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            env=_git_environment(),
+            env=_git_environment(physical_repository),
             timeout=_GIT_TIMEOUT_SECONDS,
             check=False,
         )

@@ -193,6 +193,7 @@ def _payload(kind: CoordinatorLifecycleKind) -> object:
             coordinator_pid=4322,
             candidate_sha256=CANDIDATE_SHA256,
             roster_sha256=_roster_payload().roster_sha256,
+            accepted_evidence_sha256=ACCEPTED_SHA256,
             channel_evidence_sha256=CHANNEL_SHA256,
             channel_evidence_bytes=1024,
             **common,
@@ -376,6 +377,7 @@ def _authority_frames(
             coordinator_pid=ready.coordinator_pid,
             candidate_sha256=candidate_sha256,
             roster_sha256=roster_sha256,
+            accepted_evidence_sha256=ACCEPTED_SHA256,
             channel_evidence_sha256=hashlib.sha256(evidence).hexdigest(),
             channel_evidence_bytes=len(evidence),
             **common,
@@ -829,6 +831,28 @@ def test_lifecycle_decode_rejects_wrong_payload_schema_and_type() -> None:
                 payload=encode_canonical_json(payload),
             )
         )
+
+
+def test_channel_evidence_decode_rejects_v1_missing_and_non_string_accepted_anchor() -> None:
+    frame = _frame(CoordinatorLifecycleKind.CHANNEL_EVIDENCE)
+    original = cast(
+        dict[str, JSONValue],
+        decode_canonical_json(_payload_bytes(encode_coordinator_lifecycle_frame(frame))),
+    )
+
+    for changed in (
+        {**original, "schema": "shardlift.coordinator-lifecycle.channel-evidence.v1"},
+        {key: value for key, value in original.items() if key != "accepted_evidence_sha256"},
+        {**original, "accepted_evidence_sha256": True},
+    ):
+        with pytest.raises(CoordinatorLifecycleError):
+            decode_coordinator_lifecycle_frame(
+                _raw_frame(
+                    kind=frame.kind.value,
+                    sequence=frame.sequence,
+                    payload=encode_canonical_json(changed),
+                )
+            )
 
 
 def test_ready_decode_rejects_non_boolean_and_non_string_fields() -> None:
@@ -1326,6 +1350,7 @@ def test_duplex_transcript_rejects_cross_frame_authority_changes_atomically(
         ({"coordinator_pid": ready.coordinator_pid + 1}, "coordinator_pid"),
         ({"candidate_sha256": "6" * 64}, "candidate digest"),
         ({"roster_sha256": "6" * 64}, "parent-authorized roster"),
+        ({"accepted_evidence_sha256": "6" * 64}, "WORKERS_ACCEPTED evidence"),
     ):
         with pytest.raises(CoordinatorLifecycleError, match=match):
             transcript.accept(_changed_frame(channel, **changes))
@@ -1403,6 +1428,8 @@ def test_direction_sequence_binds_local_continuity_but_is_not_duplex_authority(
     channel = frames[CoordinatorLifecycleKind.CHANNEL_EVIDENCE]
     with pytest.raises(CoordinatorLifecycleError, match="roster digest"):
         child.accept(_changed_frame(channel, roster_sha256="6" * 64))
+    with pytest.raises(CoordinatorLifecycleError, match="accepted-worker evidence digest"):
+        child.accept(_changed_frame(channel, accepted_evidence_sha256="6" * 64))
     child.accept(channel)
     child.finish()
 
@@ -1520,6 +1547,8 @@ def test_payload_models_reject_boundary_violations() -> None:
     )
     with pytest.raises(CoordinatorLifecycleError):
         replace(evidence, channel_evidence_bytes=0)
+    with pytest.raises(CoordinatorLifecycleError):
+        replace(evidence, accepted_evidence_sha256="f" * 63)
 
     worker = _workers(1)[0]
     with pytest.raises(CoordinatorLifecycleError):

@@ -822,6 +822,7 @@ class ChannelEvidenceLifecyclePayload:
     world_size: int
     candidate_sha256: str
     roster_sha256: str
+    accepted_evidence_sha256: str
     channel_evidence_sha256: str
     channel_evidence_bytes: int
 
@@ -844,6 +845,10 @@ class ChannelEvidenceLifecyclePayload:
         )
         _lifecycle_digest(self.candidate_sha256, name="candidate_sha256")
         _lifecycle_digest(self.roster_sha256, name="roster_sha256")
+        _lifecycle_digest(
+            self.accepted_evidence_sha256,
+            name="accepted_evidence_sha256",
+        )
         _lifecycle_digest(
             self.channel_evidence_sha256,
             name="channel_evidence_sha256",
@@ -1131,7 +1136,7 @@ _PAYLOAD_SCHEMAS: Final = {
     ),
     CoordinatorLifecycleKind.COMMITTED: "shardlift.coordinator-lifecycle.committed.v1",
     CoordinatorLifecycleKind.CHANNEL_EVIDENCE: (
-        "shardlift.coordinator-lifecycle.channel-evidence.v1"
+        "shardlift.coordinator-lifecycle.channel-evidence.v2"
     ),
     CoordinatorLifecycleKind.DONE: "shardlift.coordinator-lifecycle.done.v1",
     CoordinatorLifecycleKind.ROSTER: "shardlift.coordinator-lifecycle.roster.v1",
@@ -1196,6 +1201,7 @@ _PAYLOAD_KEYS: Final = {
     ),
     CoordinatorLifecycleKind.CHANNEL_EVIDENCE: frozenset(
         (
+            "accepted_evidence_sha256",
             "candidate_sha256",
             "channel_evidence_bytes",
             "channel_evidence_sha256",
@@ -1326,6 +1332,7 @@ def _payload_document(
         evidence = cast(ChannelEvidenceLifecyclePayload, payload)
         document.update(
             {
+                "accepted_evidence_sha256": evidence.accepted_evidence_sha256,
                 "candidate_sha256": evidence.candidate_sha256,
                 "channel_evidence_bytes": evidence.channel_evidence_bytes,
                 "channel_evidence_sha256": evidence.channel_evidence_sha256,
@@ -1500,6 +1507,10 @@ def _decode_payload(
     if kind is CoordinatorLifecycleKind.CHANNEL_EVIDENCE:
         return ChannelEvidenceLifecyclePayload(
             coordinator_pid=_exact_integer(document, "coordinator_pid"),
+            accepted_evidence_sha256=_exact_string(
+                document,
+                "accepted_evidence_sha256",
+            ),
             candidate_sha256=_exact_string(document, "candidate_sha256"),
             roster_sha256=_exact_string(document, "roster_sha256"),
             channel_evidence_sha256=_exact_string(
@@ -1629,6 +1640,7 @@ class CoordinatorLifecycleSequence:
     """
 
     __slots__ = (
+        "_accepted_evidence_sha256",
         "_candidate_sha256",
         "_coordinator_pid",
         "_direction",
@@ -1647,6 +1659,7 @@ class CoordinatorLifecycleSequence:
         self._fence: _LifecycleFence | None = None
         self._coordinator_pid: int | None = None
         self._roster_sha256: str | None = None
+        self._accepted_evidence_sha256: str | None = None
         self._candidate_sha256: str | None = None
 
     @property
@@ -1702,21 +1715,33 @@ class CoordinatorLifecycleSequence:
                 raise CoordinatorLifecycleError("child lifecycle direction changed coordinator_pid")
 
         next_roster = self._roster_sha256
+        next_accepted_evidence = self._accepted_evidence_sha256
         if frame.kind is CoordinatorLifecycleKind.ROSTER:
             next_roster = cast(RosterLifecyclePayload, frame.payload).roster_sha256
         elif frame.kind is CoordinatorLifecycleKind.WORKERS_ACCEPTED:
-            next_roster = cast(
+            accepted = cast(
                 WorkersAcceptedLifecyclePayload,
                 frame.payload,
-            ).roster_sha256
+            )
+            next_roster = accepted.roster_sha256
+            next_accepted_evidence = accepted.accepted_evidence_sha256
         elif frame.kind is CoordinatorLifecycleKind.CHANNEL_EVIDENCE:
-            observed_roster = cast(
+            evidence = cast(
                 ChannelEvidenceLifecyclePayload,
                 frame.payload,
-            ).roster_sha256
+            )
+            observed_roster = evidence.roster_sha256
             if next_roster is None or not hmac.compare_digest(observed_roster, next_roster):
                 raise CoordinatorLifecycleError(
                     "channel evidence changed the direction-local roster digest"
+                )
+            accepted_evidence_sha256 = next_accepted_evidence
+            if accepted_evidence_sha256 is None or not hmac.compare_digest(
+                evidence.accepted_evidence_sha256,
+                accepted_evidence_sha256,
+            ):
+                raise CoordinatorLifecycleError(
+                    "channel evidence changed the accepted-worker evidence digest"
                 )
 
         next_candidate = self._candidate_sha256
@@ -1748,6 +1773,7 @@ class CoordinatorLifecycleSequence:
         self._fence = next_fence
         self._coordinator_pid = next_pid
         self._roster_sha256 = next_roster
+        self._accepted_evidence_sha256 = next_accepted_evidence
         self._candidate_sha256 = next_candidate
         self._next_index += 1
 
@@ -2016,6 +2042,14 @@ class CoordinatorLifecycleTranscript:
             ):
                 raise CoordinatorLifecycleError(
                     "CHANNEL_EVIDENCE does not match the parent-authorized roster"
+                )
+            accepted_evidence_sha256 = self._accepted_evidence_sha256
+            if accepted_evidence_sha256 is None or not hmac.compare_digest(
+                evidence.accepted_evidence_sha256,
+                accepted_evidence_sha256,
+            ):
+                raise CoordinatorLifecycleError(
+                    "CHANNEL_EVIDENCE does not match WORKERS_ACCEPTED evidence"
                 )
             self._channel_evidence_sha256 = evidence.channel_evidence_sha256
             self._channel_evidence_bytes = evidence.channel_evidence_bytes

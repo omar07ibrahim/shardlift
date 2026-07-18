@@ -829,6 +829,18 @@ class UnixFrameListener:
         return self._path
 
     @property
+    def socket_device(self) -> int:
+        """Return the bound pathname's device captured before publication."""
+
+        return self._device
+
+    @property
+    def socket_inode(self) -> int:
+        """Return the bound pathname's inode captured before publication."""
+
+        return self._inode
+
+    @property
     def closed(self) -> bool:
         """Return whether the listening descriptor has been closed."""
 

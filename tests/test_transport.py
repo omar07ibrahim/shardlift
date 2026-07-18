@@ -348,9 +348,12 @@ def test_listener_socket_is_private_and_close_unlinks_only_owned_inode(tmp_path:
     runtime = tmp_path / "runtime"
     listener = UnixFrameListener.bind(runtime, "coordinator.sock")
     socket_path = listener.socket_path
+    bound_metadata = socket_path.lstat()
 
-    assert stat.S_ISSOCK(socket_path.lstat().st_mode)
-    assert stat.S_IMODE(socket_path.lstat().st_mode) == 0o600
+    assert stat.S_ISSOCK(bound_metadata.st_mode)
+    assert stat.S_IMODE(bound_metadata.st_mode) == 0o600
+    assert listener.socket_device == bound_metadata.st_dev
+    assert listener.socket_inode == bound_metadata.st_ino
     assert listener.fileno() >= 0
     listener.close()
     listener.close()
@@ -358,6 +361,8 @@ def test_listener_socket_is_private_and_close_unlinks_only_owned_inode(tmp_path:
     assert listener.path_cleanup_complete
     assert listener.cleanup_complete
     assert listener.fileno() == -1
+    assert listener.socket_device == bound_metadata.st_dev
+    assert listener.socket_inode == bound_metadata.st_ino
     assert not socket_path.exists()
 
     replacement_listener = UnixFrameListener.bind(runtime, "replacement.sock")

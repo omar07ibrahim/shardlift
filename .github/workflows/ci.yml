@@ -148,7 +148,7 @@ jobs:
               'shardlift.checkpoint_store', 'shardlift.checkpoint_writer', \
               'shardlift.checkpoint_recovery', 'shardlift.checkpoint_plans')]"
       - name: Upload verified distributions
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: shardlift-distributions
           path: dist/
@@ -367,7 +367,7 @@ jobs:
             )
           done
       - name: Upload file-fsync evidence bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: shardlift-file-fsync-evidence-${{ github.sha }}
           path: ${{ github.workspace }}/../shardlift-canonical-evidence/uploads/commit-after-file-fsync/
@@ -375,7 +375,7 @@ jobs:
           include-hidden-files: true
           retention-days: 14
       - name: Upload rename evidence bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: shardlift-rename-evidence-${{ github.sha }}
           path: ${{ github.workspace }}/../shardlift-canonical-evidence/uploads/commit-after-rename/
@@ -383,7 +383,7 @@ jobs:
           include-hidden-files: true
           retention-days: 14
       - name: Upload canonical runtime provenance
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: shardlift-canonical-provenance-${{ github.sha }}
           path: ${{ github.workspace }}/../shardlift-canonical-evidence/provenance/

@@ -11,13 +11,14 @@ from __future__ import annotations
 import math
 import os
 import select
+import signal
 import subprocess
 import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from types import TracebackType
-from typing import IO, Final
+from typing import IO, Final, Protocol
 
 DEFAULT_STDERR_LIMIT_BYTES: Final = 64 * 1024
 DEFAULT_TERMINATE_GRACE_SECONDS: Final = 1.0
@@ -30,6 +31,7 @@ _MAX_FILE_DESCRIPTOR: Final = (1 << 31) - 1
 _STDERR_READ_BYTES: Final = 8 * 1024
 _KILL_REAP_SECONDS: Final = 1.0
 _DRAIN_STOP_SECONDS: Final = 1.0
+_SPAWN_ROLLBACK_SECONDS: Final = 1.0
 
 
 class WorkerProcessError(RuntimeError):
@@ -46,6 +48,24 @@ class WorkerSpawnError(WorkerProcessError):
 
 class WorkerTimeoutError(WorkerProcessError, TimeoutError):
     """Raised when an explicit wait deadline expires without altering the child."""
+
+
+class WorkerSpawnObserver(Protocol):
+    """Pin exact process authority immediately after a worker is spawned."""
+
+    def __call__(self, rank: int, pid: int, /) -> None: ...
+
+
+class WorkerSignalSender(Protocol):
+    """Signal one previously observed worker through caller-owned authority."""
+
+    def __call__(
+        self,
+        rank: int,
+        pid: int,
+        selected_signal: signal.Signals,
+        /,
+    ) -> None: ...
 
 
 def _rank(value: object) -> int:
@@ -430,6 +450,19 @@ class _WorkerProcess:
             except ProcessLookupError:
                 self._process.poll()
 
+    def send_if_running(
+        self,
+        selected_signal: signal.Signals,
+        sender: WorkerSignalSender,
+    ) -> None:
+        """Use caller-owned authority to signal this exact observed child."""
+
+        if self._process.poll() is None:
+            try:
+                sender(self.spec.rank, self.pid, selected_signal)
+            except ProcessLookupError:
+                self._process.poll()
+
     @property
     def cleanup_complete(self) -> bool:
         return self._process.returncode is not None and self._drain.lifecycle_complete
@@ -439,12 +472,99 @@ class _WorkerProcess:
         return self._process.returncode is not None
 
 
+def _add_cleanup_note(primary: BaseException, operation: str, error: BaseException) -> None:
+    """Retain bounded rollback detail without replacing ``primary``."""
+
+    try:
+        primary.add_note(f"{operation} reported {type(error).__name__} during worker rollback")
+    except BaseException:
+        pass
+
+
+def _deferred_natural_reap(process: subprocess.Popen[bytes]) -> None:
+    try:
+        process.wait()
+    except BaseException:
+        pass
+
+
+def _start_deferred_reaper(
+    process: subprocess.Popen[bytes],
+    spec: WorkerSpec,
+    primary: BaseException,
+) -> None:
+    try:
+        threading.Thread(
+            target=_deferred_natural_reap,
+            args=(process,),
+            name=f"shardlift-deferred-reaper-rank-{spec.rank}-pid-{process.pid}",
+            daemon=True,
+        ).start()
+    except BaseException as error:
+        _add_cleanup_note(primary, "starting deferred natural reaper", error)
+
+
+def _rollback_partial_spawn(
+    process: subprocess.Popen[bytes],
+    spec: WorkerSpec,
+    primary: BaseException,
+    *,
+    exact_mode: bool,
+    authority_acquired: bool,
+    signal_sender: WorkerSignalSender | None,
+) -> None:
+    """Bound partial-spawn rollback while preserving the exact primary error."""
+
+    stderr = process.stderr
+    if stderr is not None:
+        try:
+            stderr.close()
+        except BaseException as error:
+            _add_cleanup_note(primary, "closing partial worker stderr", error)
+
+    running = True
+    try:
+        running = process.poll() is None
+    except BaseException as error:
+        _add_cleanup_note(primary, "polling partial worker", error)
+    if running and (not exact_mode or authority_acquired):
+        try:
+            if exact_mode:
+                if signal_sender is None:  # pragma: no cover - constructor invariant
+                    raise WorkerProcessError("exact worker rollback lacks its signal sender")
+                signal_sender(spec.rank, process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except ProcessLookupError:
+            try:
+                process.poll()
+            except BaseException as error:
+                _add_cleanup_note(primary, "polling vanished partial worker", error)
+        except BaseException as error:
+            _add_cleanup_note(primary, "signaling partial worker", error)
+
+    try:
+        process.wait(timeout=_SPAWN_ROLLBACK_SECONDS)
+    except subprocess.TimeoutExpired as error:
+        _add_cleanup_note(primary, "bounded partial-worker reap", error)
+        _start_deferred_reaper(process, spec, primary)
+    except BaseException as error:
+        _add_cleanup_note(primary, "reaping partial worker", error)
+        _start_deferred_reaper(process, spec, primary)
+
+
 def _spawn(
     spec: WorkerSpec,
     *,
     pass_fds: tuple[int, ...],
     stderr_limit_bytes: int,
+    spawn_observer: WorkerSpawnObserver | None = None,
+    signal_sender: WorkerSignalSender | None = None,
 ) -> _WorkerProcess:
+    if (spawn_observer is None) != (signal_sender is None):
+        raise WorkerValidationError("spawn_observer and signal_sender must be supplied together")
+    exact_mode = spawn_observer is not None
+    authority_acquired = False
     process = subprocess.Popen(
         spec.argv,
         shell=False,
@@ -456,27 +576,39 @@ def _spawn(
         bufsize=0,
     )
     try:
+        if spawn_observer is not None:
+            spawn_observer(spec.rank, process.pid)
+            authority_acquired = True
         return _WorkerProcess(
             process,
             spec,
             stderr_limit_bytes=stderr_limit_bytes,
         )
-    except BaseException:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
-        if process.stderr is not None:
-            process.stderr.close()
+    except BaseException as primary:
+        _rollback_partial_spawn(
+            process,
+            spec,
+            primary,
+            exact_mode=exact_mode,
+            authority_acquired=authority_acquired,
+            signal_sender=signal_sender,
+        )
         raise
 
 
 class WorkerProcessSet:
-    """Own a set of uniquely ranked children and clean them as one bounded unit."""
+    """Own uniquely ranked children and clean them as one bounded unit.
+
+    Supplying both exact-supervision callbacks makes the observer the launch
+    authority boundary and routes every later TERM/KILL through ``signal_sender``.
+    """
 
     __slots__ = (
         "_closed",
         "_lock",
         "_shutdown_started",
+        "_signal_sender",
+        "_spawn_observer",
         "_stderr_limit_bytes",
         "_terminate_grace_seconds",
         "_workers",
@@ -487,13 +619,25 @@ class WorkerProcessSet:
         *,
         stderr_limit_bytes: int = DEFAULT_STDERR_LIMIT_BYTES,
         terminate_grace_seconds: float = DEFAULT_TERMINATE_GRACE_SECONDS,
+        spawn_observer: WorkerSpawnObserver | None = None,
+        signal_sender: WorkerSignalSender | None = None,
     ) -> None:
+        if (spawn_observer is None) != (signal_sender is None):
+            raise WorkerValidationError(
+                "spawn_observer and signal_sender must be supplied together"
+            )
+        if spawn_observer is not None and not callable(spawn_observer):
+            raise WorkerValidationError("spawn_observer must be callable")
+        if signal_sender is not None and not callable(signal_sender):
+            raise WorkerValidationError("signal_sender must be callable")
         self._stderr_limit_bytes = _stderr_limit(stderr_limit_bytes)
         self._terminate_grace_seconds = _seconds(
             terminate_grace_seconds,
             name="terminate_grace_seconds",
             allow_zero=True,
         )
+        self._spawn_observer = spawn_observer
+        self._signal_sender = signal_sender
         self._workers: dict[int, _WorkerProcess] = {}
         self._closed = False
         self._shutdown_started = False
@@ -539,32 +683,40 @@ class WorkerProcessSet:
                 raise WorkerValidationError("worker process set is closed")
             if spec.rank in self._workers:
                 raise WorkerValidationError(f"rank {spec.rank} was already launched")
+            worker: _WorkerProcess | None = None
+            registered = False
             try:
-                worker = _spawn(
-                    spec,
-                    pass_fds=validated_pass_fds,
-                    stderr_limit_bytes=self._stderr_limit_bytes,
-                )
-            except Exception as error:
-                try:
-                    self._abort_locked()
-                except BaseException as cleanup_error:
-                    error.add_note(
-                        "worker rollback also reported "
-                        f"{type(cleanup_error).__name__} after best-effort cleanup"
+                if self._spawn_observer is None:
+                    worker = _spawn(
+                        spec,
+                        pass_fds=validated_pass_fds,
+                        stderr_limit_bytes=self._stderr_limit_bytes,
                     )
-                raise WorkerSpawnError(f"failed to spawn worker rank {spec.rank}") from error
+                else:
+                    worker = _spawn(
+                        spec,
+                        pass_fds=validated_pass_fds,
+                        stderr_limit_bytes=self._stderr_limit_bytes,
+                        spawn_observer=self._spawn_observer,
+                        signal_sender=self._signal_sender,
+                    )
+                self._workers[spec.rank] = worker
+                registered = True
+                return worker.status()
             except BaseException as error:
+                self._shutdown_started = True
+                if worker is not None and not registered:
+                    try:
+                        self._abort_unregistered(worker)
+                    except BaseException as cleanup_error:
+                        _add_cleanup_note(error, "cleaning unregistered worker", cleanup_error)
                 try:
                     self._abort_locked()
                 except BaseException as cleanup_error:
-                    error.add_note(
-                        "worker rollback also reported "
-                        f"{type(cleanup_error).__name__} after best-effort cleanup"
-                    )
+                    _add_cleanup_note(error, "cleaning worker process set", cleanup_error)
+                if isinstance(error, Exception):
+                    raise WorkerSpawnError(f"failed to spawn worker rank {spec.rank}") from error
                 raise
-            self._workers[spec.rank] = worker
-            return worker.status()
 
     def wait(self, rank: int, *, timeout_seconds: float) -> WorkerStatus:
         """Wait under a caller deadline without terminating a timed-out child."""
@@ -585,6 +737,68 @@ class WorkerProcessSet:
         with self._lock:
             return self._abort_locked()
 
+    def _send_signal(self, worker: _WorkerProcess, selected_signal: signal.Signals) -> None:
+        sender = self._signal_sender
+        if sender is not None:
+            worker.send_if_running(selected_signal, sender)
+        elif selected_signal is signal.SIGTERM:
+            worker.terminate_if_running()
+        elif selected_signal is signal.SIGKILL:
+            worker.kill_if_running()
+        else:  # pragma: no cover - private callers use only TERM and KILL
+            raise WorkerProcessError("unsupported worker cleanup signal")
+
+    def _abort_unregistered(self, worker: _WorkerProcess) -> WorkerStatus:
+        """Best-effort bounded cleanup for a child whose registration failed."""
+
+        first_failure: tuple[BaseException, TracebackType | None] | None = None
+
+        def remember(error: BaseException) -> None:
+            nonlocal first_failure
+            if first_failure is None:
+                first_failure = (error, error.__traceback__)
+
+        try:
+            self._send_signal(worker, signal.SIGTERM)
+        except BaseException as error:
+            remember(error)
+        grace_deadline = time.monotonic() + self._terminate_grace_seconds
+        try:
+            worker.wait_process_until(grace_deadline)
+        except WorkerTimeoutError:
+            pass
+        except BaseException as error:
+            remember(error)
+        for _ in range(2):
+            try:
+                self._send_signal(worker, signal.SIGKILL)
+            except BaseException as error:
+                remember(error)
+                continue
+            break
+        reap_deadline = time.monotonic() + _KILL_REAP_SECONDS
+        try:
+            worker.wait_process_until(reap_deadline)
+        except BaseException as error:
+            remember(error)
+        drain_deadline = time.monotonic() + _DRAIN_STOP_SECONDS
+        try:
+            if worker.process_reaped and not worker.stop_drain_until(drain_deadline):
+                raise WorkerTimeoutError(f"worker rank {worker.spec.rank} stderr drain timed out")
+        except BaseException as error:
+            remember(error)
+        status: WorkerStatus | None = None
+        try:
+            status = worker.status()
+        except BaseException as error:
+            remember(error)
+        if first_failure is not None:
+            failure, traceback = first_failure
+            raise failure.with_traceback(traceback)
+        if status is None:  # pragma: no cover - status failure is remembered
+            raise WorkerProcessError("unregistered worker cleanup status collection failed")
+        return status
+
     def _abort_locked(self) -> tuple[WorkerStatus, ...]:
         if self._closed:
             return tuple(self._workers[rank].status() for rank in sorted(self._workers))
@@ -600,7 +814,7 @@ class WorkerProcessSet:
 
         for worker in workers:
             try:
-                worker.terminate_if_running()
+                self._send_signal(worker, signal.SIGTERM)
             except BaseException as error:
                 remember(error)
         if deadline > time.monotonic():
@@ -615,7 +829,7 @@ class WorkerProcessSet:
         for worker in workers:
             for _ in range(2):
                 try:
-                    worker.kill_if_running()
+                    self._send_signal(worker, signal.SIGKILL)
                 except BaseException as error:
                     remember(error)
                     continue
@@ -684,7 +898,13 @@ class WorkerProcessSet:
         exception: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        self.close()
+        del exception_type, traceback
+        try:
+            self.close()
+        except BaseException as cleanup_error:
+            if exception is None:
+                raise
+            _add_cleanup_note(exception, "closing worker process set", cleanup_error)
 
 
 __all__ = [
@@ -697,7 +917,9 @@ __all__ = [
     "MAX_TERMINATE_GRACE_SECONDS",
     "WorkerProcessError",
     "WorkerProcessSet",
+    "WorkerSignalSender",
     "WorkerSpawnError",
+    "WorkerSpawnObserver",
     "WorkerSpec",
     "WorkerStatus",
     "WorkerTimeoutError",

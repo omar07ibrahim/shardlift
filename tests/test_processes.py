@@ -71,6 +71,63 @@ def _stderr_drain_thread_names() -> set[str]:
     }
 
 
+class _FakeTransactionalWorker:
+    def __init__(self, rank: int, *, status_failure: BaseException | None = None) -> None:
+        self.spec = WorkerSpec(rank, (sys.executable,))
+        self.pid = 20_000 + rank
+        self.returncode: int | None = None
+        self.status_failure = status_failure
+        self.status_calls = 0
+        self.terminate_calls = 0
+        self.kill_calls = 0
+
+    def status(self) -> WorkerStatus:
+        self.status_calls += 1
+        failure = self.status_failure
+        if failure is not None:
+            self.status_failure = None
+            raise failure
+        return WorkerStatus(
+            rank=self.spec.rank,
+            argv=self.spec.argv,
+            pid=self.pid,
+            running=self.returncode is None,
+            returncode=self.returncode,
+            stderr=b"",
+            stderr_bytes_seen=0,
+            stderr_truncated=False,
+            stderr_complete=True,
+            stderr_drain_error=None,
+        )
+
+    def wait_process_until(self, deadline: float) -> None:
+        assert deadline > 0.0
+        if self.returncode is None:
+            raise WorkerTimeoutError("fake worker remains live")
+
+    def stop_drain_until(self, deadline: float) -> bool:
+        assert deadline > 0.0
+        return True
+
+    def terminate_if_running(self) -> None:
+        if self.returncode is None:
+            self.terminate_calls += 1
+            self.returncode = -signal.SIGTERM
+
+    def kill_if_running(self) -> None:
+        if self.returncode is None:
+            self.kill_calls += 1
+            self.returncode = -signal.SIGKILL
+
+    @property
+    def process_reaped(self) -> bool:
+        return self.returncode is not None
+
+    @property
+    def cleanup_complete(self) -> bool:
+        return self.returncode is not None
+
+
 def test_worker_spec_copies_argv_and_is_frozen() -> None:
     mutable = [sys.executable, "-I", "-c", "pass"]
     spec = WorkerSpec(3, mutable)
@@ -126,6 +183,26 @@ def test_process_set_rejects_invalid_stderr_limit(limit: object) -> None:
 def test_process_set_rejects_invalid_termination_grace(grace: object) -> None:
     with pytest.raises(WorkerValidationError, match="terminate_grace_seconds"):
         WorkerProcessSet(terminate_grace_seconds=cast(float, grace))
+
+
+def test_exact_supervision_callbacks_are_required_as_one_callable_pair() -> None:
+    def observer(rank: int, pid: int) -> None:
+        del rank, pid
+
+    def sender(rank: int, pid: int, selected_signal: signal.Signals) -> None:
+        del rank, pid, selected_signal
+
+    with pytest.raises(WorkerValidationError, match="supplied together"):
+        WorkerProcessSet(spawn_observer=observer)
+    with pytest.raises(WorkerValidationError, match="supplied together"):
+        WorkerProcessSet(signal_sender=sender)
+    with pytest.raises(WorkerValidationError, match="spawn_observer must be callable"):
+        WorkerProcessSet(spawn_observer=cast(Any, 7), signal_sender=sender)
+    with pytest.raises(WorkerValidationError, match="signal_sender must be callable"):
+        WorkerProcessSet(spawn_observer=observer, signal_sender=cast(Any, 7))
+
+    workers = WorkerProcessSet(spawn_observer=observer, signal_sender=sender)
+    assert workers.close() == ()
 
 
 def test_launch_uses_isolated_standard_streams_and_closes_unlisted_descriptors() -> None:
@@ -1052,6 +1129,316 @@ while True:
     assert workers.closed
     assert workers.status(0).returncode == -signal.SIGKILL
     _assert_reaped(launched.pid)
+
+
+def test_launch_status_failure_is_transactional_and_retains_exact_cause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = LookupError("injected initial status failure")
+    fake = _FakeTransactionalWorker(3, status_failure=primary)
+
+    def fake_spawn(
+        spec: WorkerSpec,
+        *,
+        pass_fds: tuple[int, ...],
+        stderr_limit_bytes: int,
+    ) -> processes_module._WorkerProcess:
+        assert (spec.rank, pass_fds) == (3, ())
+        assert stderr_limit_bytes > 0
+        return cast(processes_module._WorkerProcess, fake)
+
+    monkeypatch.setattr(processes_module, "_spawn", fake_spawn)
+    workers = WorkerProcessSet()
+    with pytest.raises(WorkerSpawnError) as captured:
+        workers.launch(3, _python("pass"))
+
+    assert captured.value.__cause__ is primary
+    assert workers.closed
+    assert workers.pids == (fake.pid,)
+    assert fake.terminate_calls == 1
+    assert fake.kill_calls == 0
+    assert fake.status_calls == 2
+    assert workers.status(3).returncode == -signal.SIGTERM
+
+
+def test_launch_registration_failure_cleans_unregistered_worker_and_prior_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = MemoryError("injected worker registration failure")
+    fake = _FakeTransactionalWorker(5)
+
+    class RejectingWorkerMap(dict[int, processes_module._WorkerProcess]):
+        def __setitem__(self, key: int, value: processes_module._WorkerProcess) -> None:
+            del key, value
+            raise primary
+
+    def fake_spawn(
+        spec: WorkerSpec,
+        *,
+        pass_fds: tuple[int, ...],
+        stderr_limit_bytes: int,
+    ) -> processes_module._WorkerProcess:
+        del spec, pass_fds, stderr_limit_bytes
+        return cast(processes_module._WorkerProcess, fake)
+
+    monkeypatch.setattr(processes_module, "_spawn", fake_spawn)
+    workers = WorkerProcessSet()
+    cast(Any, workers)._workers = RejectingWorkerMap()
+    with pytest.raises(WorkerSpawnError) as captured:
+        workers.launch(5, _python("pass"))
+
+    assert captured.value.__cause__ is primary
+    assert workers.closed
+    assert workers.pids == ()
+    assert fake.terminate_calls == 1
+    assert fake.kill_calls == 0
+    assert fake.status_calls == 1
+
+
+def test_exact_observer_failure_closes_capability_and_only_waits_boundedly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = GeneratorExit("injected observer cancellation")
+
+    class Pipe:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class PartialProcess:
+        pid = 31_337
+
+        def __init__(self) -> None:
+            self.stderr = Pipe()
+            self.kill_calls = 0
+            self.wait_timeouts: list[float | None] = []
+
+        def poll(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            self.kill_calls += 1
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.wait_timeouts.append(timeout)
+            assert timeout is not None
+            raise subprocess.TimeoutExpired(("fake-worker",), timeout)
+
+    process = PartialProcess()
+    deferred: list[tuple[int, BaseException]] = []
+    signal_calls: list[tuple[int, int, signal.Signals]] = []
+
+    def fake_popen(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return process
+
+    def observer(rank: int, pid: int) -> NoReturn:
+        assert (rank, pid) == (7, process.pid)
+        raise primary
+
+    def sender(rank: int, pid: int, selected_signal: signal.Signals) -> None:
+        signal_calls.append((rank, pid, selected_signal))
+
+    def defer(
+        selected: subprocess.Popen[bytes],
+        spec: WorkerSpec,
+        error: BaseException,
+    ) -> None:
+        assert selected is cast(Any, process)
+        deferred.append((spec.rank, error))
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(processes_module, "_start_deferred_reaper", defer)
+    with pytest.raises(GeneratorExit) as captured:
+        processes_module._spawn(
+            WorkerSpec(7, _python("pass")),
+            pass_fds=(),
+            stderr_limit_bytes=32,
+            spawn_observer=observer,
+            signal_sender=sender,
+        )
+
+    assert captured.value is primary
+    assert process.stderr.closed
+    assert process.kill_calls == 0
+    assert process.wait_timeouts == [processes_module._SPAWN_ROLLBACK_SECONDS]
+    assert signal_calls == []
+    assert deferred == [(7, primary)]
+
+
+def test_partial_spawn_signal_failure_never_masks_initialization_primary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = ValueError("injected worker initialization primary")
+    secondary = RuntimeError("injected exact signal failure")
+
+    class Pipe:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class PartialProcess:
+        pid = 31_338
+
+        def __init__(self) -> None:
+            self.stderr = Pipe()
+            self.kill_calls = 0
+            self.wait_timeouts: list[float | None] = []
+
+        def poll(self) -> None:
+            return None
+
+        def kill(self) -> None:
+            self.kill_calls += 1
+            raise AssertionError("exact mode used raw Popen.kill")
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.wait_timeouts.append(timeout)
+            return -signal.SIGKILL
+
+    process = PartialProcess()
+    observed: list[tuple[int, int]] = []
+    signals: list[tuple[int, int, signal.Signals]] = []
+
+    def fake_popen(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        return process
+
+    def observer(rank: int, pid: int) -> None:
+        observed.append((rank, pid))
+
+    def sender(rank: int, pid: int, selected_signal: signal.Signals) -> NoReturn:
+        signals.append((rank, pid, selected_signal))
+        raise secondary
+
+    def fail_initialization(*args: Any, **kwargs: Any) -> NoReturn:
+        del args, kwargs
+        assert observed == [(8, process.pid)]
+        raise primary
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(processes_module, "_WorkerProcess", fail_initialization)
+    with pytest.raises(ValueError) as captured:
+        processes_module._spawn(
+            WorkerSpec(8, _python("pass")),
+            pass_fds=(),
+            stderr_limit_bytes=32,
+            spawn_observer=observer,
+            signal_sender=sender,
+        )
+
+    assert captured.value is primary
+    assert process.stderr.closed
+    assert process.kill_calls == 0
+    assert process.wait_timeouts == [processes_module._SPAWN_ROLLBACK_SECONDS]
+    assert signals == [(8, process.pid, signal.SIGKILL)]
+    assert "RuntimeError" in " ".join(getattr(primary, "__notes__", ()))
+
+
+def test_exact_mode_uses_callbacks_for_partial_multirank_rollback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = RuntimeError("injected second-rank initialization failure")
+    observed: list[tuple[int, int]] = []
+    sent: list[tuple[int, int, signal.Signals]] = []
+    spawned: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+    real_worker_init = processes_module._WorkerProcess.__init__
+
+    def recording_popen(*args: Any, **kwargs: Any) -> Any:
+        process = real_popen(*args, **kwargs)
+        spawned.append(process)
+        return process
+
+    def observer(rank: int, pid: int) -> None:
+        observed.append((rank, pid))
+
+    def sender(rank: int, pid: int, selected_signal: signal.Signals) -> None:
+        assert (rank, pid) in observed
+        sent.append((rank, pid, selected_signal))
+        os.kill(pid, selected_signal)
+
+    def init_or_fail(
+        worker: processes_module._WorkerProcess,
+        process: subprocess.Popen[bytes],
+        spec: WorkerSpec,
+        *,
+        stderr_limit_bytes: int,
+    ) -> None:
+        if spec.rank == 1:
+            assert observed[-1] == (1, process.pid)
+            raise primary
+        real_worker_init(
+            worker,
+            process,
+            spec,
+            stderr_limit_bytes=stderr_limit_bytes,
+        )
+
+    def forbid_raw_signal(process: subprocess.Popen[bytes]) -> NoReturn:
+        del process
+        raise AssertionError("exact mode reached a raw Popen signal")
+
+    monkeypatch.setattr(processes_module._WorkerProcess, "__init__", init_or_fail)
+    monkeypatch.setattr(real_popen, "terminate", forbid_raw_signal)
+    monkeypatch.setattr(real_popen, "kill", forbid_raw_signal)
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    code = """
+import os
+import signal
+import time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.write(2, b'ready\\n')
+while True:
+    time.sleep(1)
+"""
+    workers = WorkerProcessSet(
+        terminate_grace_seconds=0.02,
+        spawn_observer=observer,
+        signal_sender=sender,
+    )
+    first = workers.launch(0, _python(code))
+    _wait_for_stderr(workers, 0, b"ready")
+    with pytest.raises(WorkerSpawnError) as captured:
+        workers.launch(1, _python("import time; time.sleep(10)"))
+
+    assert captured.value.__cause__ is primary
+    assert workers.closed
+    assert len(spawned) == 2
+    second_pid = spawned[1].pid
+    assert observed == [(0, first.pid), (1, second_pid)]
+    assert (1, second_pid, signal.SIGKILL) in sent
+    assert (0, first.pid, signal.SIGTERM) in sent
+    assert (0, first.pid, signal.SIGKILL) in sent
+    assert workers.status(0).returncode == -signal.SIGKILL
+    _assert_reaped(first.pid)
+    _assert_reaped(second_pid)
+
+
+def test_context_exit_preserves_body_cancellation_when_close_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = KeyboardInterrupt("injected body cancellation")
+    cleanup = RuntimeError("injected context cleanup failure")
+    close_calls = 0
+
+    def fail_close(workers: WorkerProcessSet) -> NoReturn:
+        nonlocal close_calls
+        del workers
+        close_calls += 1
+        raise cleanup
+
+    monkeypatch.setattr(WorkerProcessSet, "close", fail_close)
+    workers = WorkerProcessSet()
+    with pytest.raises(KeyboardInterrupt) as captured:
+        with workers:
+            raise primary
+
+    assert captured.value is primary
+    assert close_calls == 1
+    assert "RuntimeError" in " ".join(getattr(primary, "__notes__", ()))
 
 
 def test_wait_validates_rank_and_timeout_without_changing_process_set() -> None:

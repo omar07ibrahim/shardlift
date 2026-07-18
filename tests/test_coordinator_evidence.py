@@ -6,12 +6,17 @@ import subprocess
 import sys
 from dataclasses import fields, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
 import shardlift.coordinator_evidence as coordinator_evidence_module
-from shardlift.canonical import JSONValue, decode_canonical_json, encode_canonical_json
+from shardlift.canonical import (
+    CanonicalJSONError,
+    JSONValue,
+    decode_canonical_json,
+    encode_canonical_json,
+)
 from shardlift.coordinator_evidence import (
     ACCEPTED_WORKER_EVIDENCE_SCHEMA,
     CHANNEL_EVIDENCE_SCHEMA,
@@ -49,6 +54,9 @@ from shardlift.coordinator_wire import (
 from shardlift.messages import ControlKind, ControlMessage, encode_control_message
 from shardlift.processes import MAX_ARG_BYTES
 from shardlift.protocol import Envelope
+
+if TYPE_CHECKING:
+    from shardlift.local_cluster import LocalStepCoordinatorEvidence
 
 RUN_ID = "a" * 64
 OTHER_RUN_ID = "1" * 64
@@ -189,6 +197,60 @@ def _snapshot(
     }
     values.update(changes)
     return ChannelEvidenceSnapshot(**cast(Any, values))
+
+
+def _local_evidence(context: ChannelEvidenceContext) -> LocalStepCoordinatorEvidence:
+    from shardlift.local_cluster import (
+        CoordinatorWorkerEvidence,
+        LocalStepCoordinatorEvidence,
+    )
+
+    return LocalStepCoordinatorEvidence(
+        cleanup_attempted=True,
+        listener_created=True,
+        listener_closed=True,
+        listener_path_cleanup_complete=True,
+        inflight_transport_present=False,
+        inflight_transport_closed=None,
+        roster_authenticated=True,
+        acceptance_complete=True,
+        workers=tuple(
+            CoordinatorWorkerEvidence(
+                rank=rank,
+                peer_pid=worker.pid,
+                peer_uid=worker.uid,
+                peer_gid=worker.gid,
+                sent_frame_bytes=100 + rank,
+                received_frame_bytes=200 + rank,
+                channel_closed=True,
+                hello_envelope=Envelope(
+                    run_id=context.run_id,
+                    session_id=context.session_id,
+                    membership_epoch=context.membership_epoch,
+                    worker_id=f"worker-{rank:03d}",
+                    rank=rank,
+                    world_size=context.world_size,
+                    step=0,
+                ),
+                hello_control_sha256=_hello_control_sha256(context, worker),
+            )
+            for rank, worker in enumerate(context.workers)
+        ),
+        cleanup_errors=(),
+        cleanup_errors_truncated=False,
+    )
+
+
+def _unchecked_snapshot(
+    source: ChannelEvidenceSnapshot,
+    **changes: object,
+) -> ChannelEvidenceSnapshot:
+    snapshot = object.__new__(ChannelEvidenceSnapshot)
+    for evidence_field in fields(source):
+        object.__setattr__(snapshot, evidence_field.name, getattr(source, evidence_field.name))
+    for name, value in changes.items():
+        object.__setattr__(snapshot, name, value)
+    return snapshot
 
 
 def _step_channel_bytes(
@@ -443,6 +505,44 @@ def test_context_deep_snapshots_ready_and_roster_aliases() -> None:
     accepted_worker_evidence_sha256(_snapshot(context), context)
 
 
+def test_trusted_context_boundaries_reject_wrong_exact_and_incomplete_inputs() -> None:
+    trusted = _context()
+
+    with pytest.raises(CoordinatorEvidenceError, match="exact ChannelEvidenceContext"):
+        coordinator_evidence_module._context_identity(cast(Any, object()))
+    with pytest.raises(CoordinatorEvidenceError, match="exact ReadyLifecyclePayload"):
+        ChannelEvidenceContext(ready=cast(Any, object()), roster=trusted.roster)
+
+    invalid_ready = _ready()
+    object.__setattr__(invalid_ready, "coordinator_pid", 0)
+    with pytest.raises(CoordinatorEvidenceError, match="READY authority is invalid"):
+        ChannelEvidenceContext(ready=invalid_ready, roster=trusted.roster)
+
+    with pytest.raises(CoordinatorEvidenceError, match="exact RosterLifecyclePayload"):
+        ChannelEvidenceContext(ready=trusted.ready, roster=cast(Any, object()))
+    with pytest.raises(CoordinatorEvidenceError, match="exact ChannelEvidenceContext"):
+        ChannelEvidenceExpectations(
+            context=cast(Any, object()),
+            candidate_sha256=CANDIDATE_SHA256,
+            accepted_evidence_sha256="0" * 64,
+        )
+
+    incomplete = object.__new__(ChannelEvidenceContext)
+    object.__setattr__(incomplete, "ready", trusted.ready)
+    object.__setattr__(incomplete, "roster", trusted.roster)
+    with pytest.raises(CoordinatorEvidenceError, match="context is incomplete"):
+        ChannelEvidenceExpectations(
+            context=incomplete,
+            candidate_sha256=CANDIDATE_SHA256,
+            accepted_evidence_sha256="0" * 64,
+        )
+
+    with pytest.raises(CoordinatorEvidenceError, match="READY authority must be exact"):
+        coordinator_evidence_module._copy_ready(cast(Any, object()))
+    with pytest.raises(CoordinatorEvidenceError, match="ROSTER authority must be exact"):
+        coordinator_evidence_module._copy_roster(cast(Any, object()))
+
+
 def test_context_rejects_authority_mutation_during_deep_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -457,6 +557,28 @@ def test_context_rejects_authority_mutation_during_deep_snapshot(
         copy_calls += 1
         if copy_calls == 1:
             object.__setattr__(ready, "socket_inode", 999)
+        return copied
+
+    monkeypatch.setattr(coordinator_evidence_module, "_copy_ready", racing_copy_ready)
+
+    with pytest.raises(CoordinatorEvidenceError, match="changed while being snapshotted"):
+        ChannelEvidenceContext(ready=ready, roster=roster)
+
+
+def test_context_rejects_a_detached_ready_copy_that_changes_during_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready = _ready()
+    roster = _context(ready=ready).roster
+    original_copy_ready = coordinator_evidence_module._copy_ready
+    copy_calls = 0
+
+    def racing_copy_ready(value: ReadyLifecyclePayload) -> ReadyLifecyclePayload:
+        nonlocal copy_calls
+        copied = original_copy_ready(value)
+        copy_calls += 1
+        if copy_calls == 2:
+            object.__setattr__(copied, "socket_inode", 999)
         return copied
 
     monkeypatch.setattr(coordinator_evidence_module, "_copy_ready", racing_copy_ready)
@@ -487,6 +609,78 @@ def test_expectations_reject_context_mutation_during_deep_snapshot(
         )
 
 
+def test_expectations_reject_a_nonidentical_detached_context_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _context()
+    different = _context(ready=_ready(socket_inode=999))
+    accepted = expected_accepted_worker_evidence_sha256(context)
+    original_copy_context = coordinator_evidence_module._copy_context
+    copy_calls = 0
+
+    def mismatched_copy_context(value: ChannelEvidenceContext) -> ChannelEvidenceContext:
+        nonlocal copy_calls
+        copy_calls += 1
+        if copy_calls == 2:
+            return different
+        return original_copy_context(value)
+
+    monkeypatch.setattr(coordinator_evidence_module, "_copy_context", mismatched_copy_context)
+
+    with pytest.raises(CoordinatorEvidenceError, match="expectations changed while"):
+        ChannelEvidenceExpectations(
+            context=context,
+            candidate_sha256=CANDIDATE_SHA256,
+            accepted_evidence_sha256=accepted,
+        )
+
+
+def test_context_copy_rejects_source_mutation_after_snapshot_inputs_are_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _context()
+    original_copy_roster = coordinator_evidence_module._copy_roster
+    copy_calls = 0
+
+    def racing_copy_roster(value: RosterLifecyclePayload) -> RosterLifecyclePayload:
+        nonlocal copy_calls
+        copied = original_copy_roster(value)
+        copy_calls += 1
+        if copy_calls == 3:
+            object.__setattr__(context.ready, "socket_inode", 999)
+        return copied
+
+    monkeypatch.setattr(coordinator_evidence_module, "_copy_roster", racing_copy_roster)
+
+    with pytest.raises(CoordinatorEvidenceError, match="context changed while"):
+        coordinator_evidence_module._copy_context(context)
+
+
+def test_expectations_copy_rejects_identity_mutation_after_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, expectations, _ = _material()
+    original_validate = coordinator_evidence_module._validated_expectations
+    validation_calls = 0
+
+    def racing_validate(value: object) -> ChannelEvidenceExpectations:
+        nonlocal validation_calls
+        trusted = original_validate(value)
+        validation_calls += 1
+        if validation_calls == 2:
+            object.__setattr__(trusted, "_identity", ())
+        return trusted
+
+    monkeypatch.setattr(
+        coordinator_evidence_module,
+        "_validated_expectations",
+        racing_validate,
+    )
+
+    with pytest.raises(CoordinatorEvidenceError, match="expectations changed while"):
+        coordinator_evidence_module._copy_expectations(expectations)
+
+
 def test_encode_uses_an_operation_local_expectations_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -513,6 +707,34 @@ def test_encode_uses_an_operation_local_expectations_snapshot(
     )
 
     assert _document(encoded)["candidate_sha256"] == CANDIDATE_SHA256
+
+
+def test_encode_rejects_wrong_exact_and_incomplete_expectations() -> None:
+    context = _context()
+    snapshot = _snapshot(context)
+    step_channel_bytes = _step_channel_bytes(context.world_size)
+
+    with pytest.raises(CoordinatorEvidenceError, match="exact ChannelEvidenceExpectations"):
+        encode_channel_evidence(
+            snapshot,
+            cast(Any, object()),
+            step_channel_bytes=step_channel_bytes,
+        )
+
+    incomplete = object.__new__(ChannelEvidenceExpectations)
+    object.__setattr__(incomplete, "context", context)
+    object.__setattr__(incomplete, "candidate_sha256", CANDIDATE_SHA256)
+    object.__setattr__(
+        incomplete,
+        "accepted_evidence_sha256",
+        expected_accepted_worker_evidence_sha256(context),
+    )
+    with pytest.raises(CoordinatorEvidenceError, match="expectations are incomplete"):
+        encode_channel_evidence(
+            snapshot,
+            incomplete,
+            step_channel_bytes=step_channel_bytes,
+        )
 
 
 def test_snapshot_rejects_mutation_during_validation(
@@ -671,6 +893,7 @@ def test_expectations_deep_snapshot_their_input_context() -> None:
         ({"cleanup_attempted": 1}, "exact boolean"),
         ({"cleanup_errors": []}, "exact tuple"),
         ({"workers": []}, "non-empty exact tuple"),
+        ({"workers": (object(),)}, "exact ChannelWorkerEvidence"),
     ],
 )
 def test_snapshot_rejects_invalid_authentication_and_resource_semantics(
@@ -705,6 +928,16 @@ def test_worker_evidence_rejects_type_and_transport_bound_violations(
 ) -> None:
     with pytest.raises(CoordinatorEvidenceError, match=match):
         _worker(_context(), 0, **cast(Any, changes))
+
+
+def test_worker_evidence_requires_an_exact_rank_consistent_hello() -> None:
+    context = _context()
+    with pytest.raises(CoordinatorEvidenceError, match="exact ChannelHelloEvidence"):
+        _worker(context, 0, hello=object())
+
+    mismatched = replace(_worker(context, 1).hello, rank=0, worker_id="worker-000")
+    with pytest.raises(CoordinatorEvidenceError, match="differs from its HELLO rank"):
+        _worker(context, 1, hello=mismatched)
 
 
 @pytest.mark.parametrize(
@@ -752,6 +985,37 @@ def test_step_channel_byte_encoder_requires_exact_complete_rank_ordered_tuple() 
                 expectations,
                 step_channel_bytes=cast(Any, invalid),
             )
+
+
+@pytest.mark.parametrize("mutation_phase", ["validation", "copy"])
+def test_step_channel_byte_snapshot_rejects_mutation_in_each_copy_phase(
+    monkeypatch: pytest.MonkeyPatch,
+    mutation_phase: str,
+) -> None:
+    context, snapshot, expectations, _ = _material()
+    source = _step_channel_bytes(context.world_size)
+    source_ids = {id(item) for item in source}
+    original_post_init = StepChannelByteEvidence.__post_init__
+    mutated = False
+
+    def racing_post_init(value: StepChannelByteEvidence) -> None:
+        nonlocal mutated
+        original_post_init(value)
+        is_target = (mutation_phase == "validation" and value is source[0]) or (
+            mutation_phase == "copy" and id(value) not in source_ids
+        )
+        if is_target and not mutated:
+            object.__setattr__(source[0], "sent_frame_bytes", 3)
+            mutated = True
+
+    monkeypatch.setattr(StepChannelByteEvidence, "__post_init__", racing_post_init)
+
+    with pytest.raises(CoordinatorEvidenceError, match="changed while being snapshotted"):
+        encode_channel_evidence(
+            snapshot,
+            expectations,
+            step_channel_bytes=source,
+        )
 
 
 @pytest.mark.parametrize(
@@ -867,6 +1131,68 @@ def test_decoded_evidence_deep_snapshots_step_channel_byte_values() -> None:
 
 
 @pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ("workers_list", "non-empty exact tuple"),
+        ("worker_object", "exact ChannelWorkerEvidence"),
+        ("hello_object", "exact ChannelHelloEvidence"),
+        ("cleanup_list", "cleanup_errors must be an exact tuple"),
+    ],
+)
+def test_snapshot_observation_rejects_unvalidated_nested_aliases(
+    change: str,
+    match: str,
+) -> None:
+    source = _snapshot()
+    if change == "workers_list":
+        forged = _unchecked_snapshot(source, workers=list(source.workers))
+    elif change == "worker_object":
+        forged = _unchecked_snapshot(source, workers=(object(),))
+    elif change == "hello_object":
+        worker = object.__new__(ChannelWorkerEvidence)
+        for worker_field in fields(source.workers[0]):
+            object.__setattr__(
+                worker,
+                worker_field.name,
+                getattr(source.workers[0], worker_field.name),
+            )
+        object.__setattr__(worker, "hello", object())
+        forged = _unchecked_snapshot(
+            source,
+            workers=(worker, *source.workers[1:]),
+        )
+    else:
+        forged = _unchecked_snapshot(source, cleanup_errors=[])
+
+    with pytest.raises(CoordinatorEvidenceError, match=match):
+        coordinator_evidence_module._snapshot_observation(forged)
+
+    with pytest.raises(CoordinatorEvidenceError, match="exact ChannelEvidenceSnapshot"):
+        coordinator_evidence_module._snapshot_observation(object())
+
+
+def test_snapshot_copy_rejects_source_mutation_after_nested_values_are_copied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot = _snapshot()
+    original_copy_worker = coordinator_evidence_module._copy_worker
+    mutated = False
+
+    def racing_copy_worker(value: ChannelWorkerEvidence) -> ChannelWorkerEvidence:
+        nonlocal mutated
+        copied = original_copy_worker(value)
+        if not mutated:
+            object.__setattr__(snapshot, "cleanup_attempted", False)
+            mutated = True
+        return copied
+
+    monkeypatch.setattr(coordinator_evidence_module, "_copy_worker", racing_copy_worker)
+
+    with pytest.raises(CoordinatorEvidenceError, match="snapshot changed while"):
+        coordinator_evidence_module._copy_snapshot(snapshot)
+
+
+@pytest.mark.parametrize(
     "field",
     ["peer_pid", "peer_uid", "peer_gid", "hello", "hello_control_sha256"],
 )
@@ -901,8 +1227,25 @@ def test_workers_must_be_rank_ordered_and_cover_trusted_world() -> None:
     with pytest.raises(CoordinatorEvidenceError, match="world_size"):
         accepted_worker_evidence_sha256(_snapshot(context, workers=short), context)
 
+    internally_consistent_short = tuple(
+        _worker(
+            context,
+            rank,
+            hello=replace(
+                _worker(context, rank).hello,
+                world_size=2,
+            ),
+        )
+        for rank in range(2)
+    )
+    short_snapshot = _snapshot(context, workers=internally_consistent_short)
+    with pytest.raises(CoordinatorEvidenceError, match="trusted world_size"):
+        accepted_worker_evidence_sha256(short_snapshot, context)
+
 
 def test_cleanup_errors_are_closed_bounded_unicode_scalars() -> None:
+    with pytest.raises(CoordinatorEvidenceError, match="exact string"):
+        _snapshot(cleanup_errors=(cast(Any, object()),))
     with pytest.raises(CoordinatorEvidenceError, match="1 to"):
         _snapshot(cleanup_errors=("",))
     with pytest.raises(CoordinatorEvidenceError, match="1 to"):
@@ -1008,6 +1351,97 @@ def test_final_encoding_rejects_wrong_workers_accepted_anchor() -> None:
     assert snapshot.acceptance_complete
 
 
+def test_final_encoding_rechecks_the_accepted_anchor_at_the_commit_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context, snapshot, expectations, _ = _material()
+
+    def wrong_accepted_anchor(*args: object, **kwargs: object) -> str:
+        return "0" * 64
+
+    monkeypatch.setattr(
+        coordinator_evidence_module,
+        "accepted_worker_evidence_sha256",
+        wrong_accepted_anchor,
+    )
+
+    with pytest.raises(CoordinatorEvidenceError, match="WORKERS_ACCEPTED"):
+        encode_channel_evidence(
+            snapshot,
+            expectations,
+            step_channel_bytes=_step_channel_bytes(context.world_size),
+        )
+
+
+@pytest.mark.parametrize(
+    ("canonical_message", "expected_type"),
+    [
+        ("invalid scalar", CoordinatorEvidenceError),
+        ("exceeds maximum items", CoordinatorEvidenceLimitError),
+    ],
+)
+def test_final_encoding_maps_canonical_failures_without_losing_limit_semantics(
+    monkeypatch: pytest.MonkeyPatch,
+    canonical_message: str,
+    expected_type: type[CoordinatorEvidenceError],
+) -> None:
+    context, snapshot, expectations, _ = _material()
+
+    def reject_final_document(
+        value: JSONValue,
+        *,
+        max_bytes: int,
+        max_depth: int,
+        max_items: int,
+    ) -> bytes:
+        if type(value) is dict and value.get("schema") == CHANNEL_EVIDENCE_SCHEMA:
+            raise CanonicalJSONError(canonical_message)
+        return encode_canonical_json(
+            value,
+            max_bytes=max_bytes,
+            max_depth=max_depth,
+            max_items=max_items,
+        )
+
+    monkeypatch.setattr(
+        coordinator_evidence_module,
+        "encode_canonical_json",
+        reject_final_document,
+    )
+
+    with pytest.raises(CoordinatorEvidenceError) as captured:
+        encode_channel_evidence(
+            snapshot,
+            expectations,
+            step_channel_bytes=_step_channel_bytes(context.world_size),
+        )
+    assert type(captured.value) is expected_type
+
+
+def test_decoded_evidence_requires_cleanup_and_accepted_continuity() -> None:
+    context = _context()
+    snapshot = _snapshot(context)
+    accepted = accepted_worker_evidence_sha256(snapshot, context)
+    step_channel_bytes = _step_channel_bytes(context.world_size)
+
+    with pytest.raises(CoordinatorEvidenceError, match="record attempted cleanup"):
+        CoordinatorChannelEvidence(
+            context=context,
+            candidate_sha256=CANDIDATE_SHA256,
+            accepted_evidence_sha256=accepted,
+            snapshot=replace(snapshot, cleanup_attempted=False),
+            step_channel_bytes=step_channel_bytes,
+        )
+    with pytest.raises(CoordinatorEvidenceError, match="accepted worker identity"):
+        CoordinatorChannelEvidence(
+            context=context,
+            candidate_sha256=CANDIDATE_SHA256,
+            accepted_evidence_sha256="0" * 64,
+            snapshot=snapshot,
+            step_channel_bytes=step_channel_bytes,
+        )
+
+
 @pytest.mark.parametrize(
     ("key", "value"),
     [
@@ -1031,6 +1465,24 @@ def test_decode_rejects_every_tampered_authority_binding(
 
     with pytest.raises(CoordinatorEvidenceError, match=key):
         decode_channel_evidence(_encoded_document(document), expectations)
+
+
+def test_decode_rechecks_accepted_continuity_before_constructing_the_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, expectations, encoded = _material()
+
+    def wrong_accepted_anchor(*args: object, **kwargs: object) -> str:
+        return "0" * 64
+
+    monkeypatch.setattr(
+        coordinator_evidence_module,
+        "accepted_worker_evidence_sha256",
+        wrong_accepted_anchor,
+    )
+
+    with pytest.raises(CoordinatorEvidenceError, match="WORKERS_ACCEPTED identity"):
+        decode_channel_evidence(encoded, expectations)
 
 
 def test_cleanup_complete_is_derived_and_never_encoded() -> None:
@@ -1234,47 +1686,42 @@ def test_accepted_anchor_rejects_hello_control_hash_not_rederived_from_ready() -
         accepted_worker_evidence_sha256(snapshot, context)
 
 
-def test_local_adapter_round_trips_exact_local_evidence_without_aliases() -> None:
-    from shardlift.local_cluster import (
-        CoordinatorWorkerEvidence,
-        LocalStepCoordinatorEvidence,
-    )
-
+def test_expected_anchor_maps_control_and_canonical_encoder_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     context = _context()
-    local = LocalStepCoordinatorEvidence(
-        cleanup_attempted=True,
-        listener_created=True,
-        listener_closed=True,
-        listener_path_cleanup_complete=True,
-        inflight_transport_present=False,
-        inflight_transport_closed=None,
-        roster_authenticated=True,
-        acceptance_complete=True,
-        workers=tuple(
-            CoordinatorWorkerEvidence(
-                rank=rank,
-                peer_pid=worker.pid,
-                peer_uid=worker.uid,
-                peer_gid=worker.gid,
-                sent_frame_bytes=100 + rank,
-                received_frame_bytes=200 + rank,
-                channel_closed=True,
-                hello_envelope=Envelope(
-                    run_id=context.run_id,
-                    session_id=context.session_id,
-                    membership_epoch=context.membership_epoch,
-                    worker_id=f"worker-{rank:03d}",
-                    rank=rank,
-                    world_size=context.world_size,
-                    step=0,
-                ),
-                hello_control_sha256=_hello_control_sha256(context, worker),
-            )
-            for rank, worker in enumerate(context.workers)
-        ),
-        cleanup_errors=(),
-        cleanup_errors_truncated=False,
+
+    def reject_control_message(*args: object, **kwargs: object) -> bytes:
+        raise ValueError("synthetic invalid HELLO")
+
+    monkeypatch.setattr(
+        coordinator_evidence_module,
+        "encode_control_message",
+        reject_control_message,
     )
+    with pytest.raises(CoordinatorEvidenceError, match="cannot reconstruct the exact HELLO"):
+        coordinator_evidence_module._expected_hello_control_sha256(
+            model_schema_sha256=context.ready.model_schema_sha256,
+            worker=context.workers[0],
+        )
+
+    monkeypatch.undo()
+
+    def reject_canonical_json(*args: object, **kwargs: object) -> bytes:
+        raise CanonicalJSONError("synthetic invalid scalar")
+
+    monkeypatch.setattr(
+        coordinator_evidence_module,
+        "encode_canonical_json",
+        reject_canonical_json,
+    )
+    with pytest.raises(CoordinatorEvidenceError, match="cannot be canonically encoded"):
+        expected_accepted_worker_evidence_sha256(context)
+
+
+def test_local_adapter_round_trips_exact_local_evidence_without_aliases() -> None:
+    context = _context()
+    local = _local_evidence(context)
     snapshot = snapshot_local_step_coordinator_evidence(local, context)
     accepted = accepted_local_step_coordinator_evidence_sha256(local, context)
     expectations = ChannelEvidenceExpectations(
@@ -1294,6 +1741,67 @@ def test_local_adapter_round_trips_exact_local_evidence_without_aliases() -> Non
     object.__setattr__(local.workers[0].hello_envelope, "step", 1)
     assert snapshot.workers[0].hello.step == 0
     assert decode_channel_evidence(encoded, expectations).snapshot == snapshot
+
+
+@pytest.mark.parametrize(
+    ("change", "match"),
+    [
+        ("workers_list", "local workers must be an exact tuple"),
+        ("worker_object", "exact CoordinatorWorkerEvidence"),
+        ("hello_object", "exact HELLO envelope"),
+        ("cleanup_list", "cleanup_errors must be an exact tuple"),
+    ],
+)
+def test_local_adapter_rejects_unvalidated_nested_aliases(
+    change: str,
+    match: str,
+) -> None:
+    from shardlift.local_cluster import CoordinatorWorkerEvidence
+
+    context = _context()
+    local = _local_evidence(context)
+    if change == "workers_list":
+        invalid = replace(local, workers=cast(Any, list(local.workers)))
+    elif change == "worker_object":
+        invalid = replace(local, workers=cast(Any, (object(),)))
+    elif change == "hello_object":
+        worker = replace(
+            local.workers[0],
+            hello_envelope=cast(Any, object()),
+        )
+        assert type(worker) is CoordinatorWorkerEvidence
+        invalid = replace(local, workers=(worker, *local.workers[1:]))
+    else:
+        invalid = replace(local, cleanup_errors=cast(Any, []))
+
+    with pytest.raises(CoordinatorEvidenceError, match=match):
+        snapshot_local_step_coordinator_evidence(invalid, context)
+
+
+def test_local_adapter_rejects_mutation_between_observations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    context = _context()
+    local = _local_evidence(context)
+    original_observation = coordinator_evidence_module._safe_local_observation
+    observation_calls = 0
+
+    def racing_observation(value: object) -> tuple[object, ...]:
+        nonlocal observation_calls
+        observed = original_observation(value)
+        observation_calls += 1
+        if observation_calls == 1:
+            object.__setattr__(local, "cleanup_attempted", False)
+        return observed
+
+    monkeypatch.setattr(
+        coordinator_evidence_module,
+        "_safe_local_observation",
+        racing_observation,
+    )
+
+    with pytest.raises(CoordinatorEvidenceError, match="changed while it was being snapshotted"):
+        snapshot_local_step_coordinator_evidence(local, context)
 
 
 def test_local_adapter_rejects_subclasses_and_incomplete_acceptance() -> None:
@@ -1336,19 +1844,44 @@ def test_exact_public_codec_types_reject_subclasses() -> None:
     class DerivedContext(ChannelEvidenceContext):
         pass
 
+    class DerivedExpectations(ChannelEvidenceExpectations):
+        pass
+
+    class DerivedHello(ChannelHelloEvidence):
+        pass
+
+    class DerivedWorker(ChannelWorkerEvidence):
+        pass
+
     class DerivedSnapshot(ChannelEvidenceSnapshot):
         pass
 
     class DerivedStepChannelByteEvidence(StepChannelByteEvidence):
         pass
 
+    class DerivedCoordinatorEvidence(CoordinatorChannelEvidence):
+        pass
+
     context = _context()
     snapshot = _snapshot(context)
+    worker = snapshot.workers[0]
+    hello = worker.hello
+    accepted = accepted_worker_evidence_sha256(snapshot, context)
     with pytest.raises(CoordinatorEvidenceError, match="exact ChannelEvidenceContext"):
         DerivedContext(
             ready=context.ready,
             roster=context.roster,
         )
+    with pytest.raises(CoordinatorEvidenceError, match="exact ChannelEvidenceExpectations"):
+        DerivedExpectations(
+            context=context,
+            candidate_sha256=CANDIDATE_SHA256,
+            accepted_evidence_sha256=accepted,
+        )
+    with pytest.raises(CoordinatorEvidenceError, match="exact ChannelHelloEvidence"):
+        DerivedHello(**{field.name: getattr(hello, field.name) for field in fields(hello)})
+    with pytest.raises(CoordinatorEvidenceError, match="exact ChannelWorkerEvidence"):
+        DerivedWorker(**{field.name: getattr(worker, field.name) for field in fields(worker)})
     with pytest.raises(CoordinatorEvidenceError, match="exact ChannelEvidenceSnapshot"):
         DerivedSnapshot(**{field.name: getattr(snapshot, field.name) for field in fields(snapshot)})
     with pytest.raises(CoordinatorEvidenceError, match="exact StepChannelByteEvidence"):
@@ -1356,6 +1889,27 @@ def test_exact_public_codec_types_reject_subclasses() -> None:
             rank=0,
             sent_frame_bytes=1,
             received_frame_bytes=2,
+        )
+    with pytest.raises(CoordinatorEvidenceError, match="exact CoordinatorChannelEvidence"):
+        DerivedCoordinatorEvidence(
+            context=context,
+            candidate_sha256=CANDIDATE_SHA256,
+            accepted_evidence_sha256=accepted,
+            snapshot=snapshot,
+            step_channel_bytes=_step_channel_bytes(context.world_size),
+        )
+
+
+def test_hello_evidence_maps_invalid_envelopes_to_codec_errors() -> None:
+    with pytest.raises(CoordinatorEvidenceError, match="HELLO evidence is invalid"):
+        ChannelHelloEvidence(
+            run_id=RUN_ID,
+            session_id=SESSION_ID,
+            membership_epoch=7,
+            worker_id="",
+            rank=0,
+            world_size=WORLD_SIZE,
+            step=0,
         )
 
 

@@ -8,6 +8,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -43,8 +44,12 @@ from shardlift.coordinator_wire import (
     encode_coordinator_config,
     lifecycle_kind_sequence,
 )
-from shardlift.distributed_step import ChannelByteDelta
-from shardlift.fashion_mnist import load_fashion_mnist
+from shardlift.distributed_step import ChannelByteDelta, PreparedStepCandidate
+from shardlift.fashion_mnist import (
+    FashionMNISTDataset,
+    FashionMNISTSplit,
+    load_fashion_mnist,
+)
 from shardlift.ledger import DataLedger, LedgerCursor
 from shardlift.local_cluster import (
     CoordinatorWorkerEvidence,
@@ -138,6 +143,35 @@ def _pinned_config(runtime_directory: Path) -> CoordinatorProcessConfig:
         dataset_sha256=workload.dataset_sha256,
         config_sha256=workload.config_sha256,
         workload_sha256=workload.workload_sha256,
+    )
+
+
+def _minimal_dataset(*, train_count: int = 96) -> FashionMNISTDataset:
+    train = FashionMNISTSplit(
+        name="train",
+        count=train_count,
+        rows=28,
+        columns=28,
+        pixels=bytes(train_count * 28 * 28),
+        labels=bytes(train_count),
+    )
+    test = FashionMNISTSplit(
+        name="test",
+        count=1,
+        rows=28,
+        columns=28,
+        pixels=bytes(28 * 28),
+        labels=b"\x00",
+    )
+    return FashionMNISTDataset(source_commit="a" * 40, train=train, test=test)
+
+
+def _torch_free_registry() -> TensorRegistry:
+    root_registry = StateRootRegistry(model_spec=ModelSpec())
+    return TensorRegistry(
+        model_spec=root_registry.model_spec,
+        chunks=root_registry.chunks,
+        chunk_elements=root_registry.chunk_elements,
     )
 
 
@@ -641,6 +675,117 @@ def test_main_adopts_owned_stdio_executes_and_closes_both_endpoints(
     assert capsys.readouterr().err == ""
 
 
+def test_main_adopts_fault_control_and_transfers_exact_owned_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = _config()
+    reader_endpoint = _FakeOwnedEndpoint()
+    writer_endpoint = _FakeOwnedEndpoint()
+    control_endpoint = _FakeOwnedEndpoint()
+    _FakeReaderFactory.endpoint = reader_endpoint
+    _FakeWriterFactory.endpoint = writer_endpoint
+    monkeypatch.setattr(process_module, "CoordinatorPipeReader", _FakeReaderFactory)
+    monkeypatch.setattr(process_module, "CoordinatorPipeWriter", _FakeWriterFactory)
+
+    class FakeControlFactory:
+        @staticmethod
+        def adopt(fd: int, *, timeout_seconds: float) -> _FakeOwnedEndpoint:
+            assert fd == 37
+            assert timeout_seconds == config.timeout_seconds
+            return control_endpoint
+
+    observed: dict[str, object] = {}
+
+    def execute(
+        actual_config: CoordinatorProcessConfig,
+        reader: object,
+        writer: object,
+        *,
+        step_fault_control: object,
+    ) -> None:
+        observed.update(
+            config=actual_config,
+            reader=reader,
+            writer=writer,
+            control=step_fault_control,
+        )
+
+    monkeypatch.setattr(process_module, "StepFaultControl", FakeControlFactory)
+    monkeypatch.setattr(process_module, "_execute", execute)
+
+    result = process_module.main(
+        [
+            "--coordinator-config-hex",
+            encode_coordinator_config(config).hex(),
+            "--step-fault-control-fd",
+            "37",
+        ]
+    )
+
+    assert result == process_module.EXIT_SUCCESS
+    assert observed == {
+        "config": config,
+        "reader": reader_endpoint,
+        "writer": writer_endpoint,
+        "control": control_endpoint,
+    }
+    assert reader_endpoint.entered and reader_endpoint.closed
+    assert writer_endpoint.entered and writer_endpoint.closed
+    assert control_endpoint.entered and control_endpoint.closed
+    assert capsys.readouterr().err == ""
+
+
+def test_main_fault_control_adoption_failure_closes_raw_fd_and_stdio(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    config = _config()
+    reader_endpoint = _FakeOwnedEndpoint()
+    writer_endpoint = _FakeOwnedEndpoint()
+    _FakeReaderFactory.endpoint = reader_endpoint
+    _FakeWriterFactory.endpoint = writer_endpoint
+    monkeypatch.setattr(process_module, "CoordinatorPipeReader", _FakeReaderFactory)
+    monkeypatch.setattr(process_module, "CoordinatorPipeWriter", _FakeWriterFactory)
+    read_fd, write_fd = os.pipe()
+
+    class FailingControlFactory:
+        @staticmethod
+        def adopt(fd: int, *, timeout_seconds: float) -> object:
+            assert fd == read_fd
+            assert timeout_seconds == config.timeout_seconds
+            raise OSError("fault control adoption failed")
+
+    monkeypatch.setattr(process_module, "StepFaultControl", FailingControlFactory)
+    monkeypatch.setattr(
+        process_module,
+        "_execute",
+        lambda *args, **kwargs: pytest.fail("execution followed failed control adoption"),
+    )
+    try:
+        result = process_module.main(
+            [
+                "--coordinator-config-hex",
+                encode_coordinator_config(config).hex(),
+                "--step-fault-control-fd",
+                str(read_fd),
+            ]
+        )
+
+        assert result == process_module.EXIT_RUNTIME_FAILURE
+        with pytest.raises(OSError):
+            os.fstat(read_fd)
+        assert reader_endpoint.entered and reader_endpoint.closed
+        assert writer_endpoint.entered and writer_endpoint.closed
+        assert capsys.readouterr().err == ("shardlift-coordinator: coordinator session failed\n")
+    finally:
+        try:
+            os.close(read_fd)
+        except OSError:
+            pass
+        os.close(write_fd)
+
+
 @pytest.mark.parametrize(
     "failure",
     [
@@ -693,6 +838,166 @@ def test_live_identity_requires_the_exact_direct_parent_and_credentials(
     monkeypatch.setattr(os, "getppid", lambda: 9999)
     with pytest.raises(process_module.CoordinatorProcessIdentityError):
         process_module._live_identity(config)
+
+
+def test_workload_load_errors_and_non_exact_dataset_are_normalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+
+    def fail_load(path: Path) -> FashionMNISTDataset:
+        assert path == config.cache_directory
+        raise OSError("untrusted loader detail")
+
+    monkeypatch.setattr(process_module, "load_fashion_mnist", fail_load)
+    with pytest.raises(process_module.CoordinatorProcessError, match=r"pinned.*load") as caught:
+        process_module._load_exact_workload(config)
+    assert type(caught.value.__cause__) is OSError
+    assert "untrusted" not in str(caught.value)
+
+    monkeypatch.setattr(process_module, "load_fashion_mnist", lambda path: object())
+    with pytest.raises(process_module.CoordinatorProcessError, match="non-exact"):
+        process_module._load_exact_workload(config)
+
+
+def test_workload_rejects_subset_before_construction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+    dataset = _minimal_dataset(train_count=config.subset_count - 1)
+    monkeypatch.setattr(process_module, "load_fashion_mnist", lambda path: dataset)
+    monkeypatch.setattr(
+        process_module,
+        "FashionMNISTWorkload",
+        lambda *args, **kwargs: pytest.fail("oversized subset reached workload construction"),
+    )
+
+    with pytest.raises(process_module.CoordinatorProcessError, match="subset exceeds"):
+        process_module._load_exact_workload(config)
+
+
+def test_workload_construction_failure_is_normalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+    dataset = _minimal_dataset(train_count=config.subset_count)
+    monkeypatch.setattr(process_module, "load_fashion_mnist", lambda path: dataset)
+
+    def fail_construction(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        raise ValueError("untrusted workload detail")
+
+    monkeypatch.setattr(process_module, "FashionMNISTWorkload", fail_construction)
+
+    with pytest.raises(
+        process_module.CoordinatorProcessError,
+        match="workload construction failed",
+    ) as caught:
+        process_module._load_exact_workload(config)
+    assert type(caught.value.__cause__) is ValueError
+    assert "untrusted" not in str(caught.value)
+
+
+def test_workload_reconstruction_requires_all_three_exact_identities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+    dataset = _minimal_dataset(train_count=config.subset_count)
+    workload = SimpleNamespace(
+        dataset_sha256=config.dataset_sha256,
+        config_sha256=config.config_sha256,
+        workload_sha256="0" * 64,
+    )
+    monkeypatch.setattr(process_module, "load_fashion_mnist", lambda path: dataset)
+    monkeypatch.setattr(
+        process_module,
+        "FashionMNISTWorkload",
+        lambda *args, **kwargs: workload,
+    )
+
+    with pytest.raises(
+        process_module.CoordinatorProcessError,
+        match="identity differs from config",
+    ):
+        process_module._load_exact_workload(config)
+
+
+def test_recovery_identity_snapshots_only_an_exact_usable_verified_head(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FakeVerifiedHead:
+        def __init__(self, manifest: object, head: object, chain: tuple[object, ...]) -> None:
+            self.manifest = manifest
+            self.head = head
+            self.chain = chain
+
+    source = _recovery()
+    manifest = SimpleNamespace(
+        generation=source.expected_generation,
+        global_step=source.expected_global_step,
+        roots=SimpleNamespace(
+            logical_state_sha256=source.expected_logical_state_sha256,
+        ),
+        run_id=RUN_ID,
+        config_sha256=CONFIG_SHA256,
+        dataset_sha256=DATASET_SHA256,
+        model_schema_sha256=ModelSpec().sha256,
+        topology=SimpleNamespace(world_size=2),
+        data_cursor=SimpleNamespace(
+            cursor=SimpleNamespace(epoch=1, batch=0),
+        ),
+    )
+    head_node = SimpleNamespace(
+        commit_sha256=source.expected_commit_sha256,
+        verified_manifest=SimpleNamespace(
+            manifest_sha256=source.expected_manifest_sha256,
+        ),
+    )
+    head = FakeVerifiedHead(
+        manifest,
+        head_node,
+        (
+            SimpleNamespace(commit_sha256=source.required_ancestor_commit_sha256),
+            head_node,
+        ),
+    )
+    monkeypatch.setattr(process_module, "VerifiedCheckpointHead", FakeVerifiedHead)
+
+    assert process_module._recovery_identity(cast(Any, head)) == (
+        process_module._RecoveryIdentity(
+            generation=source.expected_generation,
+            global_step=source.expected_global_step,
+            commit_sha256=source.expected_commit_sha256,
+            manifest_sha256=source.expected_manifest_sha256,
+            logical_state_sha256=source.expected_logical_state_sha256,
+            run_id=RUN_ID,
+            config_sha256=CONFIG_SHA256,
+            dataset_sha256=DATASET_SHA256,
+            model_schema_sha256=ModelSpec().sha256,
+            world_size=2,
+            cursor=LedgerCursor(epoch=1, batch=0),
+            chain_commit_sha256s=(
+                source.required_ancestor_commit_sha256,
+                source.expected_commit_sha256,
+            ),
+        )
+    )
+
+    with pytest.raises(
+        process_module.CoordinatorProcessRecoveryError,
+        match="exact verified head",
+    ):
+        process_module._recovery_identity(cast(Any, object()))
+
+    manifest.data_cursor = SimpleNamespace(
+        cursor=SimpleNamespace(epoch=True, batch=0),
+    )
+    with pytest.raises(
+        process_module.CoordinatorProcessRecoveryError,
+        match="cannot be snapshotted",
+    ) as caught:
+        process_module._recovery_identity(cast(Any, head))
+    assert isinstance(caught.value.__cause__, ValueError)
 
 
 def test_real_pinned_workload_ledger_and_cold_ready_are_rederived(
@@ -802,6 +1107,239 @@ def test_cold_ready_rejects_self_consistent_state_from_an_untrusted_model_seed(
             workload,
             advertisement,
         )
+
+
+def test_recovery_ready_uses_the_configured_authority_without_cold_genesis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(recovery=_recovery())
+    source = cast(CoordinatorRecoverySource, config.recovery)
+    identity = process_module._ProcessIdentity(
+        pid=os.getpid(),
+        uid=os.geteuid(),
+        gid=os.getegid(),
+    )
+    workload = cast(FashionMNISTWorkload, object())
+    ledger = DataLedger(
+        tuple(range(config.subset_count)),
+        run_seed=config.run_seed,
+        config_sha256=config.config_sha256,
+        dataset_sha256=config.dataset_sha256,
+    )
+    expected_cursor = LedgerCursor(
+        epoch=source.expected_global_step // ledger.batches_per_epoch,
+        batch=source.expected_global_step % ledger.batches_per_epoch,
+    )
+    registry = _torch_free_registry()
+    prior = ParentStateSnapshot(
+        global_step=source.expected_global_step,
+        cursor=expected_cursor,
+        states=(),
+        model_chunks=(),
+        logical_root=source.expected_logical_state_sha256,
+    )
+    advertisement = LocalCoordinatorAdvertisement(
+        socket_path=os.fspath(config.runtime_directory / f"{config.session_id}.sock"),
+        coordinator_pid=identity.pid,
+        coordinator_uid=identity.uid,
+        coordinator_gid=identity.gid,
+        socket_device=11,
+        socket_inode=13,
+        fence=SessionFence(
+            run_id=config.run_id,
+            session_id=config.session_id,
+            membership_epoch=config.membership_epoch,
+            world_size=config.world_size,
+        ),
+        prior_state=prior,
+        registry=registry,
+        restore_required=True,
+    )
+
+    def ledger_for_workload(actual: FashionMNISTWorkload) -> DataLedger:
+        assert actual is workload
+        return ledger
+
+    monkeypatch.setattr(process_module, "_ledger_for_workload", ledger_for_workload)
+    monkeypatch.setattr(
+        process_module,
+        "_cold_prior_state",
+        lambda **kwargs: pytest.fail("recovery READY rederived cold genesis"),
+    )
+
+    ready = process_module._ready_from_advertisement(
+        config,
+        identity,
+        workload,
+        advertisement,
+    )
+
+    assert (
+        ready.prior_global_step,
+        ready.prior_cursor_epoch,
+        ready.prior_cursor_batch,
+        ready.prior_logical_state_sha256,
+        ready.restore_required,
+    ) == (
+        source.expected_global_step,
+        expected_cursor.epoch,
+        expected_cursor.batch,
+        source.expected_logical_state_sha256,
+        True,
+    )
+    assert ready.socket_path == advertisement.socket_path
+    assert ready.model_schema_sha256 == registry.model_schema_sha256
+
+
+def test_ready_rejects_non_exact_config_and_recovery_authority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config(recovery=_recovery())
+    source = cast(CoordinatorRecoverySource, config.recovery)
+    identity = process_module._ProcessIdentity(pid=101, uid=102, gid=103)
+    workload = cast(FashionMNISTWorkload, object())
+    ledger = DataLedger(
+        tuple(range(config.subset_count)),
+        run_seed=config.run_seed,
+        config_sha256=config.config_sha256,
+        dataset_sha256=config.dataset_sha256,
+    )
+    cursor = LedgerCursor(
+        epoch=source.expected_global_step // ledger.batches_per_epoch,
+        batch=source.expected_global_step % ledger.batches_per_epoch,
+    )
+    prior = ParentStateSnapshot(
+        global_step=source.expected_global_step,
+        cursor=cursor,
+        states=(),
+        model_chunks=(),
+        logical_root=source.expected_logical_state_sha256,
+    )
+    advertisement = LocalCoordinatorAdvertisement(
+        socket_path=os.fspath(config.runtime_directory / f"{config.session_id}.sock"),
+        coordinator_pid=identity.pid,
+        coordinator_uid=identity.uid,
+        coordinator_gid=identity.gid,
+        socket_device=11,
+        socket_inode=13,
+        fence=SessionFence(
+            run_id=config.run_id,
+            session_id=config.session_id,
+            membership_epoch=config.membership_epoch,
+            world_size=config.world_size,
+        ),
+        prior_state=prior,
+        registry=_torch_free_registry(),
+        restore_required=True,
+    )
+    monkeypatch.setattr(process_module, "_ledger_for_workload", lambda value: ledger)
+
+    with pytest.raises(
+        process_module.CoordinatorProcessProtocolError,
+        match="wrong type",
+    ):
+        process_module._ready_from_advertisement(
+            config,
+            identity,
+            workload,
+            cast(Any, object()),
+        )
+
+    with pytest.raises(
+        process_module.CoordinatorProcessProtocolError,
+        match="non-exact authority values",
+    ):
+        process_module._ready_from_advertisement(
+            config,
+            identity,
+            workload,
+            replace(advertisement, fence=cast(Any, object())),
+        )
+
+    for changed in (
+        replace(advertisement, coordinator_pid=identity.pid + 1),
+        replace(advertisement, restore_required=False),
+    ):
+        with pytest.raises(
+            process_module.CoordinatorProcessProtocolError,
+            match="differs from trusted process config",
+        ):
+            process_module._ready_from_advertisement(
+                config,
+                identity,
+                workload,
+                changed,
+            )
+
+    for changed_prior in (
+        replace(prior, global_step=source.expected_global_step + 1),
+        replace(prior, cursor=LedgerCursor(epoch=0, batch=0)),
+        replace(prior, logical_root="7" * 64),
+    ):
+        with pytest.raises(
+            process_module.CoordinatorProcessProtocolError,
+            match="differs from trusted cold or recovery authority",
+        ):
+            process_module._ready_from_advertisement(
+                config,
+                identity,
+                workload,
+                replace(advertisement, prior_state=changed_prior),
+            )
+
+
+def test_lifecycle_fence_adapter_accepts_exact_values_and_rejects_drift() -> None:
+    config = _config()
+    payload = cast(CommitGoLifecyclePayload, _go(config).payload)
+
+    process_module._require_fence(payload, config)
+
+    for changed in (
+        replace(payload, run_id="0" * 64),
+        replace(payload, session_id="0" * 32),
+        replace(payload, membership_epoch=config.membership_epoch + 1),
+        replace(payload, world_size=1),
+    ):
+        with pytest.raises(
+            process_module.CoordinatorProcessProtocolError,
+            match="changed the configured session fence",
+        ):
+            process_module._require_fence(changed, config)
+
+
+def test_result_candidate_adapter_maps_every_committed_authority_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result = _FakeResult()
+    expectations = cast(PreparedCandidateExpectations, object())
+    encoded = b"encoded-prepared-candidate"
+
+    def encode(
+        candidate: PreparedStepCandidate,
+        actual_expectations: PreparedCandidateExpectations,
+    ) -> bytes:
+        assert type(candidate) is PreparedStepCandidate
+        assert candidate == PreparedStepCandidate(
+            global_step=result.global_step,
+            next_cursor=result.next_cursor,
+            states=cast(Any, result.states),
+            model_root=result.model_root,
+            optimizer_root=result.optimizer_root,
+            training_root=result.training_root,
+            logical_root=result.logical_root,
+        )
+        assert actual_expectations is expectations
+        return encoded
+
+    monkeypatch.setattr(process_module, "encode_prepared_candidate", encode)
+
+    assert (
+        process_module._encode_result_candidate_adapter(
+            cast(Any, result),
+            expectations,
+        )
+        == encoded
+    )
 
 
 def test_complete_fake_lifecycle_is_exact_and_binds_accepted_hash(
@@ -1781,6 +2319,99 @@ def test_recovered_head_is_revalidated_before_any_identity_snapshot(
         process_module._recover_exact_head(config, workload, ledger)
 
     assert events == ["revalidate"]
+
+
+def test_execute_revalidates_config_then_passes_one_identity_through_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config()
+    identity = process_module._ProcessIdentity(pid=101, uid=102, gid=103)
+    prepared = cast(process_module._PreparedCoordinator, object())
+    reader = cast(CoordinatorPipeReader, object())
+    writer = cast(CoordinatorPipeWriter, object())
+    control = cast(Any, object())
+    events: list[str] = []
+
+    def live_identity(actual: CoordinatorProcessConfig) -> process_module._ProcessIdentity:
+        assert actual is config
+        events.append("identity")
+        return identity
+
+    def prepare(
+        actual_config: CoordinatorProcessConfig,
+        actual_identity: process_module._ProcessIdentity,
+    ) -> process_module._PreparedCoordinator:
+        assert actual_config is config
+        assert actual_identity is identity
+        events.append("prepare")
+        return prepared
+
+    def drive(
+        actual_config: CoordinatorProcessConfig,
+        actual_identity: process_module._ProcessIdentity,
+        actual_prepared: process_module._PreparedCoordinator,
+        actual_reader: CoordinatorPipeReader,
+        actual_writer: CoordinatorPipeWriter,
+        *,
+        step_fault_control: object,
+    ) -> None:
+        assert actual_config is config
+        assert actual_identity is identity
+        assert actual_prepared is prepared
+        assert actual_reader is reader
+        assert actual_writer is writer
+        assert step_fault_control is control
+        events.append("drive")
+
+    monkeypatch.setattr(process_module, "_live_identity", live_identity)
+    monkeypatch.setattr(process_module, "_prepare_coordinator", prepare)
+    monkeypatch.setattr(process_module, "_drive_lifecycle", drive)
+
+    process_module._execute(
+        config,
+        reader,
+        writer,
+        step_fault_control=control,
+    )
+
+    assert events == ["identity", "prepare", "drive"]
+
+
+def test_execute_rejects_non_exact_or_mutated_config_before_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reader = cast(CoordinatorPipeReader, object())
+    writer = cast(CoordinatorPipeWriter, object())
+    monkeypatch.setattr(
+        process_module,
+        "_live_identity",
+        lambda config: pytest.fail("identity read followed invalid config"),
+    )
+
+    with pytest.raises(
+        process_module.CoordinatorProcessError,
+        match="exact CoordinatorProcessConfig",
+    ):
+        process_module._execute(
+            cast(Any, object()),
+            reader,
+            writer,
+            step_fault_control=None,
+        )
+
+    config = _config()
+    object.__setattr__(config, "world_size", 0)
+    with pytest.raises(
+        process_module.CoordinatorProcessError,
+        match="changed after decoding",
+    ) as caught:
+        process_module._execute(
+            config,
+            reader,
+            writer,
+            step_fault_control=None,
+        )
+    assert isinstance(caught.value.__cause__, ValueError)
 
 
 def test_entry_point_ast_has_no_process_ownership_or_signal_operations() -> None:

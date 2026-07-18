@@ -5,6 +5,7 @@ import errno
 import fcntl
 import os
 import pickle
+import select
 import struct
 import subprocess
 import sys
@@ -32,18 +33,24 @@ from shardlift.coordinator_io import (
     CoordinatorPipeWriter,
 )
 from shardlift.coordinator_wire import (
+    COORDINATOR_LIFECYCLE_HEADER_BYTES,
     COORDINATOR_LIFECYCLE_MAGIC,
     COORDINATOR_LIFECYCLE_VERSION,
     MAX_COORDINATOR_LIFECYCLE_JSON_BYTES,
     CommitGoLifecyclePayload,
     CoordinatorLifecycleFrame,
     CoordinatorLifecycleKind,
+    CoordinatorLifecycleLimitError,
     encode_coordinator_lifecycle_frame,
 )
 
 RUN_ID = "a" * 64
 SESSION_ID = "b" * 32
 CANDIDATE_SHA256 = "c" * 64
+
+
+class _PlainOSError(OSError):
+    """An OSError that does not auto-specialize from its errno value."""
 
 
 def _frame() -> CoordinatorLifecycleFrame:
@@ -578,13 +585,15 @@ def test_native_and_raw_eintr_and_eagain_are_retried(
     real_write = os.write
     read_faults: list[BaseException] = [
         InterruptedError(),
-        OSError(errno.EINTR, "injected"),
+        _PlainOSError(errno.EINTR, "injected"),
         BlockingIOError(errno.EAGAIN, "injected"),
+        _PlainOSError(errno.EAGAIN, "injected"),
     ]
     write_faults: list[BaseException] = [
         InterruptedError(),
-        OSError(errno.EINTR, "injected"),
+        _PlainOSError(errno.EINTR, "injected"),
         BlockingIOError(errno.EWOULDBLOCK, "injected"),
+        _PlainOSError(errno.EWOULDBLOCK, "injected"),
     ]
 
     def flaky_read(file_descriptor: int, size: int) -> bytes:
@@ -1073,6 +1082,8 @@ def test_endpoints_reject_copy_deepcopy_and_pickle() -> None:
         with pytest.raises(TypeError):
             copy.deepcopy(reader)
         with pytest.raises(TypeError):
+            reader.__reduce__()
+        with pytest.raises(TypeError):
             pickle.dumps(reader)
     finally:
         reader.close()
@@ -1097,6 +1108,988 @@ def test_poll_supports_descriptor_above_select_fd_setsize() -> None:
     finally:
         _close_raw(read_fd)
         _close_raw(write_fd)
+
+
+@pytest.mark.parametrize(
+    "clock_values",
+    [
+        (float("nan"),),
+        (10.0, float("inf")),
+    ],
+    ids=["deadline-origin", "in-operation-progress"],
+)
+def test_nonfinite_monotonic_clock_fail_closes_the_active_operation(
+    monkeypatch: pytest.MonkeyPatch,
+    clock_values: tuple[float, ...],
+) -> None:
+    read_fd, write_fd = os.pipe()
+    reader = CoordinatorPipeReader.adopt(read_fd)
+    values = iter(clock_values)
+    monkeypatch.setattr(coordinator_io, "_monotonic", lambda: next(values))
+    try:
+        with pytest.raises(CoordinatorIOOperationError, match="non-finite"):
+            reader.recv_blob(1, max_bytes=1)
+        assert reader.closed
+        _assert_fd_closed(read_fd)
+    finally:
+        reader.close()
+        _close_raw(write_fd)
+
+
+@pytest.mark.parametrize(
+    ("readable", "ready_mask"),
+    [(True, select.POLLHUP), (False, select.POLLERR)],
+)
+def test_poll_registers_closed_stream_masks_and_retries_interrupts_and_empty_events(
+    monkeypatch: pytest.MonkeyPatch,
+    readable: bool,
+    ready_mask: int,
+) -> None:
+    file_descriptor = 41
+    outcomes: list[object] = [
+        InterruptedError(),
+        _PlainOSError(errno.EINTR, "injected"),
+        [],
+        [(file_descriptor, 0)],
+        [(file_descriptor, ready_mask)],
+    ]
+
+    class ScriptedPoll:
+        def __init__(self) -> None:
+            self.registrations: list[tuple[int, int]] = []
+            self.timeouts: list[int] = []
+
+        def register(self, descriptor: int, mask: int) -> None:
+            self.registrations.append((descriptor, mask))
+
+        def poll(self, timeout_ms: int) -> list[tuple[int, int]]:
+            self.timeouts.append(timeout_ms)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return cast(list[tuple[int, int]], outcome)
+
+    poller = ScriptedPoll()
+    monkeypatch.setattr(select, "poll", lambda: poller)
+    monkeypatch.setattr(coordinator_io, "_monotonic", lambda: 1.0)
+    deadline = coordinator_io._OperationDeadline(expires_at=2.0, last_seen=1.0)
+
+    coordinator_io._poll_ready(
+        file_descriptor,
+        readable=readable,
+        deadline=deadline,
+        operation="testing poll retries",
+    )
+
+    requested = select.POLLIN if readable else select.POLLOUT
+    assert poller.registrations == [
+        (
+            file_descriptor,
+            requested | select.POLLERR | select.POLLHUP | select.POLLNVAL,
+        )
+    ]
+    assert poller.timeouts == [1_000] * 5
+    assert not outcomes
+
+
+@pytest.mark.parametrize(
+    "registration_error", [ValueError("bad fd"), OSError(errno.EBADF, "bad fd")]
+)
+def test_poll_registration_failures_are_typed_as_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    registration_error: BaseException,
+) -> None:
+    class RegistrationFailingPoll:
+        def register(self, descriptor: int, mask: int) -> None:
+            del descriptor, mask
+            raise registration_error
+
+    monkeypatch.setattr(select, "poll", RegistrationFailingPoll)
+    with pytest.raises(CoordinatorIOClosedError, match="cannot poll") as failure:
+        coordinator_io._poll_ready(
+            41,
+            readable=True,
+            deadline=coordinator_io._OperationDeadline(expires_at=2.0, last_seen=1.0),
+            operation="testing poll registration",
+        )
+    assert failure.value.__cause__ is registration_error
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_error", "error_number"),
+    [
+        (OSError(errno.EBADF, "closed"), CoordinatorIOClosedError, None),
+        (OSError(errno.EIO, "broken poll"), CoordinatorIOOperationError, errno.EIO),
+        ([(41, select.POLLNVAL)], CoordinatorIOClosedError, None),
+    ],
+)
+def test_poll_invalid_descriptor_and_operation_failures_are_closed_and_sanitized(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: object,
+    expected_error: type[BaseException],
+    error_number: int | None,
+) -> None:
+    class FailingPoll:
+        def register(self, descriptor: int, mask: int) -> None:
+            del descriptor, mask
+
+        def poll(self, timeout_ms: int) -> list[tuple[int, int]]:
+            del timeout_ms
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return cast(list[tuple[int, int]], outcome)
+
+    monkeypatch.setattr(select, "poll", FailingPoll)
+    monkeypatch.setattr(coordinator_io, "_monotonic", lambda: 1.0)
+    with pytest.raises(expected_error) as failure:
+        coordinator_io._poll_ready(
+            41,
+            readable=True,
+            deadline=coordinator_io._OperationDeadline(expires_at=2.0, last_seen=1.0),
+            operation="testing poll failure",
+        )
+    if error_number is not None:
+        assert isinstance(failure.value, CoordinatorIOOperationError)
+        assert failure.value.error_number == error_number
+
+
+@pytest.mark.parametrize("invalid_result", [bytearray(b"x"), b"xx"])
+def test_read_rejects_nonbytes_and_over_progress_without_exposing_partial_data(
+    monkeypatch: pytest.MonkeyPatch,
+    invalid_result: object,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    reader = CoordinatorPipeReader.adopt(read_fd)
+    monkeypatch.setattr(coordinator_io, "_read_fd", lambda descriptor, size: invalid_result)
+    try:
+        with pytest.raises(CoordinatorIOOperationError, match="invalid byte result"):
+            reader.recv_blob(1, max_bytes=1)
+        assert reader.closed
+        _assert_fd_closed(read_fd)
+    finally:
+        reader.close()
+        _close_raw(write_fd)
+
+
+@pytest.mark.parametrize("invalid_progress", [True, 0, -1, 2])
+def test_write_rejects_zero_noninteger_negative_and_over_progress(
+    monkeypatch: pytest.MonkeyPatch,
+    invalid_progress: object,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    writer = CoordinatorPipeWriter.adopt(write_fd)
+    monkeypatch.setattr(
+        coordinator_io,
+        "_write_fd",
+        lambda descriptor, value: invalid_progress,
+    )
+    try:
+        with pytest.raises(CoordinatorIOClosedError, match="invalid zero or oversized progress"):
+            writer.send_blob(b"x", max_bytes=1)
+        assert writer.closed
+        _assert_fd_closed(write_fd)
+        assert os.read(read_fd, 1) == b""
+    finally:
+        writer.close()
+        _close_raw(read_fd)
+
+
+@pytest.mark.parametrize(
+    ("direction", "error_number", "expected_error"),
+    [
+        ("read", errno.EIO, CoordinatorIOOperationError),
+        ("write", errno.EPIPE, CoordinatorIOClosedError),
+        ("write", errno.EIO, CoordinatorIOOperationError),
+    ],
+)
+def test_low_level_read_and_write_errors_are_typed_without_os_text(
+    monkeypatch: pytest.MonkeyPatch,
+    direction: str,
+    error_number: int,
+    expected_error: type[BaseException],
+) -> None:
+    read_fd, write_fd = os.pipe()
+    if direction == "read":
+        endpoint: CoordinatorPipeReader | CoordinatorPipeWriter = CoordinatorPipeReader.adopt(
+            read_fd
+        )
+        owned_fd = read_fd
+        peer_fd = write_fd
+
+        def fail_read(descriptor: int, size: int) -> bytes:
+            del descriptor, size
+            raise OSError(error_number, "secret OS detail")
+
+        monkeypatch.setattr(coordinator_io, "_read_fd", fail_read)
+    else:
+        endpoint = CoordinatorPipeWriter.adopt(write_fd)
+        owned_fd = write_fd
+        peer_fd = read_fd
+
+        def fail_write(descriptor: int, value: memoryview) -> int:
+            del descriptor, value
+            raise OSError(error_number, "secret OS detail")
+
+        monkeypatch.setattr(coordinator_io, "_write_fd", fail_write)
+    try:
+        with pytest.raises(expected_error) as failure:
+            if direction == "read":
+                cast(CoordinatorPipeReader, endpoint).recv_blob(1, max_bytes=1)
+            else:
+                cast(CoordinatorPipeWriter, endpoint).send_blob(b"x", max_bytes=1)
+        assert "secret OS detail" not in str(failure.value)
+        if isinstance(failure.value, CoordinatorIOOperationError):
+            assert failure.value.error_number == error_number
+        assert endpoint.closed
+        _assert_fd_closed(owned_fd)
+    finally:
+        endpoint.close()
+        _close_raw(peer_fd)
+
+
+def test_delayed_fork_guard_interruption_rolls_back_adoption_after_acquiring_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    primary = KeyboardInterrupt("interrupted before fork guard acquisition")
+
+    class InterruptingGuard:
+        def __init__(self) -> None:
+            self.acquire_calls = 0
+            self.release_calls = 0
+
+        def acquire(self) -> bool:
+            self.acquire_calls += 1
+            if self.acquire_calls == 1:
+                raise primary
+            return True
+
+        def release(self) -> None:
+            self.release_calls += 1
+
+    guard = InterruptingGuard()
+    monkeypatch.setattr(coordinator_io, "_FORK_GUARD", guard)
+    try:
+        with pytest.raises(KeyboardInterrupt) as failure:
+            CoordinatorPipeReader.adopt(read_fd)
+        assert failure.value is primary
+        assert guard.acquire_calls == 2
+        assert guard.release_calls == 1
+        _assert_fd_closed(read_fd)
+    finally:
+        _close_raw(read_fd)
+        _close_raw(write_fd)
+
+
+def test_post_setup_guard_release_failure_rolls_back_and_cleanup_interrupt_wins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    release_error = RuntimeError("guard release failed")
+    cleanup_interrupt = SystemExit(29)
+    original_close = os.close
+    close_attempted = False
+
+    class ReleaseFailingGuard:
+        def acquire(self) -> bool:
+            return True
+
+        def release(self) -> None:
+            raise release_error
+
+    def close_then_interrupt(file_descriptor: int) -> None:
+        nonlocal close_attempted
+        original_close(file_descriptor)
+        if file_descriptor == read_fd and not close_attempted:
+            close_attempted = True
+            raise cleanup_interrupt
+
+    monkeypatch.setattr(coordinator_io, "_FORK_GUARD", ReleaseFailingGuard())
+    monkeypatch.setattr(os, "close", close_then_interrupt)
+    observed: BaseException | None = None
+    try:
+        try:
+            CoordinatorPipeReader.adopt(read_fd)
+        except BaseException as error:
+            observed = error
+        assert observed is cleanup_interrupt
+        assert close_attempted
+        _assert_fd_closed(read_fd)
+    finally:
+        _close_raw(read_fd)
+        _close_raw(write_fd)
+
+
+def test_close_oserror_is_sanitized_and_never_retries_an_ambiguous_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    reader = CoordinatorPipeReader.adopt(read_fd)
+    original_close = os.close
+    close_calls = 0
+
+    def fail_close(file_descriptor: int) -> None:
+        nonlocal close_calls
+        if file_descriptor == read_fd:
+            close_calls += 1
+            raise OSError(errno.EIO, "secret close detail")
+        original_close(file_descriptor)
+
+    monkeypatch.setattr(os, "close", fail_close)
+    try:
+        with pytest.raises(CoordinatorIOOperationError) as failure:
+            reader.close()
+        assert failure.value.error_number == errno.EIO
+        assert "secret close detail" not in str(failure.value)
+        assert reader.closed
+        assert close_calls == 1
+        reader.close()
+        assert close_calls == 1
+        os.fstat(read_fd)
+    finally:
+        original_close(read_fd)
+        _close_raw(write_fd)
+
+
+def test_close_retries_after_guard_entry_interrupt_but_preserves_exact_primary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    reader = CoordinatorPipeReader.adopt(read_fd)
+    primary = KeyboardInterrupt("guard entry interrupted")
+
+    class InterruptingContextGuard:
+        def __init__(self) -> None:
+            self.enter_calls = 0
+
+        def __enter__(self) -> InterruptingContextGuard:
+            self.enter_calls += 1
+            if self.enter_calls == 1:
+                raise primary
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            del args
+
+    guard = InterruptingContextGuard()
+    monkeypatch.setattr(coordinator_io, "_FORK_GUARD", guard)
+    try:
+        with pytest.raises(KeyboardInterrupt) as failure:
+            reader.close()
+        assert failure.value is primary
+        assert guard.enter_calls == 2
+        assert reader.closed
+        _assert_fd_closed(read_fd)
+    finally:
+        reader.close()
+        _close_raw(write_fd)
+
+
+def test_context_manager_preserves_body_primary_when_close_is_interrupted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    reader = CoordinatorPipeReader.adopt(read_fd)
+    body_error = SystemExit(31)
+    original_close = os.close
+
+    def close_then_fail(file_descriptor: int) -> None:
+        original_close(file_descriptor)
+        if file_descriptor == read_fd:
+            raise RuntimeError("close failed after consuming fd")
+
+    monkeypatch.setattr(os, "close", close_then_fail)
+    try:
+        with pytest.raises(SystemExit) as failure:
+            with reader:
+                raise body_error
+        assert failure.value is body_error
+        assert reader.closed
+        _assert_fd_closed(read_fd)
+    finally:
+        reader.close()
+        _close_raw(write_fd)
+
+
+def test_destructor_closes_live_endpoint_and_suppresses_cleanup_interruptions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    reader = CoordinatorPipeReader.adopt(read_fd)
+    reader.__del__()
+    assert reader.closed
+    _assert_fd_closed(read_fd)
+    reader.__del__()
+    _close_raw(write_fd)
+
+    forged = object.__new__(CoordinatorPipeReader)
+    object.__setattr__(forged, "_closed", False)
+    cleanup_interrupt = KeyboardInterrupt("destructor cleanup")
+
+    def interrupt_cleanup(endpoint: object, *, suppress_errors: bool) -> None:
+        del endpoint
+        assert suppress_errors
+        raise cleanup_interrupt
+
+    monkeypatch.setattr(
+        coordinator_io._CoordinatorPipeEndpoint,
+        "_close_without_lock",
+        interrupt_cleanup,
+    )
+    forged.__del__()
+    object.__setattr__(forged, "_closed", True)
+
+
+@pytest.mark.parametrize("clear_fails", [False, True])
+def test_at_fork_child_cleanup_closes_only_live_snapshotted_endpoints_and_releases_guard(
+    monkeypatch: pytest.MonkeyPatch,
+    clear_fails: bool,
+) -> None:
+    class FakeEndpoint:
+        def __init__(self, file_descriptor: int, *, closed: bool) -> None:
+            self._fd = file_descriptor
+            self._closed = closed
+
+    class Registry:
+        def __init__(self, endpoints: tuple[FakeEndpoint, ...]) -> None:
+            self.endpoints = list(endpoints)
+            self.clear_calls = 0
+
+        def __iter__(self) -> Any:
+            return iter(self.endpoints)
+
+        def clear(self) -> None:
+            self.clear_calls += 1
+            if clear_fails:
+                raise KeyboardInterrupt("registry clear")
+            self.endpoints.clear()
+
+    class Guard:
+        def __init__(self) -> None:
+            self.release_calls = 0
+
+        def release(self) -> None:
+            self.release_calls += 1
+
+    closed = FakeEndpoint(70, closed=True)
+    first = FakeEndpoint(71, closed=False)
+    second = FakeEndpoint(72, closed=False)
+    registry = Registry((closed, first, second))
+    guard = Guard()
+    raw_closes: list[int] = []
+    monkeypatch.setattr(coordinator_io, "_LIVE_ENDPOINTS", registry)
+    monkeypatch.setattr(coordinator_io, "_FORK_GUARD", guard)
+    monkeypatch.setattr(coordinator_io, "_close_raw_fd", raw_closes.append)
+
+    coordinator_io._finish_fork_in_child()
+
+    assert (closed._closed, closed._fd) == (True, 70)
+    assert (first._closed, first._fd) == (True, -1)
+    assert (second._closed, second._fd) == (True, -1)
+    assert raw_closes == [71, 72]
+    assert registry.clear_calls == 1
+    assert guard.release_calls == 1
+
+
+def test_private_stdio_routes_and_raw_close_suppression_are_exact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert coordinator_io._validate_raw_fd(0, allow_stdio=True) == 0
+    with pytest.raises(CoordinatorIOValidationError, match="only descriptors"):
+        coordinator_io._validate_raw_fd(3, allow_stdio=True)
+    assert coordinator_io._is_consumed_fd_candidate(2, allow_stdio=True)
+    assert not coordinator_io._is_consumed_fd_candidate(3, allow_stdio=True)
+
+    failure = KeyboardInterrupt("raw close interrupted")
+    close_calls: list[int] = []
+
+    def interrupt_close(file_descriptor: int) -> None:
+        close_calls.append(file_descriptor)
+        raise failure
+
+    monkeypatch.setattr(os, "close", interrupt_close)
+    coordinator_io._close_raw_fd(41)
+    assert close_calls == [41]
+
+
+@pytest.mark.parametrize(
+    ("fault_site", "error_number", "expected_error"),
+    [
+        ("inspect", errno.EBADF, CoordinatorIOClosedError),
+        ("inspect", errno.EIO, CoordinatorIOOperationError),
+        ("configure", errno.EBADF, CoordinatorIOClosedError),
+        ("configure", errno.EIO, CoordinatorIOOperationError),
+    ],
+)
+def test_pipe_configuration_oserrors_are_typed_and_sanitized(
+    monkeypatch: pytest.MonkeyPatch,
+    fault_site: str,
+    error_number: int,
+    expected_error: type[BaseException],
+) -> None:
+    read_fd, write_fd = os.pipe()
+    failure = _PlainOSError(error_number, "secret descriptor detail")
+
+    def fail_inspection(file_descriptor: int) -> os.stat_result:
+        del file_descriptor
+        raise failure
+
+    def fail_configuration(file_descriptor: int, inheritable: bool) -> None:
+        del file_descriptor, inheritable
+        raise failure
+
+    if fault_site == "inspect":
+        monkeypatch.setattr(os, "fstat", fail_inspection)
+    else:
+        monkeypatch.setattr(os, "set_inheritable", fail_configuration)
+    try:
+        with pytest.raises(expected_error) as caught:
+            coordinator_io._configure_pipe(read_fd, readable=True)
+        assert caught.value.__cause__ is failure
+        assert "secret descriptor detail" not in str(caught.value)
+        if isinstance(caught.value, CoordinatorIOOperationError):
+            assert caught.value.error_number == error_number
+    finally:
+        _close_raw(read_fd)
+        _close_raw(write_fd)
+
+
+@pytest.mark.parametrize(("inheritable", "blocking"), [(True, False), (False, True)])
+def test_pipe_configuration_rejects_flags_that_do_not_stick(
+    monkeypatch: pytest.MonkeyPatch,
+    inheritable: bool,
+    blocking: bool,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    monkeypatch.setattr(os, "get_inheritable", lambda file_descriptor: inheritable)
+    monkeypatch.setattr(os, "get_blocking", lambda file_descriptor: blocking)
+    try:
+        with pytest.raises(CoordinatorIOOperationError, match="did not retain"):
+            coordinator_io._configure_pipe(read_fd, readable=True)
+    finally:
+        _close_raw(read_fd)
+        _close_raw(write_fd)
+
+
+def test_deadline_rejects_finite_origin_whose_sum_overflows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(coordinator_io, "_monotonic", lambda: sys.float_info.max)
+    with pytest.raises(CoordinatorIOOperationError, match="deadline is not finite"):
+        coordinator_io._deadline(sys.float_info.max)
+
+
+def test_endpoint_constructor_token_and_exact_class_guards_precede_fd_touch() -> None:
+    with pytest.raises(coordinator_io.CoordinatorIOStateError, match="through adopt"):
+        coordinator_io._CoordinatorPipeEndpoint(
+            41,
+            timeout_seconds=1,
+            readable=True,
+            allow_stdio=False,
+            _token=object(),
+        )
+
+    class DerivedReader(CoordinatorPipeReader):
+        pass
+
+    class DerivedWriter(CoordinatorPipeWriter):
+        pass
+
+    for adoption in (
+        lambda: DerivedReader.adopt(41),
+        lambda: DerivedReader.adopt_owned_stdio(0),
+        lambda: DerivedWriter.adopt(41),
+        lambda: DerivedWriter.adopt_owned_stdio(1),
+    ):
+        with pytest.raises(coordinator_io.CoordinatorIOStateError, match=r"exact v0\.1 class"):
+            adoption()
+
+    with pytest.raises(CoordinatorIOValidationError, match="only descriptors"):
+        CoordinatorPipeReader.adopt_owned_stdio(41)
+    with pytest.raises(CoordinatorIOValidationError, match="only descriptors"):
+        CoordinatorPipeWriter.adopt_owned_stdio(41)
+
+
+def test_adoption_primary_failure_records_guard_release_interruption(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    primary = RuntimeError("setup failed")
+    release_interrupt = SystemExit(37)
+
+    class ReleaseInterruptingGuard:
+        def acquire(self) -> bool:
+            return True
+
+        def release(self) -> None:
+            raise release_interrupt
+
+    def fail_setup(file_descriptor: int, *, readable: bool) -> None:
+        del file_descriptor, readable
+        raise primary
+
+    monkeypatch.setattr(coordinator_io, "_FORK_GUARD", ReleaseInterruptingGuard())
+    monkeypatch.setattr(coordinator_io, "_configure_pipe", fail_setup)
+    try:
+        with pytest.raises(SystemExit) as caught:
+            CoordinatorPipeReader.adopt(read_fd)
+        assert caught.value is release_interrupt
+        _assert_fd_closed(read_fd)
+    finally:
+        _close_raw(read_fd)
+        _close_raw(write_fd)
+
+
+def test_fork_guard_acquisition_retains_first_of_multiple_interruptions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first = KeyboardInterrupt("first acquire interruption")
+    second = SystemExit(39)
+
+    class TwiceInterruptingGuard:
+        def __init__(self) -> None:
+            self.acquire_calls = 0
+
+        def acquire(self) -> bool:
+            self.acquire_calls += 1
+            if self.acquire_calls == 1:
+                raise first
+            if self.acquire_calls == 2:
+                raise second
+            return True
+
+    guard = TwiceInterruptingGuard()
+    monkeypatch.setattr(coordinator_io, "_FORK_GUARD", guard)
+
+    assert coordinator_io._acquire_fork_guard() is first
+    assert guard.acquire_calls == 3
+
+
+def test_adoption_post_setup_release_failure_rolls_back_and_reraises_primary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    read_fd, write_fd = os.pipe()
+    release_error = RuntimeError("release failed after setup")
+
+    class ReleaseFailingGuard:
+        def acquire(self) -> bool:
+            return True
+
+        def release(self) -> None:
+            raise release_error
+
+    monkeypatch.setattr(coordinator_io, "_FORK_GUARD", ReleaseFailingGuard())
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            CoordinatorPipeReader.adopt(read_fd)
+        assert caught.value is release_error
+        _assert_fd_closed(read_fd)
+    finally:
+        _close_raw(read_fd)
+        _close_raw(write_fd)
+
+
+@pytest.mark.parametrize("failure_stage", ("closed", "fd", "registry", "all"))
+def test_rollback_adoption_retains_the_first_mutation_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_stage: str,
+) -> None:
+    failures = {
+        "close": SystemExit(40),
+        "_closed": RuntimeError("closed mutation failed"),
+        "_fd": KeyboardInterrupt("fd mutation failed"),
+        "registry": SystemExit(41),
+    }
+
+    class RollbackProbe:
+        failed_attributes: set[str]
+
+        def __init__(self) -> None:
+            object.__setattr__(self, "failed_attributes", set())
+
+        def __setattr__(self, name: str, value: object) -> None:
+            failed_attributes = self.failed_attributes
+            should_fail = failure_stage == "all" or failure_stage == name.removeprefix("_")
+            if should_fail and name in ("_closed", "_fd"):
+                failed_attributes.add(name)
+                raise failures[name]
+            object.__setattr__(self, name, value)
+
+    class Registry:
+        def discard(self, endpoint: object) -> None:
+            del endpoint
+            if failure_stage in ("registry", "all"):
+                raise failures["registry"]
+
+    monkeypatch.setattr(coordinator_io, "_LIVE_ENDPOINTS", Registry())
+
+    def close_fd(file_descriptor: int) -> None:
+        del file_descriptor
+        if failure_stage == "all":
+            raise failures["close"]
+
+    monkeypatch.setattr(os, "close", close_fd)
+    probe = RollbackProbe()
+
+    observed = coordinator_io._CoordinatorPipeEndpoint._rollback_adoption(
+        cast(Any, probe),
+        41,
+        allow_stdio=False,
+    )
+
+    if failure_stage == "closed":
+        assert observed is failures["_closed"]
+    elif failure_stage == "fd":
+        assert observed is failures["_fd"]
+    elif failure_stage == "registry":
+        assert observed is failures["registry"]
+    else:
+        assert observed is failures["close"]
+        assert probe.failed_attributes == {"_closed", "_fd"}
+
+
+@pytest.mark.parametrize("failure_stage", ("closed", "fd", "all"))
+def test_close_without_lock_retains_first_error_and_does_not_skip_raw_close(
+    monkeypatch: pytest.MonkeyPatch,
+    failure_stage: str,
+) -> None:
+    failures = {
+        "_closed": RuntimeError("closed mutation failed"),
+        "_fd": KeyboardInterrupt("fd mutation failed"),
+        "registry": SystemExit(43),
+        "close": OSError(errno.EIO, "raw close failed"),
+    }
+
+    class CloseProbe:
+        def __init__(self) -> None:
+            object.__setattr__(self, "_closed", False)
+            object.__setattr__(self, "_fd", 41)
+
+        def __setattr__(self, name: str, value: object) -> None:
+            should_fail = failure_stage == "all" or failure_stage == name.removeprefix("_")
+            if should_fail and name in ("_closed", "_fd"):
+                raise failures[name]
+            object.__setattr__(self, name, value)
+
+    class Guard:
+        def __enter__(self) -> Guard:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            del args
+
+    class Registry:
+        def discard(self, endpoint: object) -> None:
+            del endpoint
+            if failure_stage == "all":
+                raise failures["registry"]
+
+    close_calls: list[int] = []
+
+    def close_fd(file_descriptor: int) -> None:
+        close_calls.append(file_descriptor)
+        if failure_stage == "all":
+            raise failures["close"]
+
+    monkeypatch.setattr(coordinator_io, "_FORK_GUARD", Guard())
+    monkeypatch.setattr(coordinator_io, "_LIVE_ENDPOINTS", Registry())
+    monkeypatch.setattr(os, "close", close_fd)
+    probe = CloseProbe()
+
+    with pytest.raises(BaseException) as caught:
+        coordinator_io._CoordinatorPipeEndpoint._close_without_lock(
+            cast(Any, probe),
+            suppress_errors=False,
+        )
+
+    expected = failures["_closed"] if failure_stage in ("closed", "all") else failures["_fd"]
+    assert caught.value is expected
+    assert close_calls == [41]
+
+
+def test_guard_exit_failure_runs_second_chance_close_and_suppresses_state_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guard_error = SystemExit(47)
+    mutation_errors = {
+        "_closed": RuntimeError("second closed mutation failed"),
+        "_fd": KeyboardInterrupt("second fd mutation failed"),
+    }
+
+    class SecondMutationFailingProbe:
+        assignment_counts: dict[str, int]
+
+        def __init__(self) -> None:
+            object.__setattr__(self, "_closed", False)
+            object.__setattr__(self, "_fd", 41)
+            object.__setattr__(self, "assignment_counts", {"_closed": 0, "_fd": 0})
+
+        def __setattr__(self, name: str, value: object) -> None:
+            if name in ("_closed", "_fd"):
+                counts = self.assignment_counts
+                counts[name] += 1
+                if counts[name] == 2:
+                    raise mutation_errors[name]
+            object.__setattr__(self, name, value)
+
+    class ExitFailingGuard:
+        def __enter__(self) -> ExitFailingGuard:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            del args
+            raise guard_error
+
+    class Registry:
+        def discard(self, endpoint: object) -> None:
+            del endpoint
+
+    first_closes: list[int] = []
+    second_closes: list[int] = []
+    monkeypatch.setattr(coordinator_io, "_FORK_GUARD", ExitFailingGuard())
+    monkeypatch.setattr(coordinator_io, "_LIVE_ENDPOINTS", Registry())
+    monkeypatch.setattr(os, "close", first_closes.append)
+    monkeypatch.setattr(coordinator_io, "_close_raw_fd", second_closes.append)
+    probe = SecondMutationFailingProbe()
+
+    with pytest.raises(SystemExit) as caught:
+        coordinator_io._CoordinatorPipeEndpoint._close_without_lock(
+            cast(Any, probe),
+            suppress_errors=False,
+        )
+
+    assert caught.value is guard_error
+    assert first_closes == [41]
+    assert second_closes == [41]
+    assert probe.assignment_counts == {"_closed": 2, "_fd": 2}
+
+
+def test_poison_suppresses_cleanup_baseexception() -> None:
+    failure = KeyboardInterrupt("poison cleanup interrupted")
+
+    class PoisonProbe:
+        def _close_without_lock(self, *, suppress_errors: bool) -> None:
+            assert suppress_errors
+            raise failure
+
+    coordinator_io._CoordinatorPipeEndpoint._poison_without_lock(cast(Any, PoisonProbe()))
+
+
+def test_context_manager_normal_exit_closes_endpoint() -> None:
+    read_fd, write_fd = os.pipe()
+    reader = CoordinatorPipeReader.adopt(read_fd)
+    try:
+        with reader as entered:
+            assert entered is reader
+            assert entered.fileno() == read_fd
+        assert reader.closed
+        _assert_fd_closed(read_fd)
+    finally:
+        reader.close()
+        _close_raw(write_fd)
+
+
+def test_lifecycle_total_cap_and_codec_limit_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    encoded = encode_coordinator_lifecycle_frame(_frame())
+    read_fd, write_fd = os.pipe()
+    reader = CoordinatorPipeReader.adopt(read_fd)
+    monkeypatch.setattr(
+        coordinator_io,
+        "MAX_COORDINATOR_LIFECYCLE_FRAME_BYTES",
+        COORDINATOR_LIFECYCLE_HEADER_BYTES,
+    )
+    try:
+        assert os.write(write_fd, encoded) == len(encoded)
+        with pytest.raises(CoordinatorIOLimitError, match="frame claim"):
+            reader.recv_lifecycle()
+        assert reader.closed
+        _assert_fd_closed(read_fd)
+    finally:
+        reader.close()
+        _close_raw(write_fd)
+
+    read_fd, write_fd = os.pipe()
+    reader = CoordinatorPipeReader.adopt(read_fd)
+    codec_failure = CoordinatorLifecycleLimitError("codec limit")
+
+    def fail_decode(value: bytes) -> CoordinatorLifecycleFrame:
+        del value
+        raise codec_failure
+
+    monkeypatch.setattr(
+        coordinator_io,
+        "MAX_COORDINATOR_LIFECYCLE_FRAME_BYTES",
+        len(encoded),
+    )
+    monkeypatch.setattr(coordinator_io, "decode_coordinator_lifecycle_frame", fail_decode)
+    try:
+        assert os.write(write_fd, encoded) == len(encoded)
+        with pytest.raises(CoordinatorIOLimitError, match="closed wire byte budget") as caught:
+            reader.recv_lifecycle()
+        assert caught.value.__cause__ is codec_failure
+        assert reader.closed
+        _assert_fd_closed(read_fd)
+    finally:
+        reader.close()
+        _close_raw(write_fd)
+
+
+def test_at_fork_child_suppresses_endpoint_state_assignment_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    failures = {
+        "_closed": RuntimeError("child closed mutation failed"),
+        "_fd": KeyboardInterrupt("child fd mutation failed"),
+    }
+
+    class AssignmentFailingEndpoint:
+        _closed: bool
+        _fd: int
+
+        def __init__(self) -> None:
+            object.__setattr__(self, "_closed", False)
+            object.__setattr__(self, "_fd", 71)
+
+        def __setattr__(self, name: str, value: object) -> None:
+            if name in failures:
+                raise failures[name]
+            object.__setattr__(self, name, value)
+
+    class Registry:
+        def __init__(self, endpoint: AssignmentFailingEndpoint) -> None:
+            self.endpoint = endpoint
+            self.clear_calls = 0
+
+        def __iter__(self) -> Any:
+            return iter((self.endpoint,))
+
+        def clear(self) -> None:
+            self.clear_calls += 1
+
+    class Guard:
+        def __init__(self) -> None:
+            self.release_calls = 0
+
+        def release(self) -> None:
+            self.release_calls += 1
+
+    endpoint = AssignmentFailingEndpoint()
+    registry = Registry(endpoint)
+    guard = Guard()
+    raw_closes: list[int] = []
+    monkeypatch.setattr(coordinator_io, "_LIVE_ENDPOINTS", registry)
+    monkeypatch.setattr(coordinator_io, "_FORK_GUARD", guard)
+    monkeypatch.setattr(coordinator_io, "_close_raw_fd", raw_closes.append)
+
+    coordinator_io._finish_fork_in_child()
+
+    assert endpoint._closed is False
+    assert endpoint._fd == 71
+    assert raw_closes == [71]
+    assert registry.clear_calls == 1
+    assert guard.release_calls == 1
 
 
 def test_module_is_torch_free_in_a_fresh_isolated_interpreter() -> None:

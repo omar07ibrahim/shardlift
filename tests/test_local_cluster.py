@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import signal
 from collections.abc import Sequence
@@ -35,12 +36,14 @@ from shardlift.local_cluster import (
     LocalClusterProtocolError,
     LocalClusterValidationError,
     LocalProcessCluster,
+    LocalStepCoordinator,
 )
 from shardlift.messages import (
     ControlKind,
     ControlMessage,
     TensorChunkMessage,
     TensorRole,
+    encode_control_message,
     step_cursor_sha256,
 )
 from shardlift.placement import balanced_ownership
@@ -536,6 +539,195 @@ def _cluster(
         recovery_head=recovery_head,
     )
     return cluster, environment
+
+
+class _EvidenceProbeChannel:
+    def __init__(
+        self,
+        *,
+        peer: object,
+        envelope: object,
+        sent: object = 10,
+        received: object = 20,
+        closed: object = False,
+        close_failures: Sequence[BaseException] = (),
+    ) -> None:
+        self.peer_value = peer
+        self.envelope_value = envelope
+        self.sent_value = sent
+        self.received_value = received
+        self.closed_value = closed
+        self.close_failures = list(close_failures)
+        self.close_calls = 0
+        self.reads: dict[str, int] = {}
+
+    def _read(self, name: str, value: object) -> Any:
+        self.reads[name] = self.reads.get(name, 0) + 1
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    @property
+    def peer(self) -> Any:
+        return self._read("peer", self.peer_value)
+
+    @property
+    def first_received_envelope(self) -> Any:
+        return self._read("first_received_envelope", self.envelope_value)
+
+    @property
+    def sent_frame_bytes(self) -> Any:
+        return self._read("sent_frame_bytes", self.sent_value)
+
+    @property
+    def received_frame_bytes(self) -> Any:
+        return self._read("received_frame_bytes", self.received_value)
+
+    @property
+    def closed(self) -> Any:
+        return self._read("closed", self.closed_value)
+
+    def close(self) -> None:
+        self.close_calls += 1
+        if self.close_failures:
+            raise self.close_failures.pop(0)
+        self.closed_value = True
+
+
+class _CleanupProbeListener:
+    def __init__(self, *close_failures: BaseException) -> None:
+        self.close_failures = list(close_failures)
+        self.close_calls = 0
+        self.closed = False
+        self.path_cleanup_complete = False
+
+    @property
+    def cleanup_complete(self) -> bool:
+        return self.closed and self.path_cleanup_complete
+
+    def close(self) -> None:
+        self.close_calls += 1
+        if self.close_failures:
+            raise self.close_failures.pop(0)
+        self.closed = True
+        self.path_cleanup_complete = True
+
+
+class _CleanupProbeProcesses:
+    def __init__(
+        self,
+        statuses: tuple[WorkerStatus, ...] | BaseException,
+        *,
+        close_result: tuple[WorkerStatus, ...] = (),
+        close_failures: Sequence[BaseException] = (),
+    ) -> None:
+        self.statuses_value = statuses
+        self.close_result = close_result
+        self.close_failures = list(close_failures)
+        self.close_calls = 0
+        self.status_reads = 0
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def statuses(self) -> tuple[WorkerStatus, ...]:
+        self.status_reads += 1
+        if isinstance(self.statuses_value, BaseException):
+            raise self.statuses_value
+        return self.statuses_value
+
+    def close(self) -> tuple[WorkerStatus, ...]:
+        self.close_calls += 1
+        if self.close_failures:
+            raise self.close_failures.pop(0)
+        self._closed = True
+        return self.close_result
+
+
+def _coordinator_envelope() -> Envelope:
+    return Envelope(
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=7,
+        worker_id="worker-000",
+        rank=0,
+        world_size=1,
+        step=0,
+    )
+
+
+def _new_step_coordinator(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+) -> LocalStepCoordinator:
+    return LocalStepCoordinator(
+        workload,
+        world_size=1,
+        runtime_directory=tmp_path,
+        run_id=RUN_ID,
+        session_id=SESSION_ID,
+        membership_epoch=7,
+        timeout_seconds=TIMEOUT,
+    )
+
+
+def _authenticated_step_coordinator(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+) -> tuple[LocalStepCoordinator, tuple[Any, ...], _EvidenceProbeChannel]:
+    coordinator = _new_step_coordinator(workload, tmp_path)
+    peer = PeerCredentials(5100, os.geteuid(), os.getegid())
+    envelope = _coordinator_envelope()
+    channel = _EvidenceProbeChannel(peer=peer, envelope=envelope)
+    snapshot = local_cluster_module._CoordinatorWorkerSnapshot(
+        rank=0,
+        peer_pid=peer.pid,
+        peer_uid=peer.uid,
+        peer_gid=peer.gid,
+        sent_frame_bytes=10,
+        received_frame_bytes=20,
+        channel_closed=False,
+        hello_envelope=envelope,
+        hello_control_sha256="0" * 64,
+        authenticated=True,
+    )
+    owned = cast(Any, coordinator)
+    owned._channels = {0: channel}
+    owned._evidence_snapshots = {0: snapshot}
+    owned._roster_authenticated = True
+    owned._acceptance_complete = True
+    owned._listener_created = True
+    owned._listener_closed = True
+    owned._listener_path_cleanup_complete = True
+    return coordinator, (channel,), channel
+
+
+def _coordinator_result(
+    coordinator: LocalStepCoordinator,
+    workload: FashionMNISTWorkload,
+) -> DistributedStepResult:
+    prior = coordinator.committed_state
+    ledger = DataLedger(
+        workload.sample_ids,
+        run_seed=workload.run_seed,
+        dataset_sha256=workload.dataset_sha256,
+        config_sha256=workload.config_sha256,
+    )
+    return DistributedStepResult(
+        global_step=prior.global_step + 1,
+        next_cursor=ledger.plan(prior.cursor, world_size=1).next_cursor,
+        states=prior.states,
+        model_chunks=prior.model_chunks,
+        model_root="c" * 64,
+        optimizer_root="d" * 64,
+        training_root="e" * 64,
+        logical_root="f" * 64,
+        events=StepEventCounts(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        channel_bytes=(ChannelByteDelta(0, 1, 2),),
+    )
 
 
 def test_success_runs_sequential_exact_pid_handshakes_and_returns_complete_evidence(
@@ -1142,3 +1334,484 @@ def test_constructor_rejects_non_workload_or_relative_runtime_path(
             run_id=RUN_ID,
             session_id=SESSION_ID,
         )
+
+
+def test_authenticated_channel_rejects_unavailable_or_wrong_hello_envelope(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+) -> None:
+    peer = PeerCredentials(5100, os.geteuid(), os.getegid())
+    hello = ControlMessage(
+        ControlKind.HELLO,
+        {
+            "model_schema_sha256": workload.model_spec.sha256,
+            "pid": peer.pid,
+            "uid": peer.uid,
+        },
+    )
+    unavailable = RuntimeError("HELLO envelope getter failed")
+    coordinator = _new_step_coordinator(workload, tmp_path)
+    cast(Any, coordinator)._evidence_snapshots = {
+        0: local_cluster_module._CoordinatorWorkerSnapshot(rank=0)
+    }
+    channel = _EvidenceProbeChannel(peer=peer, envelope=unavailable)
+
+    with pytest.raises(LocalClusterProtocolError, match="evidence is unavailable") as caught:
+        coordinator._capture_authenticated_channel(
+            cast(Any, channel),
+            rank=0,
+            peer=peer,
+            hello=hello,
+        )
+
+    assert caught.value.__cause__ is unavailable
+    assert any("rank 0.hello_envelope" in error for error in coordinator.evidence().cleanup_errors)
+    coordinator.close()
+
+    wrong_coordinator = _new_step_coordinator(workload, tmp_path)
+    cast(Any, wrong_coordinator)._evidence_snapshots = {
+        0: local_cluster_module._CoordinatorWorkerSnapshot(rank=0)
+    }
+    wrong_envelope = replace(_coordinator_envelope(), session_id="c" * 32)
+    wrong_channel = _EvidenceProbeChannel(peer=peer, envelope=wrong_envelope)
+
+    with pytest.raises(LocalClusterProtocolError, match="differs from its session fence"):
+        wrong_coordinator._capture_authenticated_channel(
+            cast(Any, wrong_channel),
+            rank=0,
+            peer=peer,
+            hello=hello,
+        )
+
+    assert not cast(Any, wrong_coordinator)._evidence_snapshots[0].authenticated
+    assert not wrong_coordinator.evidence().cleanup_errors
+    wrong_coordinator.close()
+
+
+def test_authenticated_channel_normalizes_control_encoding_failure(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator = _new_step_coordinator(workload, tmp_path)
+    cast(Any, coordinator)._evidence_snapshots = {
+        0: local_cluster_module._CoordinatorWorkerSnapshot(rank=0)
+    }
+    peer = PeerCredentials(5100, os.geteuid(), os.getegid())
+    channel = _EvidenceProbeChannel(peer=peer, envelope=_coordinator_envelope())
+    hello = ControlMessage(
+        ControlKind.HELLO,
+        {
+            "model_schema_sha256": workload.model_spec.sha256,
+            "pid": peer.pid,
+            "uid": peer.uid,
+        },
+    )
+    failure = ValueError("control encoding failed")
+
+    def fail_encoding(message: ControlMessage) -> bytes:
+        del message
+        raise failure
+
+    monkeypatch.setattr(local_cluster_module, "encode_control_message", fail_encoding)
+    with pytest.raises(
+        LocalClusterProtocolError, match="control evidence is unavailable"
+    ) as caught:
+        coordinator._capture_authenticated_channel(
+            cast(Any, channel),
+            rank=0,
+            peer=peer,
+            hello=hello,
+        )
+
+    assert caught.value.__cause__ is failure
+    assert any("rank 0.hello_control" in error for error in coordinator.evidence().cleanup_errors)
+    assert not cast(Any, coordinator)._evidence_snapshots[0].authenticated
+    coordinator.close()
+
+
+def test_authenticated_channel_keeps_identity_when_live_telemetry_is_malformed(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+) -> None:
+    coordinator = _new_step_coordinator(workload, tmp_path)
+    cast(Any, coordinator)._evidence_snapshots = {
+        0: local_cluster_module._CoordinatorWorkerSnapshot(rank=0)
+    }
+    peer = PeerCredentials(5100, os.geteuid(), os.getegid())
+    envelope = _coordinator_envelope()
+    channel = _EvidenceProbeChannel(
+        peer=peer,
+        envelope=envelope,
+        sent=True,
+        received=-1,
+        closed=0,
+    )
+    hello = ControlMessage(
+        ControlKind.HELLO,
+        {
+            "model_schema_sha256": workload.model_spec.sha256,
+            "pid": peer.pid,
+            "uid": peer.uid,
+        },
+    )
+
+    coordinator._capture_authenticated_channel(
+        cast(Any, channel),
+        rank=0,
+        peer=peer,
+        hello=hello,
+    )
+
+    worker = coordinator.evidence().workers[0]
+    assert (worker.peer_pid, worker.peer_uid, worker.peer_gid) == (
+        peer.pid,
+        peer.uid,
+        peer.gid,
+    )
+    assert worker.hello_envelope == envelope
+    assert worker.hello_control_sha256 == hashlib.sha256(encode_control_message(hello)).hexdigest()
+    assert worker.sent_frame_bytes is None
+    assert worker.received_frame_bytes is None
+    assert worker.channel_closed is None
+    errors = coordinator.evidence().cleanup_errors
+    assert any("sent_frame_bytes@hello" in error for error in errors)
+    assert any("received_frame_bytes@hello" in error for error in errors)
+    assert any("closed@hello" in error for error in errors)
+    assert cast(Any, coordinator)._evidence_snapshots[0].authenticated
+    coordinator.close()
+
+
+def test_channel_cleanup_quarantines_malformed_live_evidence_and_is_idempotent(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+) -> None:
+    coordinator = _new_step_coordinator(workload, tmp_path)
+    channel = _EvidenceProbeChannel(
+        peer=object(),
+        envelope=object(),
+        sent=True,
+        received=-1,
+        closed=0,
+    )
+
+    coordinator._capture_channel_cleanup(0, cast(Any, channel))
+    first_reads = dict(channel.reads)
+    first = coordinator.evidence()
+    coordinator._capture_channel_cleanup(0, cast(Any, channel))
+
+    assert channel.reads == first_reads
+    assert coordinator.evidence() == first
+    worker = first.workers[0]
+    assert worker.peer_pid is None
+    assert worker.sent_frame_bytes is None
+    assert worker.received_frame_bytes is None
+    assert worker.channel_closed is None
+    assert worker.hello_envelope is None
+    assert all(
+        any(operation in error for error in first.cleanup_errors)
+        for operation in (
+            "peer@cleanup",
+            "sent_frame_bytes@cleanup",
+            "received_frame_bytes@cleanup",
+            "closed@cleanup",
+            "hello_envelope@cleanup",
+        )
+    )
+    coordinator.close()
+
+
+def test_channel_cleanup_never_regresses_closed_evidence_and_retries_close(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+) -> None:
+    peer = PeerCredentials(5100, os.geteuid(), os.getegid())
+    coordinator = _new_step_coordinator(workload, tmp_path)
+    cast(Any, coordinator)._evidence_snapshots = {
+        0: local_cluster_module._CoordinatorWorkerSnapshot(rank=0, channel_closed=True)
+    }
+    reopened = _EvidenceProbeChannel(peer=peer, envelope=None, closed=False)
+
+    coordinator._capture_channel_cleanup(0, cast(Any, reopened))
+
+    evidence = coordinator.evidence()
+    assert evidence.workers[0].channel_closed is True
+    assert any("cannot revert to open" in error for error in evidence.cleanup_errors)
+    coordinator.close()
+
+    retrying = _new_step_coordinator(workload, tmp_path)
+    cast(Any, retrying)._evidence_snapshots = {
+        0: local_cluster_module._CoordinatorWorkerSnapshot(rank=0)
+    }
+    failure = KeyboardInterrupt("first channel close interrupted")
+    channel = _EvidenceProbeChannel(
+        peer=peer,
+        envelope=None,
+        close_failures=(failure,),
+    )
+
+    retrying._close_channel(0, cast(Any, channel))
+
+    retry_evidence = retrying.evidence()
+    assert channel.close_calls == 2
+    assert retry_evidence.workers[0].channel_closed is True
+    assert any(
+        "channel.close: KeyboardInterrupt" in error for error in retry_evidence.cleanup_errors
+    )
+    retrying.close()
+
+
+def test_listener_and_inflight_cleanup_reject_non_boolean_status(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+) -> None:
+    class InvalidListener:
+        closed = 1
+        path_cleanup_complete = 0
+
+    class RetryingTransport:
+        def __init__(self) -> None:
+            self.close_calls = 0
+            self.closed = 1
+
+        def close(self) -> None:
+            self.close_calls += 1
+            if self.close_calls == 1:
+                raise SystemExit("first transport close exited")
+
+    coordinator = _new_step_coordinator(workload, tmp_path)
+    owned = cast(Any, coordinator)
+    owned._listener = InvalidListener()
+    coordinator._capture_listener_status()
+    transport = RetryingTransport()
+    owned._inflight_transport = transport
+    owned._inflight_transport_present = True
+    coordinator._close_inflight_transport()
+
+    evidence = coordinator.evidence()
+    assert not evidence.listener_closed
+    assert not evidence.listener_path_cleanup_complete
+    assert evidence.inflight_transport_closed is None
+    assert transport.close_calls == 2
+    assert any("listener.closed" in error for error in evidence.cleanup_errors)
+    assert any("listener.path_cleanup_complete" in error for error in evidence.cleanup_errors)
+    assert any("inflight_transport.close: SystemExit" in error for error in evidence.cleanup_errors)
+    assert any("inflight_transport.closed" in error for error in evidence.cleanup_errors)
+    owned._listener = None
+    owned._inflight_transport = None
+    coordinator.close()
+
+
+def test_process_cluster_cleanup_retries_owner_resources_and_preserves_all_errors() -> None:
+    peer = PeerCredentials(5100, os.geteuid(), os.getegid())
+    failed_channel = _EvidenceProbeChannel(
+        peer=peer,
+        envelope=None,
+        close_failures=(OSError("channel close failed"),),
+    )
+    unreadable_channel = _EvidenceProbeChannel(
+        peer=RuntimeError("peer evidence failed"),
+        envelope=None,
+    )
+    listener = _CleanupProbeListener(SystemExit("listener close exited"))
+    statuses = (
+        _status(1, running=False, returncode=-signal.SIGKILL),
+        _status(0, running=False, returncode=-signal.SIGKILL),
+    )
+    processes = _CleanupProbeProcesses(
+        statuses,
+        close_failures=(KeyboardInterrupt("process close interrupted"),),
+    )
+
+    cleanup = LocalProcessCluster._cleanup(
+        cast(Any, listener),
+        cast(Any, processes),
+        cast(Any, {0: failed_channel, 1: unreadable_channel}),
+    )
+
+    assert failed_channel.close_calls == 1
+    assert unreadable_channel.close_calls == 1
+    assert listener.close_calls == 2
+    assert listener.cleanup_complete
+    assert processes.close_calls == 2
+    assert processes.status_reads == 1
+    assert processes.closed
+    assert tuple(worker.rank for worker in cleanup.workers) == (0, 1)
+    assert cleanup.workers[0].channel_closed is False
+    assert cleanup.workers[1].peer_pid is None
+    assert cleanup.workers[1].channel_closed is None
+    assert not cleanup.complete
+    assert all(
+        any(operation in error for error in cleanup.cleanup_errors)
+        for operation in (
+            "worker channel close",
+            "listener close",
+            "process set close",
+            "worker evidence",
+        )
+    )
+
+
+def test_process_cluster_cleanup_retains_status_lookup_baseexception() -> None:
+    failure = SystemExit("status lookup exited")
+    processes = _CleanupProbeProcesses(failure)
+
+    cleanup = LocalProcessCluster._cleanup(None, cast(Any, processes), {})
+
+    assert processes.close_calls == 1
+    assert processes.status_reads == 1
+    assert cleanup.listener_closed
+    assert cleanup.listener_path_cleanup_complete
+    assert cleanup.process_set_closed
+    assert cleanup.workers == ()
+    assert any("process status: SystemExit" in error for error in cleanup.cleanup_errors)
+
+
+def test_run_step_duplicate_commit_is_protocol_failure_after_first_promotion(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator, channels, channel = _authenticated_step_coordinator(workload, tmp_path)
+    result = _coordinator_result(coordinator, workload)
+    observed_commits: list[DistributedStepResult] = []
+
+    def duplicate_commit(*args: object, **kwargs: Any) -> DistributedStepResult:
+        del args
+        callback = kwargs["on_commit"]
+        callback(result)
+        callback(result)
+        return result
+
+    monkeypatch.setattr(local_cluster_module, "run_distributed_step", duplicate_commit)
+    with pytest.raises(LocalClusterProtocolError, match="promoted authoritatively") as caught:
+        coordinator.run_step(channels, on_commit=observed_commits.append)
+
+    assert isinstance(caught.value.__cause__, LocalClusterProtocolError)
+    assert "more than one committed result" in str(caught.value.__cause__)
+    assert len(observed_commits) == 1
+    assert coordinator.committed_state.logical_root == result.logical_root
+    assert channel.close_calls == 1
+    assert coordinator.evidence().cleanup_complete
+
+
+def test_run_step_without_commit_callback_preserves_prior_authority(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator, channels, _ = _authenticated_step_coordinator(workload, tmp_path)
+    prior = coordinator.committed_state
+    result = _coordinator_result(coordinator, workload)
+
+    def omit_commit(*args: object, **kwargs: Any) -> DistributedStepResult:
+        del args, kwargs
+        return result
+
+    monkeypatch.setattr(local_cluster_module, "run_distributed_step", omit_commit)
+    with pytest.raises(LocalClusterProtocolError, match="without reporting"):
+        coordinator.run_step(channels)
+
+    assert coordinator.committed_state == prior
+    assert coordinator.evidence().cleanup_complete
+
+
+def test_run_step_promotion_baseexception_is_wrapped_and_prior_state_survives(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator, channels, _ = _authenticated_step_coordinator(workload, tmp_path)
+    prior = coordinator.committed_state
+    result = _coordinator_result(coordinator, workload)
+    failure = KeyboardInterrupt("promotion interrupted")
+
+    def fail_promotion(
+        owner: LocalStepCoordinator,
+        committed: DistributedStepResult,
+    ) -> DistributedStepResult:
+        del owner, committed
+        raise failure
+
+    def report_commit(*args: object, **kwargs: Any) -> DistributedStepResult:
+        del args
+        kwargs["on_commit"](result)
+        return result
+
+    monkeypatch.setattr(LocalStepCoordinator, "_promote", fail_promotion)
+    monkeypatch.setattr(local_cluster_module, "run_distributed_step", report_commit)
+    with pytest.raises(LocalClusterProtocolError, match="promoted authoritatively") as caught:
+        coordinator.run_step(channels)
+
+    assert caught.value.__cause__ is failure
+    assert coordinator.committed_state == prior
+    assert coordinator.evidence().cleanup_complete
+
+
+def test_run_step_validates_callbacks_before_starting_or_closing(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+) -> None:
+    coordinator, channels, channel = _authenticated_step_coordinator(workload, tmp_path)
+
+    with pytest.raises(LocalClusterValidationError, match="on_prepared"):
+        coordinator.run_step(channels, on_prepared=cast(Any, object()))
+    with pytest.raises(LocalClusterValidationError, match="on_commit"):
+        coordinator.run_step(channels, on_commit=cast(Any, object()))
+
+    assert not cast(Any, coordinator)._step_started
+    assert channel.close_calls == 0
+    assert coordinator.close().cleanup_complete
+
+
+def test_run_step_can_start_once_and_closed_state_wins_validation(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coordinator, channels, channel = _authenticated_step_coordinator(workload, tmp_path)
+    result = _coordinator_result(coordinator, workload)
+    run_calls = 0
+
+    def report_commit(*args: object, **kwargs: Any) -> DistributedStepResult:
+        nonlocal run_calls
+        del args
+        run_calls += 1
+        kwargs["on_commit"](result)
+        return result
+
+    monkeypatch.setattr(local_cluster_module, "run_distributed_step", report_commit)
+    assert coordinator.run_step(channels) == result
+
+    with pytest.raises(LocalClusterValidationError, match="only one step"):
+        coordinator.run_step(channels)
+    assert channel.close_calls == 0
+    assert coordinator.close().cleanup_complete
+    with pytest.raises(LocalClusterValidationError, match="is closed"):
+        coordinator.run_step(channels)
+    assert run_calls == 1
+
+
+@pytest.mark.parametrize("invalid_kind", ("scalar", "incomplete", "foreign"))
+def test_run_step_rejects_channels_outside_exact_authenticated_order(
+    workload: FashionMNISTWorkload,
+    tmp_path: Path,
+    invalid_kind: str,
+) -> None:
+    coordinator, channels, channel = _authenticated_step_coordinator(workload, tmp_path)
+    if invalid_kind == "scalar":
+        supplied: Any = "channel"
+        message = "rank-ordered sequence"
+    elif invalid_kind == "incomplete":
+        supplied = ()
+        message = "cover the authenticated"
+    else:
+        supplied = (object(),)
+        message = "exact authenticated"
+
+    with pytest.raises(LocalClusterValidationError, match=message):
+        coordinator.run_step(supplied)
+
+    assert channel.close_calls == 1
+    assert coordinator.evidence().cleanup_complete
+    assert channels == (channel,)

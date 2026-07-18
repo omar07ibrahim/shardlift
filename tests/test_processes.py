@@ -71,6 +71,14 @@ def _stderr_drain_thread_names() -> set[str]:
     }
 
 
+def _all_reaped(workers: WorkerProcessSet) -> bool:
+    return workers.all_reaped
+
+
+def _is_closed(workers: WorkerProcessSet) -> bool:
+    return workers.closed
+
+
 class _FakeTransactionalWorker:
     def __init__(self, rank: int, *, status_failure: BaseException | None = None) -> None:
         self.spec = WorkerSpec(rank, (sys.executable,))
@@ -261,6 +269,7 @@ def test_launch_snapshots_only_supplied_open_descriptors_and_preserves_ownership
         *,
         pass_fds: tuple[int, ...],
         stderr_limit_bytes: int,
+        pending_owner: processes_module._PendingDirectChild | None = None,
     ) -> processes_module._WorkerProcess:
         supplied_fds.clear()
         assert pass_fds == (passed_fd,)
@@ -268,6 +277,7 @@ def test_launch_snapshots_only_supplied_open_descriptors_and_preserves_ownership
             spec,
             pass_fds=pass_fds,
             stderr_limit_bytes=stderr_limit_bytes,
+            pending_owner=pending_owner,
         )
 
     monkeypatch.setattr(processes_module, "_spawn", mutate_source_then_spawn)
@@ -1031,8 +1041,9 @@ def test_launch_preserves_spawn_or_cancellation_when_rollback_also_faults(
         *,
         pass_fds: tuple[int, ...],
         stderr_limit_bytes: int,
+        pending_owner: processes_module._PendingDirectChild | None = None,
     ) -> NoReturn:
-        del spec, pass_fds, stderr_limit_bytes
+        del spec, pass_fds, stderr_limit_bytes, pending_owner
         raise OSError("injected spawn failure")
 
     def interrupt_cleanup(workers: WorkerProcessSet) -> NoReturn:
@@ -1052,8 +1063,9 @@ def test_launch_preserves_spawn_or_cancellation_when_rollback_also_faults(
         *,
         pass_fds: tuple[int, ...],
         stderr_limit_bytes: int,
+        pending_owner: processes_module._PendingDirectChild | None = None,
     ) -> NoReturn:
-        del spec, pass_fds, stderr_limit_bytes
+        del spec, pass_fds, stderr_limit_bytes, pending_owner
         raise KeyboardInterrupt("injected spawn cancellation")
 
     def fail_cleanup(workers: WorkerProcessSet) -> NoReturn:
@@ -1092,7 +1104,7 @@ def test_partial_spawn_initialization_failure_kills_reaps_and_closes_pipe(
     assert workers.closed
     assert len(spawned) == 1
     process = spawned[0]
-    assert process.returncode == -signal.SIGKILL
+    assert process.returncode == -signal.SIGTERM
     assert process.stderr is not None and process.stderr.closed
     _assert_reaped(process.pid)
 
@@ -1118,8 +1130,9 @@ while True:
         *,
         pass_fds: tuple[int, ...],
         stderr_limit_bytes: int,
+        pending_owner: processes_module._PendingDirectChild | None = None,
     ) -> NoReturn:
-        del spec, pass_fds, stderr_limit_bytes
+        del spec, pass_fds, stderr_limit_bytes, pending_owner
         raise KeyboardInterrupt
 
     monkeypatch.setattr(processes_module, "_spawn", interrupt_spawn)
@@ -1142,7 +1155,9 @@ def test_launch_status_failure_is_transactional_and_retains_exact_cause(
         *,
         pass_fds: tuple[int, ...],
         stderr_limit_bytes: int,
+        pending_owner: processes_module._PendingDirectChild | None = None,
     ) -> processes_module._WorkerProcess:
+        del pending_owner
         assert (spec.rank, pass_fds) == (3, ())
         assert stderr_limit_bytes > 0
         return cast(processes_module._WorkerProcess, fake)
@@ -1177,8 +1192,9 @@ def test_launch_registration_failure_cleans_unregistered_worker_and_prior_set(
         *,
         pass_fds: tuple[int, ...],
         stderr_limit_bytes: int,
+        pending_owner: processes_module._PendingDirectChild | None = None,
     ) -> processes_module._WorkerProcess:
-        del spec, pass_fds, stderr_limit_bytes
+        del spec, pass_fds, stderr_limit_bytes, pending_owner
         return cast(processes_module._WorkerProcess, fake)
 
     monkeypatch.setattr(processes_module, "_spawn", fake_spawn)
@@ -1189,10 +1205,10 @@ def test_launch_registration_failure_cleans_unregistered_worker_and_prior_set(
 
     assert captured.value.__cause__ is primary
     assert workers.closed
-    assert workers.pids == ()
+    assert workers.pids == (fake.pid,)
     assert fake.terminate_calls == 1
     assert fake.kill_calls == 0
-    assert fake.status_calls == 1
+    assert fake.status_calls == 2
 
 
 def test_exact_observer_failure_closes_capability_and_only_waits_boundedly(
@@ -1337,6 +1353,475 @@ def test_partial_spawn_signal_failure_never_masks_initialization_primary(
     assert "RuntimeError" in " ".join(getattr(primary, "__notes__", ()))
 
 
+def test_interrupted_process_attach_recovers_unobserved_pending_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = KeyboardInterrupt("injected process-attach interruption")
+    spawned: list[subprocess.Popen[bytes]] = []
+    observed: list[tuple[int, int]] = []
+    sent: list[tuple[int, int, signal.Signals]] = []
+    attach_calls = 0
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        process: subprocess.Popen[bytes] = cast(Any, real_popen(*args, **kwargs))
+        spawned.append(process)
+        return process
+
+    def interrupt_before_attach(
+        owner: processes_module._PendingDirectChild,
+        process: subprocess.Popen[bytes],
+    ) -> NoReturn:
+        nonlocal attach_calls
+        attach_calls += 1
+        assert object.__getattribute__(owner, "_process") is None
+        assert process is spawned[0]
+        raise primary
+
+    def observer(rank: int, pid: int) -> None:
+        observed.append((rank, pid))
+
+    def sender(rank: int, pid: int, selected_signal: signal.Signals) -> None:
+        sent.append((rank, pid, selected_signal))
+
+    def forbid_raw_signal(process: subprocess.Popen[bytes]) -> NoReturn:
+        del process
+        raise AssertionError("unobserved recovered child reached a raw Popen signal")
+
+    monkeypatch.setattr(processes_module, "_KILL_REAP_SECONDS", 0.02)
+    monkeypatch.setattr(
+        processes_module._PendingDirectChild, "attach_process", interrupt_before_attach
+    )
+    monkeypatch.setattr(real_popen, "terminate", forbid_raw_signal)
+    monkeypatch.setattr(real_popen, "kill", forbid_raw_signal)
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    workers = WorkerProcessSet(
+        terminate_grace_seconds=0.0,
+        spawn_observer=observer,
+        signal_sender=sender,
+    )
+
+    with pytest.raises(KeyboardInterrupt) as captured:
+        workers.launch(11, _python("import time; time.sleep(0.2)"))
+
+    assert captured.value is primary
+    assert attach_calls == 1
+    process = spawned[0]
+    assert observed == []
+    assert sent == []
+    assert workers.owned_identities == ((11, process.pid),)
+    assert workers.observed_identities == ()
+    assert not _is_closed(workers)
+    assert not _all_reaped(workers)
+    assert workers.status(11).running
+
+    natural_exit_deadline = time.monotonic() + 1.0
+    while process.poll() is None and time.monotonic() < natural_exit_deadline:
+        time.sleep(0.005)
+    assert process.returncode == 0
+    statuses = workers.close()
+    assert _is_closed(workers)
+    assert _all_reaped(workers)
+    assert statuses[0].pid == process.pid
+    assert statuses[0].returncode == 0
+    assert statuses[0].stderr_truncated
+    assert not statuses[0].stderr_complete
+    _assert_reaped(process.pid)
+
+
+def test_interrupted_authority_mark_recovers_observed_pending_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = KeyboardInterrupt("injected authority-mark interruption")
+    spawned: list[subprocess.Popen[bytes]] = []
+    observed: list[tuple[int, int]] = []
+    sent: list[tuple[int, int, signal.Signals]] = []
+    mark_calls = 0
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        process: subprocess.Popen[bytes] = cast(Any, real_popen(*args, **kwargs))
+        spawned.append(process)
+        return process
+
+    def observer(rank: int, pid: int) -> None:
+        observed.append((rank, pid))
+
+    def interrupt_before_mark(owner: processes_module._PendingDirectChild) -> NoReturn:
+        nonlocal mark_calls
+        mark_calls += 1
+        assert not object.__getattribute__(owner, "_authority_acquired")
+        raise primary
+
+    def sender(rank: int, pid: int, selected_signal: signal.Signals) -> None:
+        sent.append((rank, pid, selected_signal))
+        os.kill(pid, selected_signal)
+
+    def forbid_raw_signal(process: subprocess.Popen[bytes]) -> NoReturn:
+        del process
+        raise AssertionError("observed recovered child reached a raw Popen signal")
+
+    monkeypatch.setattr(
+        processes_module._PendingDirectChild,
+        "mark_authority_acquired",
+        interrupt_before_mark,
+    )
+    monkeypatch.setattr(real_popen, "terminate", forbid_raw_signal)
+    monkeypatch.setattr(real_popen, "kill", forbid_raw_signal)
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    workers = WorkerProcessSet(
+        terminate_grace_seconds=0.0,
+        spawn_observer=observer,
+        signal_sender=sender,
+    )
+
+    with pytest.raises(KeyboardInterrupt) as captured:
+        workers.launch(12, _python("import time; time.sleep(10)"))
+
+    assert captured.value is primary
+    assert mark_calls == 1
+    process = spawned[0]
+    identity = (12, process.pid)
+    assert observed == [identity]
+    assert workers.owned_identities == (identity,)
+    assert workers.observed_identities == (identity,)
+    assert _is_closed(workers)
+    assert _all_reaped(workers)
+    assert sent
+    assert all((rank, pid) == identity for rank, pid, _ in sent)
+    assert workers.status(12).returncode in (-signal.SIGTERM, -signal.SIGKILL)
+    _assert_reaped(process.pid)
+
+
+def test_interrupted_worker_attach_recovers_wrapped_drain_ownership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = KeyboardInterrupt("injected worker-attach interruption")
+    spawned: list[subprocess.Popen[bytes]] = []
+    observed: list[tuple[int, int]] = []
+    sent: list[tuple[int, int, signal.Signals]] = []
+    attach_calls = 0
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        process: subprocess.Popen[bytes] = cast(Any, real_popen(*args, **kwargs))
+        spawned.append(process)
+        return process
+
+    def observer(rank: int, pid: int) -> None:
+        observed.append((rank, pid))
+
+    def interrupt_before_worker_attach(
+        owner: processes_module._PendingDirectChild,
+        worker: processes_module._WorkerProcess,
+    ) -> NoReturn:
+        nonlocal attach_calls
+        attach_calls += 1
+        assert object.__getattribute__(owner, "_worker") is None
+        assert worker.pid == spawned[0].pid
+        raise primary
+
+    def sender(rank: int, pid: int, selected_signal: signal.Signals) -> None:
+        sent.append((rank, pid, selected_signal))
+        os.kill(pid, selected_signal)
+
+    def forbid_raw_signal(process: subprocess.Popen[bytes]) -> NoReturn:
+        del process
+        raise AssertionError("wrapped recovered child reached a raw Popen signal")
+
+    monkeypatch.setattr(
+        processes_module._PendingDirectChild,
+        "attach_worker",
+        interrupt_before_worker_attach,
+    )
+    monkeypatch.setattr(real_popen, "terminate", forbid_raw_signal)
+    monkeypatch.setattr(real_popen, "kill", forbid_raw_signal)
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    workers = WorkerProcessSet(
+        terminate_grace_seconds=0.0,
+        spawn_observer=observer,
+        signal_sender=sender,
+    )
+
+    with pytest.raises(KeyboardInterrupt) as captured:
+        workers.launch(13, _python("import time; time.sleep(10)"))
+
+    assert captured.value is primary
+    assert attach_calls == 1
+    process = spawned[0]
+    identity = (13, process.pid)
+    assert observed == [identity]
+    assert workers.owned_identities == (identity,)
+    assert workers.observed_identities == (identity,)
+    assert _is_closed(workers)
+    assert _all_reaped(workers)
+    status = workers.status(13)
+    assert status.returncode in (-signal.SIGTERM, -signal.SIGKILL)
+    assert status.stderr_complete
+    assert status.stderr_drain_error is None
+    assert sent
+    assert all((rank, pid) == identity for rank, pid, _ in sent)
+    _assert_reaped(process.pid)
+
+
+def test_process_set_retains_unobserved_pending_child_until_natural_reap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = GeneratorExit("injected observer cancellation")
+    spawned: list[subprocess.Popen[bytes]] = []
+    observed: list[tuple[int, int]] = []
+    sent: list[tuple[int, int, signal.Signals]] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        process: subprocess.Popen[bytes] = cast(Any, real_popen(*args, **kwargs))
+        spawned.append(process)
+        return process
+
+    def observer(rank: int, pid: int) -> NoReturn:
+        observed.append((rank, pid))
+        assert workers.owned_identities == ((rank, pid),)
+        assert workers.observed_identities == ()
+        raise primary
+
+    def sender(rank: int, pid: int, selected_signal: signal.Signals) -> None:
+        sent.append((rank, pid, selected_signal))
+
+    def forbid_raw_signal(process: subprocess.Popen[bytes]) -> NoReturn:
+        del process
+        raise AssertionError("unobserved pending child reached a raw Popen signal")
+
+    def forbid_deferred_reaper(*args: Any, **kwargs: Any) -> NoReturn:
+        del args, kwargs
+        raise AssertionError("set-owned child was handed to a daemon reaper")
+
+    monkeypatch.setattr(processes_module, "_KILL_REAP_SECONDS", 0.02)
+    monkeypatch.setattr(processes_module, "_start_deferred_reaper", forbid_deferred_reaper)
+    monkeypatch.setattr(real_popen, "terminate", forbid_raw_signal)
+    monkeypatch.setattr(real_popen, "kill", forbid_raw_signal)
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    workers = WorkerProcessSet(
+        terminate_grace_seconds=0.0,
+        spawn_observer=observer,
+        signal_sender=sender,
+    )
+
+    with pytest.raises(GeneratorExit) as captured:
+        workers.launch(7, _python("import time; time.sleep(0.15)"))
+
+    assert captured.value is primary
+    assert len(spawned) == 1
+    process = spawned[0]
+    assert observed == [(7, process.pid)]
+    assert sent == []
+    assert workers.owned_identities == ((7, process.pid),)
+    assert workers.observed_identities == ()
+    assert workers.pids == (process.pid,)
+    assert not _is_closed(workers)
+    assert not _all_reaped(workers)
+    pending_status = workers.status(7)
+    assert pending_status.running
+    assert pending_status.stderr_truncated
+    assert not pending_status.stderr_complete
+    assert pending_status.stderr_drain_error == (
+        "stderr capture unavailable before worker registration"
+    )
+    with pytest.raises(WorkerTimeoutError):
+        workers.wait(7, timeout_seconds=0.01)
+
+    natural_exit_deadline = time.monotonic() + 1.0
+    while process.poll() is None and time.monotonic() < natural_exit_deadline:
+        time.sleep(0.005)
+    assert process.returncode == 0
+    assert _all_reaped(workers)
+    assert not _is_closed(workers)
+
+    statuses = workers.close()
+    assert _is_closed(workers)
+    assert statuses == workers.statuses
+    assert statuses[0].returncode == 0
+    assert not statuses[0].stderr_complete
+    assert sent == []
+    _assert_reaped(process.pid)
+
+
+def test_observed_unwrapped_pending_retries_callback_only_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = ValueError("injected worker wrapper failure")
+    sender_enabled = False
+    spawned: list[subprocess.Popen[bytes]] = []
+    observed: list[tuple[int, int]] = []
+    sent: list[tuple[int, int, signal.Signals]] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        process: subprocess.Popen[bytes] = cast(Any, real_popen(*args, **kwargs))
+        spawned.append(process)
+        return process
+
+    def observer(rank: int, pid: int) -> None:
+        observed.append((rank, pid))
+        assert workers.owned_identities == ((rank, pid),)
+        assert workers.observed_identities == ()
+
+    def sender(rank: int, pid: int, selected_signal: signal.Signals) -> None:
+        sent.append((rank, pid, selected_signal))
+        if not sender_enabled:
+            raise RuntimeError("injected transient exact-signal failure")
+        os.kill(pid, selected_signal)
+
+    def fail_worker_initialization(*args: Any, **kwargs: Any) -> NoReturn:
+        del args, kwargs
+        raise primary
+
+    def forbid_raw_signal(process: subprocess.Popen[bytes]) -> NoReturn:
+        del process
+        raise AssertionError("observed pending child reached a raw Popen signal")
+
+    monkeypatch.setattr(processes_module, "_KILL_REAP_SECONDS", 0.02)
+    monkeypatch.setattr(processes_module._WorkerProcess, "__init__", fail_worker_initialization)
+    monkeypatch.setattr(real_popen, "terminate", forbid_raw_signal)
+    monkeypatch.setattr(real_popen, "kill", forbid_raw_signal)
+    monkeypatch.setattr(subprocess, "Popen", recording_popen)
+    workers = WorkerProcessSet(
+        terminate_grace_seconds=0.0,
+        spawn_observer=observer,
+        signal_sender=sender,
+    )
+
+    with pytest.raises(WorkerSpawnError) as captured:
+        workers.launch(8, _python("import time; time.sleep(10)"))
+
+    assert captured.value.__cause__ is primary
+    process = spawned[0]
+    assert observed == [(8, process.pid)]
+    assert workers.owned_identities == ((8, process.pid),)
+    assert workers.observed_identities == ((8, process.pid),)
+    assert not _is_closed(workers)
+    assert not _all_reaped(workers)
+    assert workers.status(8).running
+    assert sent == [
+        (8, process.pid, signal.SIGTERM),
+        (8, process.pid, signal.SIGKILL),
+        (8, process.pid, signal.SIGKILL),
+    ]
+
+    sender_enabled = True
+    statuses = workers.close()
+    assert _is_closed(workers)
+    assert _all_reaped(workers)
+    assert statuses[0].pid == process.pid
+    assert statuses[0].returncode in (-signal.SIGTERM, -signal.SIGKILL)
+    assert statuses[0].stderr_truncated
+    assert not statuses[0].stderr_complete
+    assert any(selected_signal is signal.SIGTERM for _, _, selected_signal in sent[3:])
+    _assert_reaped(process.pid)
+
+
+def test_initial_status_failure_retains_observed_worker_for_cleanup_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = LookupError("injected initial status failure")
+    sender_enabled = False
+    observed: list[tuple[int, int]] = []
+    sent: list[tuple[int, int, signal.Signals]] = []
+    real_status = processes_module._WorkerProcess.status
+    status_failed = False
+
+    def observer(rank: int, pid: int) -> None:
+        observed.append((rank, pid))
+
+    def sender(rank: int, pid: int, selected_signal: signal.Signals) -> None:
+        sent.append((rank, pid, selected_signal))
+        if not sender_enabled:
+            raise RuntimeError("injected transient exact-signal failure")
+        os.kill(pid, selected_signal)
+
+    def fail_initial_status(worker: processes_module._WorkerProcess) -> WorkerStatus:
+        nonlocal status_failed
+        if not status_failed:
+            status_failed = True
+            raise primary
+        return real_status(worker)
+
+    monkeypatch.setattr(processes_module, "_KILL_REAP_SECONDS", 0.02)
+    monkeypatch.setattr(processes_module._WorkerProcess, "status", fail_initial_status)
+    workers = WorkerProcessSet(
+        terminate_grace_seconds=0.0,
+        spawn_observer=observer,
+        signal_sender=sender,
+    )
+
+    with pytest.raises(WorkerSpawnError) as captured:
+        workers.launch(9, _python("import time; time.sleep(10)"))
+
+    assert captured.value.__cause__ is primary
+    assert len(observed) == 1
+    identity = observed[0]
+    assert workers.owned_identities == (identity,)
+    assert workers.observed_identities == (identity,)
+    assert workers.status(9).running
+    assert not _is_closed(workers)
+    assert not _all_reaped(workers)
+
+    sender_enabled = True
+    statuses = workers.close()
+    assert _is_closed(workers)
+    assert _all_reaped(workers)
+    assert statuses[0].pid == identity[1]
+    assert statuses[0].returncode in (-signal.SIGTERM, -signal.SIGKILL)
+    assert statuses[0].stderr_complete
+    _assert_reaped(identity[1])
+
+
+def test_insert_then_raise_registration_is_cleaned_once_and_reported_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = MemoryError("injected post-insert registration failure")
+    observed: list[tuple[int, int]] = []
+    sent: list[tuple[int, int, signal.Signals]] = []
+
+    class InsertThenRejectMap(dict[int, processes_module._WorkerProcess]):
+        def __setitem__(self, key: int, value: processes_module._WorkerProcess) -> None:
+            super().__setitem__(key, value)
+            raise primary
+
+    def observer(rank: int, pid: int) -> None:
+        observed.append((rank, pid))
+
+    def sender(rank: int, pid: int, selected_signal: signal.Signals) -> None:
+        sent.append((rank, pid, selected_signal))
+        if selected_signal is signal.SIGKILL:
+            os.kill(pid, selected_signal)
+
+    workers = WorkerProcessSet(
+        terminate_grace_seconds=0.0,
+        spawn_observer=observer,
+        signal_sender=sender,
+    )
+    cast(Any, workers)._workers = InsertThenRejectMap()
+
+    with pytest.raises(WorkerSpawnError) as captured:
+        workers.launch(10, _python("import time; time.sleep(10)"))
+
+    assert captured.value.__cause__ is primary
+    assert len(observed) == 1
+    identity = observed[0]
+    assert workers.closed
+    assert workers.all_reaped
+    assert workers.owned_identities == (identity,)
+    assert workers.observed_identities == (identity,)
+    assert workers.pids == (identity[1],)
+    assert len(workers.statuses) == 1
+    assert sent == [
+        (10, identity[1], signal.SIGTERM),
+        (10, identity[1], signal.SIGKILL),
+    ]
+    assert len(workers.close()) == 1
+    _assert_reaped(identity[1])
+
+
 def test_exact_mode_uses_callbacks_for_partial_multirank_rollback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1409,7 +1894,7 @@ while True:
     assert len(spawned) == 2
     second_pid = spawned[1].pid
     assert observed == [(0, first.pid), (1, second_pid)]
-    assert (1, second_pid, signal.SIGKILL) in sent
+    assert (1, second_pid, signal.SIGTERM) in sent
     assert (0, first.pid, signal.SIGTERM) in sent
     assert (0, first.pid, signal.SIGKILL) in sent
     assert workers.status(0).returncode == -signal.SIGKILL

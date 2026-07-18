@@ -3,7 +3,7 @@
 This module owns only direct ``subprocess.Popen`` children.  It never invokes a
 shell, creates a process group, signals a group, assumes a worker command, or
 discovers unrelated processes.  Cleanup targets only the exact ``Popen``
-objects recorded after successful launches and reaps every recorded child.
+objects recorded immediately after spawn and reaps every owned child.
 """
 
 from __future__ import annotations
@@ -472,6 +472,192 @@ class _WorkerProcess:
         return self._process.returncode is not None
 
 
+class _PendingDirectChild:
+    """Own a spawned child before its normal worker registration commits."""
+
+    __slots__ = (
+        "_authority_acquired",
+        "_exact_mode",
+        "_process",
+        "_stderr_resource_closed",
+        "_stderr_resource_error",
+        "_worker",
+        "spec",
+    )
+
+    def __init__(self, spec: WorkerSpec, *, exact_mode: bool) -> None:
+        self.spec = spec
+        self._exact_mode = exact_mode
+        self._authority_acquired = False
+        self._process: subprocess.Popen[bytes] | None = None
+        self._worker: _WorkerProcess | None = None
+        self._stderr_resource_closed = False
+        self._stderr_resource_error: str | None = None
+
+    def attach_process(self, process: subprocess.Popen[bytes]) -> None:
+        """Take ownership; this is the first operation after ``Popen`` returns."""
+
+        self._process = process
+
+    def mark_authority_acquired(self) -> None:
+        self._authority_acquired = True
+
+    def attach_worker(self, worker: _WorkerProcess) -> None:
+        self._worker = worker
+
+    @property
+    def attached(self) -> bool:
+        return self._process is not None or self._worker is not None
+
+    def wraps(self, worker: _WorkerProcess) -> bool:
+        return self._worker is worker
+
+    @property
+    def authority_acquired(self) -> bool:
+        return self._authority_acquired
+
+    def _owned_process(self) -> subprocess.Popen[bytes]:
+        process = self._process
+        if process is None:
+            raise WorkerProcessError("pending worker has no spawned process")
+        return process
+
+    @property
+    def pid(self) -> int:
+        worker = self._worker
+        if worker is not None:
+            return worker.pid
+        return self._owned_process().pid
+
+    def status(self) -> WorkerStatus:
+        worker = self._worker
+        if worker is not None:
+            return worker.status()
+        process = self._owned_process()
+        returncode = process.poll()
+        drain_error = self._stderr_resource_error
+        if drain_error is None:
+            drain_error = "stderr capture unavailable before worker registration"
+        return WorkerStatus(
+            rank=self.spec.rank,
+            argv=self.spec.argv,
+            pid=process.pid,
+            running=returncode is None,
+            returncode=returncode,
+            stderr=b"",
+            stderr_bytes_seen=0,
+            stderr_truncated=True,
+            stderr_complete=False,
+            stderr_drain_error=drain_error,
+        )
+
+    def prepare_cleanup(self) -> None:
+        """Close an unwrapped stderr pipe without claiming complete telemetry."""
+
+        if self._worker is not None or self._stderr_resource_closed:
+            return
+        stderr = self._owned_process().stderr
+        if stderr is None:
+            self._stderr_resource_closed = True
+            return
+        try:
+            stderr.close()
+        except BaseException as error:
+            self._stderr_resource_error = type(error).__name__
+            self._stderr_resource_closed = bool(getattr(stderr, "closed", False))
+            raise
+        self._stderr_resource_closed = True
+
+    def wait_until(self, deadline: float) -> None:
+        worker = self._worker
+        if worker is not None:
+            worker.wait_until(deadline)
+            return
+        self.wait_process_until(deadline)
+        if not self.stop_drain_until(deadline):
+            raise WorkerTimeoutError(f"worker rank {self.spec.rank} stderr cleanup timed out")
+
+    def wait_process_until(self, deadline: float) -> None:
+        worker = self._worker
+        if worker is not None:
+            worker.wait_process_until(deadline)
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WorkerTimeoutError(f"worker rank {self.spec.rank} wait timed out")
+        try:
+            self._owned_process().wait(timeout=remaining)
+        except subprocess.TimeoutExpired as error:
+            raise WorkerTimeoutError(f"worker rank {self.spec.rank} wait timed out") from error
+
+    def stop_drain_until(self, deadline: float) -> bool:
+        worker = self._worker
+        if worker is not None:
+            return worker.stop_drain_until(deadline)
+        del deadline
+        return self._stderr_resource_closed
+
+    def terminate_if_running(self) -> None:
+        worker = self._worker
+        if worker is not None:
+            worker.terminate_if_running()
+            return
+        if self._exact_mode:
+            raise WorkerProcessError("exact pending worker cannot use raw terminate")
+        process = self._owned_process()
+        if process.poll() is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                process.poll()
+
+    def kill_if_running(self) -> None:
+        worker = self._worker
+        if worker is not None:
+            worker.kill_if_running()
+            return
+        if self._exact_mode:
+            raise WorkerProcessError("exact pending worker cannot use raw kill")
+        process = self._owned_process()
+        if process.poll() is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                process.poll()
+
+    def send_if_running(
+        self,
+        selected_signal: signal.Signals,
+        sender: WorkerSignalSender,
+    ) -> None:
+        worker = self._worker
+        if worker is not None:
+            worker.send_if_running(selected_signal, sender)
+            return
+        if not self._authority_acquired:
+            return
+        process = self._owned_process()
+        if process.poll() is None:
+            try:
+                sender(self.spec.rank, process.pid, selected_signal)
+            except ProcessLookupError:
+                process.poll()
+
+    @property
+    def cleanup_complete(self) -> bool:
+        worker = self._worker
+        if worker is not None:
+            return worker.cleanup_complete
+        return self._owned_process().poll() is not None and self._stderr_resource_closed
+
+    @property
+    def process_reaped(self) -> bool:
+        worker = self._worker
+        if worker is not None:
+            return worker.process_reaped
+        return self._owned_process().poll() is not None
+
+
 def _add_cleanup_note(primary: BaseException, operation: str, error: BaseException) -> None:
     """Retain bounded rollback detail without replacing ``primary``."""
 
@@ -560,39 +746,73 @@ def _spawn(
     stderr_limit_bytes: int,
     spawn_observer: WorkerSpawnObserver | None = None,
     signal_sender: WorkerSignalSender | None = None,
+    pending_owner: _PendingDirectChild | None = None,
 ) -> _WorkerProcess:
     if (spawn_observer is None) != (signal_sender is None):
         raise WorkerValidationError("spawn_observer and signal_sender must be supplied together")
     exact_mode = spawn_observer is not None
     authority_acquired = False
-    process = subprocess.Popen(
-        spec.argv,
-        shell=False,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        close_fds=True,
-        pass_fds=pass_fds,
-        bufsize=0,
-    )
+    process: subprocess.Popen[bytes] | None = None
+    worker: _WorkerProcess | None = None
     try:
+        # An asynchronous exception can only evade recovery in the interpreter's
+        # irreducible CALL-to-local-store gap, before the return value is visible
+        # to Python.  Every handoff after a successful store is recovered below.
+        process = subprocess.Popen(
+            spec.argv,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+            pass_fds=pass_fds,
+            bufsize=0,
+        )
+        if pending_owner is not None:
+            pending_owner.attach_process(process)
         if spawn_observer is not None:
+            # The callback-return-to-flag-store bytecode boundary is the same
+            # irreducible asynchronous-exception gap documented above.
             spawn_observer(spec.rank, process.pid)
             authority_acquired = True
-        return _WorkerProcess(
+            if pending_owner is not None:
+                pending_owner.mark_authority_acquired()
+        worker = _WorkerProcess(
             process,
             spec,
             stderr_limit_bytes=stderr_limit_bytes,
         )
+        if pending_owner is not None:
+            pending_owner.attach_worker(worker)
+        return worker
     except BaseException as primary:
-        _rollback_partial_spawn(
-            process,
-            spec,
-            primary,
-            exact_mode=exact_mode,
-            authority_acquired=authority_acquired,
-            signal_sender=signal_sender,
-        )
+        recovered = False
+        if pending_owner is not None and process is not None:
+            for _ in range(2):
+                try:
+                    object.__setattr__(pending_owner, "_process", process)
+                    if authority_acquired:
+                        object.__setattr__(pending_owner, "_authority_acquired", True)
+                    if worker is not None:
+                        object.__setattr__(pending_owner, "_worker", worker)
+                except BaseException as recovery_error:
+                    _add_cleanup_note(
+                        primary,
+                        "recovering interrupted pending-worker ownership",
+                        recovery_error,
+                    )
+                    continue
+                recovered = True
+                break
+        if process is not None and not recovered:
+            _rollback_partial_spawn(
+                process,
+                spec,
+                primary,
+                exact_mode=exact_mode,
+                authority_acquired=authority_acquired,
+                signal_sender=signal_sender,
+            )
         raise
 
 
@@ -606,6 +826,7 @@ class WorkerProcessSet:
     __slots__ = (
         "_closed",
         "_lock",
+        "_pending",
         "_shutdown_started",
         "_signal_sender",
         "_spawn_observer",
@@ -639,6 +860,7 @@ class WorkerProcessSet:
         self._spawn_observer = spawn_observer
         self._signal_sender = signal_sender
         self._workers: dict[int, _WorkerProcess] = {}
+        self._pending: _PendingDirectChild | None = None
         self._closed = False
         self._shutdown_started = False
         self._lock = threading.RLock()
@@ -646,25 +868,80 @@ class WorkerProcessSet:
     @property
     def closed(self) -> bool:
         with self._lock:
-            return self._closed
+            return self._closed and self._all_reaped_locked()
+
+    @property
+    def all_reaped(self) -> bool:
+        """Whether every direct child ever owned by this set is reaped."""
+
+        with self._lock:
+            return self._all_reaped_locked()
+
+    @property
+    def owned_identities(self) -> tuple[tuple[int, int], ...]:
+        """Exact ``(rank, pid)`` identities for registered and pending children."""
+
+        with self._lock:
+            return tuple((owned.spec.rank, owned.pid) for owned in self._owned_locked())
+
+    @property
+    def observed_identities(self) -> tuple[tuple[int, int], ...]:
+        """Owned identities whose exact-supervision observer returned successfully."""
+
+        with self._lock:
+            if self._spawn_observer is None:
+                return ()
+            identities = {(worker.spec.rank, worker.pid) for worker in self._workers.values()}
+            pending = self._pending
+            if pending is not None and pending.attached and pending.authority_acquired:
+                identities.add((pending.spec.rank, pending.pid))
+            return tuple(sorted(identities))
 
     @property
     def pids(self) -> tuple[int, ...]:
         with self._lock:
-            return tuple(self._workers[rank].pid for rank in sorted(self._workers))
+            return tuple(owned.pid for owned in self._owned_locked())
 
     @property
     def statuses(self) -> tuple[WorkerStatus, ...]:
         with self._lock:
-            return tuple(self._workers[rank].status() for rank in sorted(self._workers))
+            return tuple(owned.status() for owned in self._owned_locked())
+
+    def _owned_locked(self) -> tuple[_WorkerProcess | _PendingDirectChild, ...]:
+        workers = [self._workers[rank] for rank in sorted(self._workers)]
+        pending = self._pending
+        if (
+            pending is not None
+            and pending.attached
+            and not any(pending.wraps(worker) for worker in workers)
+        ):
+            workers_and_pending: list[_WorkerProcess | _PendingDirectChild] = [
+                *workers,
+                pending,
+            ]
+            workers_and_pending.sort(key=lambda owned: (owned.spec.rank, owned.pid))
+            return tuple(workers_and_pending)
+        return tuple(workers)
+
+    def _all_reaped_locked(self) -> bool:
+        return all(owned.process_reaped for owned in self._owned_locked())
+
+    def _owned_rank_locked(self, rank: int) -> _WorkerProcess | _PendingDirectChild:
+        worker = self._workers.get(rank)
+        if worker is not None:
+            return worker
+        pending = self._pending
+        if pending is not None and pending.attached and pending.spec.rank == rank:
+            return pending
+        raise WorkerValidationError(f"rank {rank} was not launched")
 
     def status(self, rank: int) -> WorkerStatus:
         validated_rank = _rank(rank)
         with self._lock:
             try:
-                worker = self._workers[validated_rank]
-            except KeyError as error:
-                raise WorkerValidationError(f"rank {validated_rank} was not launched") from error
+                worker = self._owned_rank_locked(validated_rank)
+            except WorkerValidationError:
+                raise
             return worker.status()
 
     def launch(
@@ -681,16 +958,20 @@ class WorkerProcessSet:
         with self._lock:
             if self._shutdown_started:
                 raise WorkerValidationError("worker process set is closed")
-            if spec.rank in self._workers:
+            if spec.rank in self._workers or self._pending is not None:
                 raise WorkerValidationError(f"rank {spec.rank} was already launched")
-            worker: _WorkerProcess | None = None
-            registered = False
+            pending = _PendingDirectChild(
+                spec,
+                exact_mode=self._spawn_observer is not None,
+            )
+            self._pending = pending
             try:
                 if self._spawn_observer is None:
                     worker = _spawn(
                         spec,
                         pass_fds=validated_pass_fds,
                         stderr_limit_bytes=self._stderr_limit_bytes,
+                        pending_owner=pending,
                     )
                 else:
                     worker = _spawn(
@@ -699,17 +980,17 @@ class WorkerProcessSet:
                         stderr_limit_bytes=self._stderr_limit_bytes,
                         spawn_observer=self._spawn_observer,
                         signal_sender=self._signal_sender,
+                        pending_owner=pending,
                     )
+                object.__setattr__(pending, "_worker", worker)
+                initial_status = worker.status()
                 self._workers[spec.rank] = worker
-                registered = True
-                return worker.status()
+                self._pending = None
+                return initial_status
             except BaseException as error:
                 self._shutdown_started = True
-                if worker is not None and not registered:
-                    try:
-                        self._abort_unregistered(worker)
-                    except BaseException as cleanup_error:
-                        _add_cleanup_note(error, "cleaning unregistered worker", cleanup_error)
+                if self._pending is pending and not pending.attached:
+                    self._pending = None
                 try:
                     self._abort_locked()
                 except BaseException as cleanup_error:
@@ -725,9 +1006,9 @@ class WorkerProcessSet:
         timeout = _seconds(timeout_seconds, name="timeout_seconds", allow_zero=False)
         with self._lock:
             try:
-                worker = self._workers[validated_rank]
-            except KeyError as error:
-                raise WorkerValidationError(f"rank {validated_rank} was not launched") from error
+                worker = self._owned_rank_locked(validated_rank)
+            except WorkerValidationError:
+                raise
             worker.wait_until(time.monotonic() + timeout)
             return worker.status()
 
@@ -737,7 +1018,11 @@ class WorkerProcessSet:
         with self._lock:
             return self._abort_locked()
 
-    def _send_signal(self, worker: _WorkerProcess, selected_signal: signal.Signals) -> None:
+    def _send_signal(
+        self,
+        worker: _WorkerProcess | _PendingDirectChild,
+        selected_signal: signal.Signals,
+    ) -> None:
         sender = self._signal_sender
         if sender is not None:
             worker.send_if_running(selected_signal, sender)
@@ -748,62 +1033,11 @@ class WorkerProcessSet:
         else:  # pragma: no cover - private callers use only TERM and KILL
             raise WorkerProcessError("unsupported worker cleanup signal")
 
-    def _abort_unregistered(self, worker: _WorkerProcess) -> WorkerStatus:
-        """Best-effort bounded cleanup for a child whose registration failed."""
-
-        first_failure: tuple[BaseException, TracebackType | None] | None = None
-
-        def remember(error: BaseException) -> None:
-            nonlocal first_failure
-            if first_failure is None:
-                first_failure = (error, error.__traceback__)
-
-        try:
-            self._send_signal(worker, signal.SIGTERM)
-        except BaseException as error:
-            remember(error)
-        grace_deadline = time.monotonic() + self._terminate_grace_seconds
-        try:
-            worker.wait_process_until(grace_deadline)
-        except WorkerTimeoutError:
-            pass
-        except BaseException as error:
-            remember(error)
-        for _ in range(2):
-            try:
-                self._send_signal(worker, signal.SIGKILL)
-            except BaseException as error:
-                remember(error)
-                continue
-            break
-        reap_deadline = time.monotonic() + _KILL_REAP_SECONDS
-        try:
-            worker.wait_process_until(reap_deadline)
-        except BaseException as error:
-            remember(error)
-        drain_deadline = time.monotonic() + _DRAIN_STOP_SECONDS
-        try:
-            if worker.process_reaped and not worker.stop_drain_until(drain_deadline):
-                raise WorkerTimeoutError(f"worker rank {worker.spec.rank} stderr drain timed out")
-        except BaseException as error:
-            remember(error)
-        status: WorkerStatus | None = None
-        try:
-            status = worker.status()
-        except BaseException as error:
-            remember(error)
-        if first_failure is not None:
-            failure, traceback = first_failure
-            raise failure.with_traceback(traceback)
-        if status is None:  # pragma: no cover - status failure is remembered
-            raise WorkerProcessError("unregistered worker cleanup status collection failed")
-        return status
-
     def _abort_locked(self) -> tuple[WorkerStatus, ...]:
         if self._closed:
-            return tuple(self._workers[rank].status() for rank in sorted(self._workers))
+            return tuple(owned.status() for owned in self._owned_locked())
         self._shutdown_started = True
-        workers = tuple(self._workers[rank] for rank in sorted(self._workers))
+        workers = self._owned_locked()
         deadline = time.monotonic() + self._terminate_grace_seconds
         first_failure: tuple[BaseException, TracebackType | None] | None = None
 
@@ -811,6 +1045,13 @@ class WorkerProcessSet:
             nonlocal first_failure
             if first_failure is None:
                 first_failure = (error, error.__traceback__)
+
+        for worker in workers:
+            if isinstance(worker, _PendingDirectChild):
+                try:
+                    worker.prepare_cleanup()
+                except BaseException as error:
+                    remember(error)
 
         for worker in workers:
             try:

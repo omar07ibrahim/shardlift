@@ -1,0 +1,392 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Core quality / Python 3.14
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install core development dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Install verified PyTorch CPU runtime
+        shell: bash
+        run: |
+          test "$(uname -m)" = "x86_64"
+          torch_wheel_directory="$RUNNER_TEMP/torch-wheel"
+          mkdir -m 700 "$torch_wheel_directory"
+          python -m pip download \
+            --no-deps \
+            --only-binary=:all: \
+            --index-url https://download.pytorch.org/whl/cpu \
+            --dest "$torch_wheel_directory" \
+            "torch==2.13.0+cpu"
+          mapfile -t torch_wheels < <(
+            find "$torch_wheel_directory" -maxdepth 1 -type f -name '*.whl' -print
+          )
+          test "${#torch_wheels[@]}" -eq 1
+          actual_sha256="$(sha256sum "${torch_wheels[0]}" | cut -d ' ' -f 1)"
+          test "$actual_sha256" = \
+            "d20fa53ee744502fa4c69818a720b05ca0d37abd055d4f6e66cae155114bc691"
+          python -m pip install "${torch_wheels[0]}"
+      - name: Check formatting
+        run: python -m ruff format --check .
+      - name: Lint
+        run: python -m ruff check .
+      - name: Check types
+        run: python -m mypy src tests
+      - name: Check canonical evidence verifier types
+        run: python -m mypy --strict scripts/verify_canonical_evidence.py
+      - name: Run core tests with coverage
+        run: >-
+          python -m pytest -q --cov=shardlift --cov-report=term-missing
+
+  compatibility:
+    name: Core compatibility / Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version:
+          - "3.11"
+          - "3.12"
+          - "3.13"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install core development dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Install pinned PyTorch CPU runtime
+        run: >-
+          python -m pip install
+          --index-url https://download.pytorch.org/whl/cpu
+          "torch==2.13.0+cpu"
+      - name: Run core tests
+        run: python -m pytest -q -m "not slow"
+
+  wheel:
+    name: Core wheel / clean install
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install the build frontend
+        run: python -m pip install "build>=1.2"
+      - name: Build and verify fresh distributions
+        shell: bash
+        run: |
+          python -m build --sdist --wheel --outdir dist
+          shopt -s nullglob
+          wheels=(dist/shardlift-*.whl)
+          sdists=(dist/shardlift-*.tar.gz)
+          test "${#wheels[@]}" -eq 1
+          test "${#sdists[@]}" -eq 1
+          (
+            cd dist
+            sha256sum shardlift-*.whl shardlift-*.tar.gz > SHA256SUMS
+            sha256sum --strict --check SHA256SUMS
+          )
+      - name: Install the exact wheel offline
+        shell: bash
+        run: |
+          shopt -s nullglob
+          wheels=(dist/shardlift-*.whl)
+          test "${#wheels[@]}" -eq 1
+          python -m venv "$RUNNER_TEMP/shardlift-smoke"
+          "$RUNNER_TEMP/shardlift-smoke/bin/pip" install \
+            --no-index --no-deps "${wheels[0]}"
+      - name: Exercise the torch-free installed surface
+        working-directory: ${{ runner.temp }}
+        run: |
+          test "$("$RUNNER_TEMP/shardlift-smoke/bin/shardlift" --version)" = \
+            "shardlift 0.1.0.dev0"
+          "$RUNNER_TEMP/shardlift-smoke/bin/python" -I -c \
+            "import importlib, importlib.metadata, importlib.resources, shardlift; \
+            assert shardlift.__version__ == importlib.metadata.version('shardlift'); \
+            assert importlib.resources.files('shardlift').joinpath('py.typed').is_file(); \
+            [importlib.import_module(name) for name in ( \
+              'shardlift.checkpoint_store', 'shardlift.checkpoint_writer', \
+              'shardlift.checkpoint_recovery', 'shardlift.checkpoint_plans')]"
+      - name: Upload verified distributions
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shardlift-distributions
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  canonical-evidence:
+    name: Canonical killer-demo evidence / CPython 3.14
+    needs:
+      - quality
+      - wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONNOUSERSITE: "1"
+      PYTHONSAFEPATH: "1"
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Set up CPython 3.14
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.14.4"
+      - name: Create the private canonical runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" = ""
+          test "$(python -c 'import platform; print(platform.python_implementation())')" = "CPython"
+          test "$(python -c 'import platform; print(platform.python_version())')" = "3.14.4"
+          test "$(uname -s)" = "Linux"
+          test "$(uname -m)" = "x86_64"
+          evidence_root="$(realpath -m "$GITHUB_WORKSPACE/../shardlift-canonical-evidence")"
+          test ! -e "$evidence_root"
+          mkdir -m 700 "$evidence_root"
+          mkdir -m 700 "$evidence_root/cache"
+          mkdir -m 700 "$evidence_root/pip-cache"
+          mkdir -m 700 "$evidence_root/pip-tmp"
+          mkdir -m 700 "$evidence_root/provenance"
+          mkdir -m 700 "$evidence_root/provenance/runtime-wheels"
+          mkdir -m 700 "$evidence_root/provenance/shardlift-distributions"
+          mkdir -m 700 "$evidence_root/runs"
+          test "$(findmnt --first-only --noheadings --output FSTYPE --target "$evidence_root")" = "ext4"
+          python -m venv "$evidence_root/runtime"
+          printf '%s\n' "$evidence_root" > "$RUNNER_TEMP/shardlift-evidence-root"
+          printf '%s\n' "$evidence_root/runtime/bin" >> "$GITHUB_PATH"
+      - name: Download the exact verified ShardLift distributions
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: shardlift-distributions
+          path: ${{ github.workspace }}/../shardlift-canonical-evidence/provenance/shardlift-distributions
+      - name: Install the exact hash-locked CPU runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence_root="$(<"$RUNNER_TEMP/shardlift-evidence-root")"
+          export PIP_CACHE_DIR="$evidence_root/pip-cache"
+          export PIP_DISABLE_PIP_VERSION_CHECK=1
+          export TMPDIR="$evidence_root/pip-tmp"
+          wheel_directory="$evidence_root/provenance/runtime-wheels"
+          distribution_directory="$evidence_root/provenance/shardlift-distributions"
+          runtime_lock="$GITHUB_WORKSPACE/requirements/canonical-cp314-x86_64.lock"
+          dependency_lock="$GITHUB_WORKSPACE/requirements/canonical-cp314-x86_64-dependencies.lock"
+          install -m 0600 \
+            "$runtime_lock" \
+            "$evidence_root/provenance/canonical-cp314-x86_64.lock"
+          install -m 0600 \
+            "$dependency_lock" \
+            "$evidence_root/provenance/canonical-cp314-x86_64-dependencies.lock"
+          python -m pip download \
+            --no-deps \
+            --only-binary=:all: \
+            --index-url https://download.pytorch.org/whl/cpu \
+            --dest "$wheel_directory" \
+            "torch==2.13.0+cpu"
+          mapfile -t torch_wheels < <(
+            find "$wheel_directory" -maxdepth 1 -type f -name 'torch-*.whl' -print
+          )
+          test "${#torch_wheels[@]}" -eq 1
+          actual_sha256="$(sha256sum "${torch_wheels[0]}" | cut -d ' ' -f 1)"
+          test "$actual_sha256" = \
+            "d20fa53ee744502fa4c69818a720b05ca0d37abd055d4f6e66cae155114bc691"
+          python -m pip download \
+            --require-hashes \
+            --only-binary=:all: \
+            --index-url https://pypi.org/simple \
+            --dest "$wheel_directory" \
+            --requirement "$dependency_lock"
+          python -m pip download \
+            --require-hashes \
+            --only-binary=:all: \
+            --no-index \
+            --find-links "$wheel_directory" \
+            --dest "$wheel_directory" \
+            --requirement "$runtime_lock"
+          (
+            cd "$wheel_directory"
+            test "$(find . -maxdepth 1 -type f -name '*.whl' | wc -l)" -eq 11
+            sha256sum -- *.whl | sort -k2 > SHA256SUMS
+            sha256sum --strict --check SHA256SUMS
+          )
+          python -m pip install \
+            --no-index \
+            --find-links "$wheel_directory" \
+            --require-hashes \
+            --requirement "$runtime_lock"
+          chmod 0700 "$distribution_directory"
+          find "$distribution_directory" -mindepth 1 -maxdepth 1 -type f -exec chmod 0600 {} +
+          test "$(find "$distribution_directory" -mindepth 1 -maxdepth 1 -type f | wc -l)" -eq 3
+          test -f "$distribution_directory/shardlift-0.1.0.dev0-py3-none-any.whl"
+          test -f "$distribution_directory/shardlift-0.1.0.dev0.tar.gz"
+          test -f "$distribution_directory/SHA256SUMS"
+          (
+            cd "$distribution_directory"
+            sha256sum --strict --check SHA256SUMS
+          )
+          python -m pip install \
+            --no-index \
+            --no-deps \
+            --no-compile \
+            "$distribution_directory/shardlift-0.1.0.dev0-py3-none-any.whl"
+          chmod 0700 "$evidence_root/runtime/bin/shardlift"
+          python -m pip check
+          site_directory="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')"
+          case "$site_directory" in
+            "$evidence_root/runtime"/*) ;;
+            *) exit 1 ;;
+          esac
+          test -x "$evidence_root/runtime/bin/shardlift"
+          python -I -B -c \
+            'import os, pathlib, shardlift, sysconfig; p = pathlib.Path(shardlift.__file__).resolve(strict=True); s = pathlib.Path(sysconfig.get_path("purelib")).resolve(strict=True); r = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve(strict=True); assert p.is_relative_to(s); assert not p.is_relative_to(r)'
+          test "$(/usr/bin/env -u PYTHONHOME -u PYTHONPATH \
+            "$evidence_root/runtime/bin/shardlift" --version)" = \
+            "shardlift 0.1.0.dev0"
+          test "$(python -c 'import torch; print(torch.__version__)')" = "2.13.0+cpu"
+          python -m pip freeze --all > "$evidence_root/provenance/python-packages.txt"
+      - name: Run both process-crash evidence trajectories
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence_root="$(<"$RUNNER_TEMP/shardlift-evidence-root")"
+          file_fsync_run="$evidence_root/runs/commit-after-file-fsync"
+          rename_run="$evidence_root/runs/commit-after-rename"
+          test ! -e "$file_fsync_run"
+          test ! -e "$rename_run"
+          test "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" = ""
+          /usr/bin/env -u PYTHONHOME -u PYTHONPATH \
+            "$evidence_root/runtime/bin/shardlift" killer-demo \
+            --run-directory "$file_fsync_run" \
+            --cache-directory "$evidence_root/cache" \
+            --barrier commit-after-file-fsync \
+            --repository "$GITHUB_WORKSPACE" \
+            --expected-revision "$GITHUB_SHA" \
+            > "$evidence_root/provenance/commit-after-file-fsync-cli.json"
+          test "$(findmnt --first-only --noheadings --output FSTYPE --target "$file_fsync_run")" = "ext4"
+          test "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" = ""
+          /usr/bin/env -u PYTHONHOME -u PYTHONPATH \
+            "$evidence_root/runtime/bin/shardlift" killer-demo \
+            --run-directory "$rename_run" \
+            --cache-directory "$evidence_root/cache" \
+            --barrier commit-after-rename \
+            --repository "$GITHUB_WORKSPACE" \
+            --expected-revision "$GITHUB_SHA" \
+            > "$evidence_root/provenance/commit-after-rename-cli.json"
+          test "$(findmnt --first-only --noheadings --output FSTYPE --target "$rename_run")" = "ext4"
+      - name: Verify and inventory the retained evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence_root="$(<"$RUNNER_TEMP/shardlift-evidence-root")"
+          /usr/bin/env -u PYTHONHOME -u PYTHONPATH \
+            "$evidence_root/runtime/bin/python" scripts/verify_canonical_evidence.py \
+            --repository "$GITHUB_WORKSPACE" \
+            --evidence-root "$evidence_root" \
+            --file-fsync-run "$evidence_root/runs/commit-after-file-fsync" \
+            --rename-run "$evidence_root/runs/commit-after-rename" \
+            --runtime-wheel-directory "$evidence_root/provenance/runtime-wheels" \
+            --shardlift-distribution-directory "$evidence_root/provenance/shardlift-distributions" \
+            --expected-revision "$GITHUB_SHA" \
+            > "$evidence_root/provenance/verification.json"
+          test -s "$evidence_root/provenance/verification.json"
+          test "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" = ""
+      - name: Pack mode-preserving evidence archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          evidence_root="$(<"$RUNNER_TEMP/shardlift-evidence-root")"
+          mkdir -m 700 "$evidence_root/uploads"
+          for barrier in commit-after-file-fsync commit-after-rename; do
+            upload_directory="$evidence_root/uploads/$barrier"
+            mkdir -m 700 "$upload_directory"
+            tar \
+              --create \
+              --file "$upload_directory/shardlift-evidence.tar" \
+              --format pax \
+              --pax-option delete=atime,delete=ctime \
+              --sort name \
+              --directory "$evidence_root/runs" \
+              "$barrier"
+            tar \
+              --compare \
+              --file "$upload_directory/shardlift-evidence.tar" \
+              --directory "$evidence_root/runs"
+            (
+              cd "$upload_directory"
+              sha256sum shardlift-evidence.tar > SHA256SUMS
+              sha256sum --strict --check SHA256SUMS
+            )
+          done
+      - name: Upload file-fsync evidence bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shardlift-file-fsync-evidence-${{ github.sha }}
+          path: ${{ github.workspace }}/../shardlift-canonical-evidence/uploads/commit-after-file-fsync/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14
+      - name: Upload rename evidence bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shardlift-rename-evidence-${{ github.sha }}
+          path: ${{ github.workspace }}/../shardlift-canonical-evidence/uploads/commit-after-rename/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14
+      - name: Upload canonical runtime provenance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: shardlift-canonical-provenance-${{ github.sha }}
+          path: ${{ github.workspace }}/../shardlift-canonical-evidence/provenance/
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14

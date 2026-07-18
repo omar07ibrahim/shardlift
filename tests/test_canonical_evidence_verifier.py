@@ -17,6 +17,7 @@ from typing import Any, cast
 
 import pytest
 
+from shardlift.checkpoint_faults import CheckpointBarrier
 from shardlift.demo_audit_builder import invocation_argv_sha256
 
 _REPOSITORY = Path(__file__).resolve().parents[1]
@@ -206,6 +207,28 @@ def test_expected_invocation_digest_reconstructs_the_exact_wheel_cli_vector(
             revision,
         )
     )
+
+
+@pytest.mark.parametrize(
+    ("cli_value", "expected"),
+    (
+        ("commit-after-file-fsync", CheckpointBarrier.COMMIT_AFTER_FILE_FSYNC),
+        ("commit-after-rename", CheckpointBarrier.COMMIT_AFTER_RENAME),
+    ),
+)
+def test_cli_crash_barrier_maps_to_the_audit_checkpoint_event(
+    cli_value: str, expected: CheckpointBarrier
+) -> None:
+    assert cli_value != expected.value
+    assert _callable("_checkpoint_barrier_for_cli")(cli_value) is expected
+
+
+def test_unknown_cli_crash_barrier_is_rejected() -> None:
+    with pytest.raises(
+        cast(type[Exception], _VERIFIER["CanonicalEvidenceError"]),
+        match="unsupported demo crash barrier",
+    ):
+        _callable("_checkpoint_barrier_for_cli")("COMMIT_AFTER_RENAME")
 
 
 def test_distribution_verifier_binds_hashes_version_and_site_packages_origin(

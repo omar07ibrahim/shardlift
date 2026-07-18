@@ -3,9 +3,12 @@ from __future__ import annotations
 import hashlib
 import struct
 from dataclasses import replace
+from types import SimpleNamespace
+from typing import Any, NoReturn, cast
 
 import pytest
 
+import shardlift.coordinator_candidate as candidate_module
 from shardlift.adamw import AdamWHyperparameters
 from shardlift.canonical import JSONValue, decode_canonical_json, encode_canonical_json
 from shardlift.coordinator_candidate import (
@@ -399,3 +402,251 @@ def test_context_rejects_mutated_ledger_semantics_and_registry_digest() -> None:
     object.__delattr__(missing_snapshot, "_ledger_identity")
     with pytest.raises(CoordinatorCandidateError, match="ledger snapshot is missing"):
         encode_prepared_candidate(missing_snapshot_candidate, missing_snapshot)
+
+
+@pytest.mark.parametrize(
+    ("value", "helper", "message"),
+    [
+        (True, "integer", "plain integer"),
+        (-1, "integer", "plain integer"),
+        (object(), "digest", "lowercase hexadecimal"),
+        ("a" * 63, "digest", "lowercase hexadecimal"),
+        ("A" * 64, "digest", "lowercase hexadecimal"),
+        (object(), "cursor", "exact cursor object"),
+        ({"epoch": 0}, "cursor", "schema is not closed"),
+    ],
+)
+def test_scalar_and_cursor_helpers_reject_nonexact_closed_values(
+    value: object,
+    helper: str,
+    message: str,
+) -> None:
+    with pytest.raises(CoordinatorCandidateError, match=message):
+        if helper == "integer":
+            candidate_module._plain_integer(value, name="field", minimum=0, maximum=10)
+        elif helper == "digest":
+            candidate_module._digest(value, name="field")
+        else:
+            candidate_module._cursor(value, name="field")
+
+
+def test_ledger_snapshot_requires_exact_immutable_and_usable_semantics() -> None:
+    with pytest.raises(CoordinatorCandidateError, match="exact DataLedger"):
+        candidate_module._ledger_snapshot(cast(DataLedger, object()))
+
+    mutable_ids = DataLedger(
+        tuple(range(96)),
+        run_seed=17,
+        dataset_sha256=DATASET_SHA256,
+        config_sha256=CONFIG_SHA256,
+    )
+    object.__setattr__(mutable_ids, "_sample_ids", list(range(96)))
+    with pytest.raises(CoordinatorCandidateError, match="immutable integer tuple"):
+        candidate_module._ledger_snapshot(mutable_ids)
+
+    unusable = DataLedger(
+        tuple(range(96)),
+        run_seed=17,
+        dataset_sha256=DATASET_SHA256,
+        config_sha256=CONFIG_SHA256,
+    )
+    object.__setattr__(unusable, "_sample_ids", (0,) * 96)
+    with pytest.raises(CoordinatorCandidateError, match="identity is not usable") as caught:
+        candidate_module._ledger_snapshot(unusable)
+    assert isinstance(caught.value.__cause__, (TypeError, ValueError))
+
+
+def test_expectations_exact_type_and_session_snapshot_fail_closed() -> None:
+    expectations, _candidate = _fixture()
+
+    class DerivedExpectations(PreparedCandidateExpectations):
+        pass
+
+    with pytest.raises(CoordinatorCandidateError, match="exact v1 type"):
+        DerivedExpectations(
+            coordinator_pid=expectations.coordinator_pid,
+            run_id=expectations.run_id,
+            session_id=expectations.session_id,
+            membership_epoch=expectations.membership_epoch,
+            world_size=expectations.world_size,
+            config_sha256=expectations.config_sha256,
+            dataset_sha256=expectations.dataset_sha256,
+            prior_global_step=expectations.prior_global_step,
+            prior_cursor=expectations.prior_cursor,
+            prior_logical_root=expectations.prior_logical_root,
+            ledger=expectations.ledger,
+            registry=expectations.registry,
+            hyperparameters=expectations.hyperparameters,
+        )
+
+    with pytest.raises(CoordinatorCandidateError, match="session fence is invalid") as caught:
+        replace(expectations, world_size=0)
+    assert isinstance(caught.value.__cause__, (TypeError, ValueError))
+
+    different_ledger = DataLedger(
+        tuple(range(96, 192)),
+        run_seed=expectations.ledger.run_seed,
+        dataset_sha256=expectations.dataset_sha256,
+        config_sha256=expectations.config_sha256,
+    )
+    object.__setattr__(expectations, "ledger", different_ledger)
+    with pytest.raises(CoordinatorCandidateError, match="identity changed after"):
+        expectations.__post_init__()
+
+
+def test_expectations_reject_exact_type_layout_optimizer_and_binding_mutations() -> None:
+    expectations, _candidate = _fixture()
+    object.__setattr__(expectations, "registry", object())
+    with pytest.raises(CoordinatorCandidateError, match="exact StateRootRegistry"):
+        expectations.__post_init__()
+
+    expectations, _candidate = _fixture()
+    broken_registry = StateRootRegistry(model_spec=ModelSpec())
+    object.__delattr__(broken_registry, "chunks")
+    object.__setattr__(expectations, "registry", broken_registry)
+    with pytest.raises(CoordinatorCandidateError, match="valid frozen") as caught:
+        expectations.__post_init__()
+    assert isinstance(caught.value.__cause__, (AttributeError, TypeError, ValueError))
+
+    expectations, _candidate = _fixture()
+    object.__setattr__(expectations, "hyperparameters", object())
+    with pytest.raises(CoordinatorCandidateError, match="exact AdamWHyperparameters"):
+        expectations.__post_init__()
+
+    expectations, _candidate = _fixture()
+    with pytest.raises(CoordinatorCandidateError, match="do not bind the data ledger"):
+        replace(expectations, config_sha256="f" * 64)
+
+    expectations, _candidate = _fixture()
+    object.__setattr__(expectations, "prior_cursor", object())
+    with pytest.raises(CoordinatorCandidateError, match="exact LedgerCursor"):
+        expectations.__post_init__()
+
+    expectations, _candidate = _fixture()
+    invalid_cursor = type(expectations.prior_cursor)(epoch=0, batch=1)
+    object.__setattr__(expectations, "prior_cursor", invalid_cursor)
+    with pytest.raises(CoordinatorCandidateError, match="invalid for the ledger") as caught:
+        expectations.__post_init__()
+    assert isinstance(caught.value.__cause__, (TypeError, ValueError))
+
+
+def test_public_entrypoints_reject_nonexact_context_and_candidate_types() -> None:
+    expectations, candidate = _fixture()
+    with pytest.raises(CoordinatorCandidateError, match="exact PreparedCandidateExpectations"):
+        encode_prepared_candidate(candidate, cast(Any, object()))
+    with pytest.raises(CoordinatorCandidateError, match="exact PreparedStepCandidate"):
+        candidate_module._candidate_body(cast(Any, object()), expectations)
+
+
+def test_candidate_body_rejects_nonexact_cursor_state_and_root_claim_types() -> None:
+    expectations, candidate = _fixture()
+    with pytest.raises(CoordinatorCandidateError, match="next cursor"):
+        encode_prepared_candidate(
+            replace(candidate, next_cursor=cast(Any, object())),
+            expectations,
+        )
+    with pytest.raises(CoordinatorCandidateError, match="states do not cover"):
+        encode_prepared_candidate(
+            replace(candidate, states=cast(Any, list(candidate.states))),
+            expectations,
+        )
+    with pytest.raises(CoordinatorCandidateError, match="exact TensorAdamWChunkState"):
+        encode_prepared_candidate(
+            replace(candidate, states=(cast(Any, object()), *candidate.states[1:])),
+            expectations,
+        )
+    with pytest.raises(CoordinatorCandidateError, match="roots do not match"):
+        encode_prepared_candidate(
+            replace(candidate, model_root=cast(Any, object())),
+            expectations,
+        )
+
+
+def test_candidate_root_and_header_failures_are_normalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expectations, candidate = _fixture()
+    root_failure = ValueError("private root detail")
+
+    def fail_model_root(*args: object, **kwargs: object) -> str:
+        del args, kwargs
+        raise root_failure
+
+    real_model_root = model_state_root_from_chunks
+    monkeypatch.setattr(candidate_module, "model_state_root_from_chunks", fail_model_root)
+    with pytest.raises(CoordinatorCandidateError, match="roots cannot be recomputed") as caught:
+        encode_prepared_candidate(candidate, expectations)
+    assert caught.value.__cause__ is root_failure
+
+    monkeypatch.setattr(candidate_module, "model_state_root_from_chunks", real_model_root)
+    monkeypatch.setattr(
+        candidate_module,
+        "PREPARED_CANDIDATE_STATE_BYTES",
+        PREPARED_CANDIDATE_STATE_BYTES + 1,
+    )
+    with pytest.raises(CoordinatorCandidateError, match="raw state length differs"):
+        encode_prepared_candidate(candidate, expectations)
+
+    monkeypatch.setattr(
+        candidate_module,
+        "PREPARED_CANDIDATE_STATE_BYTES",
+        PREPARED_CANDIDATE_STATE_BYTES,
+    )
+    header_failure = ValueError("private header detail")
+
+    def fail_header(*args: object, **kwargs: object) -> bytes:
+        del args, kwargs
+        raise header_failure
+
+    monkeypatch.setattr(candidate_module, "encode_canonical_json", fail_header)
+    with pytest.raises(CoordinatorCandidateError, match="header cannot be encoded") as caught:
+        encode_prepared_candidate(candidate, expectations)
+    assert caught.value.__cause__ is header_failure
+
+
+def test_decoder_normalizes_prefix_and_rejects_nonobject_or_unconsumed_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expectations, candidate = _fixture()
+    encoded = encode_prepared_candidate(candidate, expectations)
+    _document, body = _wire_parts(encoded)
+    list_header = encode_canonical_json([])
+    nonobject = (
+        _PREFIX.pack(
+            b"SLCAND01",
+            1,
+            0,
+            len(list_header),
+            len(body),
+        )
+        + list_header
+        + body
+    )
+    with pytest.raises(CoordinatorCandidateError, match="header must be an object"):
+        decode_prepared_candidate(nonobject, expectations)
+
+    real_prefix = candidate_module._PREFIX
+
+    class BrokenPrefix:
+        size = PREPARED_CANDIDATE_PREFIX_BYTES
+
+        @staticmethod
+        def unpack_from(value: bytes) -> NoReturn:
+            del value
+            raise struct.error("injected prefix failure")
+
+    monkeypatch.setattr(candidate_module, "_PREFIX", BrokenPrefix)
+    with pytest.raises(CoordinatorCandidateError, match="prefix is truncated") as caught:
+        decode_prepared_candidate(encoded, expectations)
+    assert isinstance(caught.value.__cause__, struct.error)
+
+    monkeypatch.setattr(candidate_module, "_PREFIX", real_prefix)
+    incomplete_registry = SimpleNamespace(chunks=expectations.registry.chunks[:-1])
+    incomplete_context = SimpleNamespace(registry=incomplete_registry)
+    monkeypatch.setattr(
+        candidate_module,
+        "_validate_context",
+        lambda value: incomplete_context,
+    )
+    with pytest.raises(CoordinatorCandidateError, match="body was not consumed exactly"):
+        decode_prepared_candidate(encoded, expectations)

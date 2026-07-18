@@ -76,7 +76,7 @@ def _ready(**changes: object) -> ReadyLifecyclePayload:
         "session_id": SESSION_ID,
         "membership_epoch": 7,
         "world_size": WORLD_SIZE,
-        "socket_path": "/home/ubuntu/gitcode/shardlift/.t/coordinator.sock",
+        "socket_path": "/run/shardlift/coordinator.sock",
         "socket_device": 31,
         "socket_inode": 41,
         "model_schema_sha256": MODEL_SHA256,
@@ -338,11 +338,11 @@ def test_round_trip_is_canonical_deterministic_detached_and_bounded() -> None:
     )
     assert channel_evidence_sha256(encoded) == hashlib.sha256(encoded).hexdigest()
     assert expectations.accepted_evidence_sha256 == (
-        "ef0586d165b16fb30d0b8f47118f002c1bcdf91159bcee10816df3eeaf3b0569"
+        "ea8803d876bec4b435185f9e3a82ef6287b1e9f213ff696f948e73ea5a64325c"
     )
     assert len(encoded) == 2_338
     assert channel_evidence_sha256(encoded) == (
-        "8c8b8690c484d262730f371d14001229585364b1a167ca221a08de221e5f280b"
+        "da99cf9b8a793461cdfafe126e27cc5427e9b09edb6401e49eaee92216f0cc08"
     )
     assert 0 < len(encoded) <= MAX_CHANNEL_EVIDENCE_BYTES < MAX_ARG_BYTES
     assert _document(encoded)["schema"] == CHANNEL_EVIDENCE_SCHEMA
@@ -369,7 +369,7 @@ def test_v2_keeps_the_v1_accepted_worker_document_and_digest_unchanged() -> None
 
     assert ACCEPTED_WORKER_EVIDENCE_SCHEMA == ("shardlift.coordinator.accepted-worker-evidence.v1")
     assert expected_accepted_worker_evidence_sha256(context) == (
-        "ef0586d165b16fb30d0b8f47118f002c1bcdf91159bcee10816df3eeaf3b0569"
+        "ea8803d876bec4b435185f9e3a82ef6287b1e9f213ff696f948e73ea5a64325c"
     )
     assert accepted_worker_evidence_sha256(snapshot, context) == (
         expectations.accepted_evidence_sha256
@@ -464,7 +464,7 @@ def test_accepted_anchor_ignores_only_evolving_telemetry_and_cleanup() -> None:
         {"session_id": "1" * 32},
         {"membership_epoch": 8},
         {"world_size": 2},
-        {"socket_path": "/home/ubuntu/gitcode/shardlift/.t/other.sock"},
+        {"socket_path": "/run/shardlift/other.sock"},
         {"socket_device": 32},
         {"socket_inode": 42},
         {"model_schema_sha256": "2" * 64},

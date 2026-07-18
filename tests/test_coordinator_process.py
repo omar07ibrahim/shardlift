@@ -90,7 +90,7 @@ EVIDENCE_SHA256 = "2" * 64
 
 def _recovery(**changes: object) -> CoordinatorRecoverySource:
     values: dict[str, object] = {
-        "checkpoint_root": Path("/home/ubuntu/gitcode/shardlift/checkpoints"),
+        "checkpoint_root": Path("/var/lib/shardlift/checkpoints"),
         "minimum_generation": 2,
         "required_ancestor_commit_sha256": "3" * 64,
         "expected_generation": 3,
@@ -105,8 +105,8 @@ def _recovery(**changes: object) -> CoordinatorRecoverySource:
 
 def _config(**changes: object) -> CoordinatorProcessConfig:
     values: dict[str, object] = {
-        "runtime_directory": Path("/home/ubuntu/gitcode/sl-runtime"),
-        "cache_directory": Path("/home/ubuntu/gitcode/shardlift/data/fashion-mnist"),
+        "runtime_directory": Path("/run/shardlift"),
+        "cache_directory": Path("/var/cache/shardlift/fashion-mnist"),
         "supervisor_pid": os.getppid(),
         "supervisor_uid": os.geteuid(),
         "supervisor_gid": os.getegid(),

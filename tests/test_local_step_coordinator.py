@@ -46,7 +46,7 @@ RUN_ID = "a" * 64
 SESSION_ID = "b" * 32
 WORLD_SIZE = 3
 TIMEOUT = 2.0
-RUNTIME_DIRECTORY = Path("/home/ubuntu/gitcode/shardlift/.shardlift/lsc-tests")
+RUNTIME_DIRECTORY = Path("/run/shardlift/lsc-tests")
 
 
 @pytest.fixture(scope="module")

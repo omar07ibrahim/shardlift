@@ -5848,7 +5848,7 @@ def _real_config(
     )
     socket_path = runtime / f"{session_id}.sock"
     if len(os.fsencode(socket_path)) > MAX_UNIX_PATH_BYTES:
-        pytest.skip("real supervisor topology requires --basetemp below /home/ubuntu/gitcode/.t")
+        pytest.skip("real supervisor topology requires a shorter pytest --basetemp path")
     return config, workload
 
 

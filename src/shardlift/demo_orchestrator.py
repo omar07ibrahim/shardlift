@@ -118,6 +118,7 @@ from shardlift.killer_demo import (
     DemoCrashBarrier,
     KillerDemoConfig,
     ProductionWorkerCommand,
+    SourceCheckout,
 )
 from shardlift.ledger import LOGICAL_SLOT_COUNT, BatchPlan, DataLedger, LedgerCursor
 from shardlift.local_cluster import LocalClusterResult, WorkerEvidence
@@ -178,30 +179,38 @@ def _validate_invocation_semantics(
     argv: tuple[str, ...],
 ) -> None:
     invocation_argv_sha256(argv)
-    if len(argv) not in (8, 10) or argv[:2] != ("shardlift", "killer-demo"):
+    if len(argv) not in (8, 10, 12, 14) or argv[:2] != ("shardlift", "killer-demo"):
         raise DemoOrchestratorError("invocation_argv does not name one exact killer-demo")
-    allowed = {
+    required = {
         "--run-directory",
         "--cache-directory",
         "--barrier",
-        "--timeout-seconds",
     }
+    source_options = {"--repository", "--expected-revision"}
+    allowed = {*required, "--timeout-seconds", *source_options}
     values: dict[str, str] = {}
     for index in range(2, len(argv), 2):
         flag, value = argv[index : index + 2]
         if flag not in allowed or flag in values:
             raise DemoOrchestratorError("invocation_argv contains an unknown or duplicate option")
         values[flag] = value
-    if set(values) not in (
-        {"--run-directory", "--cache-directory", "--barrier"},
-        allowed,
-    ):
+    expected_options = set(required)
+    if config.source_checkout is not None:
+        expected_options.update(source_options)
+    if set(values) not in (expected_options, {*expected_options, "--timeout-seconds"}):
         raise DemoOrchestratorError("invocation_argv omits a required killer-demo option")
     expected = {
         "--run-directory": os.fspath(config.run_directory),
         "--cache-directory": os.fspath(config.cache_directory),
         "--barrier": config.barrier.value,
     }
+    if config.source_checkout is not None:
+        expected.update(
+            {
+                "--repository": os.fspath(config.source_checkout.repository),
+                "--expected-revision": config.source_checkout.expected_revision,
+            }
+        )
     if any(values[name] != value for name, value in expected.items()):
         raise DemoOrchestratorError("invocation_argv disagrees with the validated demo config")
     timeout_text = values.get("--timeout-seconds")
@@ -516,13 +525,42 @@ def _create_run_layout(config: KillerDemoConfig) -> _RunLayout:
     return layout
 
 
+def _git_environment() -> dict[str, str]:
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    environment.update(
+        {
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_NO_REPLACE_OBJECTS": "1",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_TERMINAL_PROMPT": "0",
+            "LC_ALL": "C",
+        }
+    )
+    return environment
+
+
+def _git_command(repository: Path, arguments: tuple[str, ...]) -> tuple[str, ...]:
+    return (
+        "git",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        f"core.hooksPath={os.devnull}",
+        "-C",
+        os.fspath(repository),
+        *arguments,
+    )
+
+
 def _run_git(repository: Path, arguments: tuple[str, ...]) -> bytes:
-    command = ("git", "-C", os.fspath(repository), *arguments)
+    command = _git_command(repository, arguments)
     try:
         completed = subprocess.run(
             command,
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            env=_git_environment(),
             timeout=_GIT_TIMEOUT_SECONDS,
             check=False,
         )
@@ -531,7 +569,7 @@ def _run_git(repository: Path, arguments: tuple[str, ...]) -> bytes:
     if (
         completed.returncode != 0
         or len(completed.stdout) > _GIT_OUTPUT_MAX_BYTES
-        or len(completed.stderr) > _GIT_OUTPUT_MAX_BYTES
+        or completed.stderr
     ):
         raise DemoOrchestratorError("Git environment inspection failed or exceeded its budget")
     return completed.stdout
@@ -557,31 +595,28 @@ def _require_ignored_if_inside_repository(
         physical_path.relative_to(physical_repository)
     except ValueError:
         return
-    command = (
-        "git",
-        "-C",
-        os.fspath(physical_repository),
-        "check-ignore",
-        "--quiet",
-        "--no-index",
-        "--",
-        os.fspath(physical_path),
+    command = _git_command(
+        physical_repository,
+        (
+            "check-ignore",
+            "--quiet",
+            "--no-index",
+            "--",
+            os.fspath(physical_path),
+        ),
     )
     try:
         completed = subprocess.run(
             command,
             stdin=subprocess.DEVNULL,
             capture_output=True,
+            env=_git_environment(),
             timeout=_GIT_TIMEOUT_SECONDS,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise DemoOrchestratorError("cannot inspect Git ignore provenance") from error
-    if (
-        completed.returncode not in (0, 1)
-        or completed.stdout
-        or len(completed.stderr) > _GIT_OUTPUT_MAX_BYTES
-    ):
+    if completed.returncode not in (0, 1) or completed.stdout or completed.stderr:
         raise DemoOrchestratorError("Git ignore inspection failed or exceeded its budget")
     if completed.returncode == 1:
         raise DemoRunDirectoryError(
@@ -589,16 +624,57 @@ def _require_ignored_if_inside_repository(
         )
 
 
-def _repository_root() -> Path:
-    source_root = Path(__file__).resolve().parents[2]
+def _repository_root(source_checkout: SourceCheckout | None = None) -> Path:
+    if source_checkout is None:
+        package_source = Path(__file__).resolve(strict=True)
+        source_root = package_source.parents[2]
+        if package_source != source_root / "src/shardlift/demo_orchestrator.py":
+            raise DemoOrchestratorError(
+                "implicit source checkout discovery is available only from the repository src layout"
+            )
+        expected_revision = None
+    else:
+        if type(source_checkout) is not SourceCheckout:
+            raise DemoOrchestratorError("source_checkout must use the exact SourceCheckout type")
+        try:
+            source_checkout.__post_init__()
+        except (TypeError, ValueError) as error:
+            raise DemoOrchestratorError("source_checkout is no longer valid") from error
+        source_root = source_checkout.repository
+        expected_revision = source_checkout.expected_revision
     encoded = _run_git(source_root, ("rev-parse", "--show-toplevel"))
     try:
-        text = encoded.decode("utf-8", errors="strict").strip()
+        text = encoded.decode("utf-8", errors="strict")
     except UnicodeDecodeError as error:
         raise DemoOrchestratorError("Git root is not valid UTF-8") from error
-    if not text or "\n" in text or Path(text).resolve(strict=True) != source_root:
+    source_text = os.fspath(source_root)
+    if (
+        not source_text
+        or "\n" in source_text
+        or text != f"{source_text}\n"
+        or Path(source_text).resolve(strict=True) != source_root
+    ):
         raise DemoOrchestratorError("package source is not rooted in the inspected Git checkout")
+    if expected_revision is not None:
+        encoded_revision = _run_git(source_root, ("rev-parse", "--verify", "HEAD^{commit}"))
+        revision = _decode_git_revision(encoded_revision)
+        if revision != expected_revision:
+            raise DemoOrchestratorError("source checkout revision differs from expected_revision")
     return source_root
+
+
+def _decode_git_revision(encoded: bytes) -> str:
+    try:
+        text = encoded.decode("ascii", errors="strict")
+    except UnicodeDecodeError as error:
+        raise DemoOrchestratorError("Git revision is not ASCII") from error
+    if (
+        len(text) != 41
+        or not text.endswith("\n")
+        or any(character not in "0123456789abcdef" for character in text[:-1])
+    ):
+        raise DemoOrchestratorError("Git revision is not one canonical full object ID")
+    return text[:-1]
 
 
 def _environment_snapshot(repository: Path) -> DemoEnvironmentSnapshot:
@@ -612,10 +688,7 @@ def _environment_snapshot(repository: Path) -> DemoEnvironmentSnapshot:
             "--ignore-submodules=none",
         ),
     )
-    try:
-        revision = revision_bytes.decode("ascii", errors="strict").strip()
-    except UnicodeDecodeError as error:
-        raise DemoOrchestratorError("Git revision is not ASCII") from error
+    revision = _decode_git_revision(revision_bytes)
     return DemoEnvironmentSnapshot(
         git_revision=revision,
         git_dirty=bool(status),
@@ -1444,7 +1517,7 @@ def run_killer_demo(
     if len(set(sessions.values())) != len(sessions):
         raise DemoOrchestratorError("derived worker session identities are not unique")
     configure_deterministic_torch(config.model_seed)
-    repository = _repository_root()
+    repository = _repository_root(config.source_checkout)
     _require_ignored_if_inside_repository(
         repository,
         config.run_directory,
@@ -1458,6 +1531,13 @@ def run_killer_demo(
         label="cache_directory",
     )
     environment_start = _environment_snapshot(repository)
+    if (
+        config.source_checkout is not None
+        and environment_start.git_revision != config.source_checkout.expected_revision
+    ):
+        raise DemoOrchestratorError(
+            "source checkout revision changed before the environment snapshot"
+        )
     if environment_start.git_dirty:
         raise DemoOrchestratorError("source checkout must be clean before the killer demo")
     layout = _create_run_layout(config)

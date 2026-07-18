@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import os
+import stat
 import sys
 from dataclasses import dataclass
 from enum import StrEnum
@@ -34,6 +35,7 @@ DEMO_RUNTIME_DIRECTORY: Final = "runtime"
 MAX_DEMO_PATH_BYTES: Final = 4_096
 MAX_SESSION_CONFIG_BYTES: Final = 4_096
 _MAX_CONTROL_FILE_DESCRIPTOR: Final = (1 << 31) - 1
+_LOWER_HEX: Final = frozenset("0123456789abcdef")
 DEMO_SCAN_LIMITS: Final = CheckpointScanLimits(
     max_commit_entries=8,
     max_manifest_entries=8,
@@ -97,6 +99,28 @@ def _integer(value: object, *, name: str, minimum: int, maximum: int) -> int:
     return value
 
 
+def _existing_directory(value: object, *, name: str) -> Path:
+    path = _absolute_path(value, name=name)
+    try:
+        metadata = path.stat(follow_symlinks=False)
+        resolved = path.resolve(strict=True)
+    except OSError as error:
+        raise KillerDemoValidationError(f"{name} must be an existing directory") from error
+    if not stat.S_ISDIR(metadata.st_mode) or resolved != path:
+        raise KillerDemoValidationError(
+            f"{name} must be an existing physical directory without symlink aliases"
+        )
+    return path
+
+
+def _revision(value: object, *, name: str) -> str:
+    if type(value) is not str or len(value) != 40 or not set(value) <= _LOWER_HEX:
+        raise KillerDemoValidationError(
+            f"{name} must be exactly 40 lowercase hexadecimal characters"
+        )
+    return value
+
+
 def _timeout(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise KillerDemoValidationError("timeout_seconds must be a finite positive number")
@@ -106,6 +130,24 @@ def _timeout(value: object) -> float:
             f"timeout_seconds must be in (0, {MAX_TERMINATE_GRACE_SECONDS}]"
         )
     return converted
+
+
+@dataclass(frozen=True, slots=True)
+class SourceCheckout:
+    """One physical Git checkout and the exact commit the demo must observe."""
+
+    repository: Path
+    expected_revision: str
+
+    def __post_init__(self) -> None:
+        if type(self) is not SourceCheckout:
+            raise KillerDemoValidationError(
+                "source_checkout must use the exact SourceCheckout type"
+            )
+        repository = _existing_directory(self.repository, name="repository")
+        expected_revision = _revision(self.expected_revision, name="expected_revision")
+        object.__setattr__(self, "repository", repository)
+        object.__setattr__(self, "expected_revision", expected_revision)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +161,7 @@ class KillerDemoConfig:
     run_seed: int = DEMO_RUN_SEED
     model_seed: int = DEMO_MODEL_SEED
     timeout_seconds: float = MAX_TERMINATE_GRACE_SECONDS
+    source_checkout: SourceCheckout | None = None
 
     def __post_init__(self) -> None:
         run_directory = _absolute_path(self.run_directory, name="run_directory")
@@ -150,12 +193,20 @@ class KillerDemoConfig:
             maximum=DEMO_MAX_SEED,
         )
         timeout_seconds = _timeout(self.timeout_seconds)
+        source_checkout = self.source_checkout
+        if source_checkout is not None:
+            if type(source_checkout) is not SourceCheckout:
+                raise KillerDemoValidationError(
+                    "source_checkout must use the exact SourceCheckout type"
+                )
+            source_checkout.__post_init__()
         object.__setattr__(self, "run_directory", run_directory)
         object.__setattr__(self, "cache_directory", cache_directory)
         object.__setattr__(self, "subset_count", subset_count)
         object.__setattr__(self, "run_seed", run_seed)
         object.__setattr__(self, "model_seed", model_seed)
         object.__setattr__(self, "timeout_seconds", timeout_seconds)
+        object.__setattr__(self, "source_checkout", source_checkout)
 
     @property
     def checkpoint_directory(self) -> Path:
@@ -263,4 +314,5 @@ __all__ = [
     "KillerDemoConfig",
     "KillerDemoValidationError",
     "ProductionWorkerCommand",
+    "SourceCheckout",
 ]

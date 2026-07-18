@@ -18,6 +18,7 @@ _DEMO_BARRIERS: Final = (
 _DEFAULT_TIMEOUT_SECONDS: Final = 60.0
 _MAX_ERROR_BYTES: Final = 512
 _MAX_PATH_BYTES: Final = 4_096
+_LOWER_HEX: Final = frozenset("0123456789abcdef")
 
 
 def _absolute_path_argument(value: str) -> str:
@@ -46,6 +47,14 @@ def _timeout_argument(value: str) -> float:
     if not math.isfinite(timeout) or timeout <= 0.0 or timeout > _DEFAULT_TIMEOUT_SECONDS:
         raise argparse.ArgumentTypeError("timeout must be finite and in (0, 60]")
     return timeout
+
+
+def _revision_argument(value: str) -> str:
+    if type(value) is not str or len(value) != 40 or not set(value) <= _LOWER_HEX:
+        raise argparse.ArgumentTypeError(
+            "revision must be exactly 40 lowercase hexadecimal characters"
+        )
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -82,6 +91,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=_DEFAULT_TIMEOUT_SECONDS,
         help="per-process and checkpoint-lock timeout (maximum: 60)",
     )
+    demo.add_argument(
+        "--repository",
+        type=_absolute_path_argument,
+        help="physical source checkout used for Git provenance (pair with --expected-revision)",
+    )
+    demo.add_argument(
+        "--expected-revision",
+        type=_revision_argument,
+        help="full lowercase Git commit expected at --repository",
+    )
     return parser
 
 
@@ -95,12 +114,14 @@ def _run_killer_demo(arguments: argparse.Namespace, argv: tuple[str, ...]) -> in
     # This import is deliberately after argparse.  Version and help remain
     # usable from the core wheel without importing the ML runtime.
     from shardlift.demo_orchestrator import run_killer_demo
-    from shardlift.killer_demo import DemoCrashBarrier, KillerDemoConfig
+    from shardlift.killer_demo import DemoCrashBarrier, KillerDemoConfig, SourceCheckout
 
     run_directory = getattr(arguments, "run_directory", None)
     cache_directory = getattr(arguments, "cache_directory", None)
     barrier_text = getattr(arguments, "barrier", None)
     timeout_seconds = getattr(arguments, "timeout_seconds", None)
+    repository = getattr(arguments, "repository", None)
+    expected_revision = getattr(arguments, "expected_revision", None)
     if (
         type(run_directory) is not str
         or type(cache_directory) is not str
@@ -108,11 +129,26 @@ def _run_killer_demo(arguments: argparse.Namespace, argv: tuple[str, ...]) -> in
         or type(timeout_seconds) is not float
     ):
         raise RuntimeError("parsed killer-demo arguments are incomplete")
+    if (repository is None) != (expected_revision is None):
+        raise RuntimeError("--repository and --expected-revision must be provided together")
+    if repository is not None and type(repository) is not str:
+        raise RuntimeError("parsed killer-demo repository is invalid")
+    if expected_revision is not None and type(expected_revision) is not str:
+        raise RuntimeError("parsed killer-demo revision is invalid")
+    source_checkout = (
+        None
+        if repository is None or expected_revision is None
+        else SourceCheckout(
+            repository=Path(repository),
+            expected_revision=expected_revision,
+        )
+    )
     config = KillerDemoConfig(
         run_directory=Path(run_directory),
         cache_directory=Path(cache_directory),
         barrier=DemoCrashBarrier(barrier_text),
         timeout_seconds=timeout_seconds,
+        source_checkout=source_checkout,
     )
     bundle = run_killer_demo(
         config,

@@ -48,6 +48,8 @@ def test_killer_demo_parser_exposes_only_the_two_frozen_barriers() -> None:
     assert arguments.command == "killer-demo"
     assert arguments.barrier == "commit-after-rename"
     assert arguments.timeout_seconds == 60.0
+    assert arguments.repository is None
+    assert arguments.expected_revision is None
 
 
 def test_argument_converters_fail_closed_and_return_exact_values(
@@ -57,7 +59,10 @@ def test_argument_converters_fail_closed_and_return_exact_values(
         cli._absolute_path_argument("")
     with pytest.raises(argparse.ArgumentTypeError, match="must be a number"):
         cli._timeout_argument("not-a-number")
+    with pytest.raises(argparse.ArgumentTypeError, match="40 lowercase"):
+        cli._revision_argument("A" * 40)
     assert cli._timeout_argument("0.5") == 0.5
+    assert cli._revision_argument("a" * 40) == "a" * 40
 
     def reject_encoding(_value: object) -> bytes:
         raise UnicodeEncodeError("utf-8", "x", 0, 1, "synthetic")
@@ -165,6 +170,76 @@ def test_killer_demo_internal_dispatch_emits_one_canonical_success_record(
         "run_directory": "/tmp/run",
         "status": "ok",
     }
+
+
+def test_killer_demo_dispatch_binds_an_explicit_source_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    observed: list[tuple[Path, str, tuple[str, ...]]] = []
+    bundle = SimpleNamespace(
+        audit=SimpleNamespace(
+            body_sha256="a" * 64,
+            body=SimpleNamespace(
+                checkpoints=SimpleNamespace(
+                    final=SimpleNamespace(commit_sha256="b" * 64, global_step=2)
+                )
+            ),
+        )
+    )
+
+    def run(config: Any, *, invocation_argv: tuple[str, ...]) -> Any:
+        assert config.source_checkout is not None
+        observed.append(
+            (
+                config.source_checkout.repository,
+                config.source_checkout.expected_revision,
+                invocation_argv,
+            )
+        )
+        return bundle
+
+    monkeypatch.setattr(demo_orchestrator, "run_killer_demo", run)
+    argv = (
+        "killer-demo",
+        "--run-directory",
+        os.fspath(tmp_path / "run"),
+        "--cache-directory",
+        os.fspath(tmp_path / "cache"),
+        "--barrier",
+        "commit-after-file-fsync",
+        "--repository",
+        os.fspath(repository),
+        "--expected-revision",
+        "c" * 40,
+    )
+
+    arguments = build_parser().parse_args(argv)
+    assert cli._run_killer_demo(arguments, argv) == 0
+    assert observed == [(repository, "c" * 40, ("shardlift", *argv))]
+
+
+@pytest.mark.parametrize("missing", ("repository", "expected_revision"))
+def test_killer_demo_dispatch_rejects_an_incomplete_source_pair(
+    tmp_path: Path,
+    missing: str,
+) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    values: dict[str, object] = {
+        "run_directory": os.fspath(tmp_path / "run"),
+        "cache_directory": os.fspath(tmp_path / "cache"),
+        "barrier": "commit-after-rename",
+        "timeout_seconds": 60.0,
+        "repository": os.fspath(repository),
+        "expected_revision": "d" * 40,
+    }
+    values[missing] = None
+
+    with pytest.raises(RuntimeError, match="must be provided together"):
+        cli._run_killer_demo(argparse.Namespace(**values), ())
 
 
 def test_killer_demo_internal_dispatch_rejects_incomplete_namespace() -> None:

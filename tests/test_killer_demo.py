@@ -17,6 +17,7 @@ from shardlift.killer_demo import (
     KillerDemoConfig,
     KillerDemoValidationError,
     ProductionWorkerCommand,
+    SourceCheckout,
 )
 
 
@@ -98,6 +99,56 @@ def test_public_config_keeps_run_and_cache_namespaces_separate(tmp_path: Path) -
     shared = tmp_path / "shared"
     with pytest.raises(KillerDemoValidationError, match="must differ"):
         _config(tmp_path, run_directory=shared, cache_directory=shared)
+
+
+def test_source_checkout_binds_one_physical_directory_and_full_revision(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    checkout = SourceCheckout(repository=repository, expected_revision="a" * 40)
+
+    config = _config(tmp_path, source_checkout=checkout)
+
+    assert checkout.repository == repository
+    assert checkout.expected_revision == "a" * 40
+    assert config.source_checkout is checkout
+
+
+@pytest.mark.parametrize("revision", ("a" * 39, "A" * 40, "g" * 40, 1))
+def test_source_checkout_rejects_noncanonical_revisions(
+    tmp_path: Path,
+    revision: object,
+) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+
+    with pytest.raises(KillerDemoValidationError, match="expected_revision"):
+        SourceCheckout(
+            repository=repository,
+            expected_revision=revision,  # type: ignore[arg-type]
+        )
+
+
+def test_source_checkout_rejects_missing_and_symlinked_directories(tmp_path: Path) -> None:
+    physical = tmp_path / "physical"
+    physical.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(physical, target_is_directory=True)
+
+    for repository in (tmp_path / "missing", alias):
+        with pytest.raises(KillerDemoValidationError, match="repository"):
+            SourceCheckout(repository=repository, expected_revision="a" * 40)
+
+
+def test_public_config_revalidates_the_exact_source_checkout_type(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    checkout = SourceCheckout(repository=repository, expected_revision="a" * 40)
+    object.__setattr__(checkout, "expected_revision", "A" * 40)
+
+    with pytest.raises(KillerDemoValidationError, match="expected_revision"):
+        _config(tmp_path, source_checkout=checkout)
+    with pytest.raises(KillerDemoValidationError, match="exact SourceCheckout"):
+        _config(tmp_path, source_checkout=object())
 
 
 def test_worker_command_is_one_closed_isolated_direct_exec_vector(tmp_path: Path) -> None:

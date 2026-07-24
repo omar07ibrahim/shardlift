@@ -1932,10 +1932,10 @@ def render_commit_protocol(evidence: VisualEvidence) -> bytes:
         color=MUTED,
     )
     top_cards = (
-        ("1 · staging", "private transaction", "parent directory fsync", PURPLE),
-        ("2 · objects", "file fsync + install", "fanout directory fsync", BLUE),
-        ("3 · manifest", "file fsync + install", "manifests/ fsync", BLUE),
-        ("4 · commit file", "private staged fsync", "KILL A · not installed", RED),
+        ("1 · staging", "private staging", "parent dir fsync", PURPLE),
+        ("2 · objects", "fsync + install", "fanout dir fsync", BLUE),
+        ("3 · manifest", "fsync + install", "manifests/ fsync", BLUE),
+        ("4 · commit file", "staged file fsync", "KILL A · uninstalled", RED),
     )
     x_positions = (40, 320, 600, 880)
     for index, ((heading, first, second, accent), x) in enumerate(
@@ -1950,8 +1950,8 @@ def render_commit_protocol(evidence: VisualEvidence) -> bytes:
     body += _arrow_down(1000, 280, 350, color=LINE)
 
     bottom_cards = (
-        ("recovery", "scan commit chain", "LATEST cannot promote", GREEN),
-        ("7 · LATEST", "best-effort hint", "replace + refs/ fsync", PURPLE),
+        ("recovery", "scan commit chain", "hint cannot promote", GREEN),
+        ("7 · LATEST", "best-effort hint", "replace + refs fsync", PURPLE),
         ("6 · commits/ fsync", "durability barrier", "transaction complete", GREEN),
         ("5 · commit install", "no-replace rename", "KILL B · visible", RED),
     )
@@ -2098,11 +2098,12 @@ def render_process_topology(evidence: VisualEvidence) -> bytes:
     body += _svg_text(835, 486, "fresh recovery child", weight=700, anchor="middle")
     body += _svg_text(
         835,
-        522,
-        f"return {run.recovery_returncode} · reaped · evidence complete",
+        514,
+        f"return {run.recovery_returncode} · reaped",
         color=GREEN,
         anchor="middle",
     )
+    body += _svg_text(835, 540, "evidence complete", color=GREEN, anchor="middle")
     body += _arrow(550, 500, 650, 500)
     body += _footer(width, height, evidence.runtime.recorded_git_revision)
     return _svg_document(
@@ -2263,11 +2264,12 @@ def render_checkpoint_lineage(evidence: VisualEvidence) -> bytes:
                 fill=PANEL_ALT if selected else PANEL,
                 stroke=stroke,
             )
-            body += _svg_text(x + 14, y + 59, stage, color=stroke, weight=700)
+            title_color = stroke if rejected or selected or stage == "final" else TEXT
+            body += _svg_text(x + 14, y + 59, stage, color=title_color, weight=700)
             body += _svg_text(
                 x + 14,
                 y + 91,
-                f"g{checkpoint.generation} · step {checkpoint.global_step} · W{checkpoint.world_size}",
+                f"g{checkpoint.generation} · s{checkpoint.global_step} · W{checkpoint.world_size}",
             )
             body += _svg_text(x + 14, y + 122, "commit sha256", color=MUTED)
             body += _svg_text(
@@ -2331,7 +2333,7 @@ def render_checkpoint_lineage(evidence: VisualEvidence) -> bytes:
 
 
 def render_state_equivalence(evidence: VisualEvidence) -> bytes:
-    width, height = 1200, 650
+    width, height = 1200, 740
     body = _svg_text(
         40,
         52,
@@ -2345,12 +2347,12 @@ def render_state_equivalence(evidence: VisualEvidence) -> bytes:
         color=MUTED,
     )
     for row, run in enumerate(evidence.runs):
-        y = 125 + row * 205
+        y = 125 + row * 235
         selected = _state(run, "selected_w4")
         resharded = _state(run, "resharded_w3")
         recovered = _state(run, "recovered_w4")
         final = _state(run, "final_w3")
-        body += _rect(40, y, 1120, 175, fill=PANEL)
+        body += _rect(40, y, 1120, 205, fill=PANEL)
         body += _svg_text(65, y + 38, _run_title(run), size=20, color=CYAN, weight=700)
         pairs = (
             (
@@ -2379,12 +2381,11 @@ def render_state_equivalence(evidence: VisualEvidence) -> bytes:
         body += _svg_text(865, y + 111, "reference = recovered", color=GREEN, weight=700)
         body += _svg_text(865, y + 143, "128 x 10 FP32 logits", weight=700)
         body += _svg_text(
-            1135,
-            y + 143,
-            _digest_prefix(run.reference_logits_sha256),
+            865,
+            y + 175,
+            f"sha256 prefix {_digest_prefix(run.reference_logits_sha256)}",
             color=BLUE,
             weight=700,
-            anchor="end",
         )
     body += _footer(width, height, evidence.runtime.recorded_git_revision)
     return _svg_document(

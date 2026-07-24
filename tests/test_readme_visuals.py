@@ -426,7 +426,7 @@ def test_visual_labels_preserve_protocol_and_claim_boundaries() -> None:
     protocol = outputs["commit-protocol.svg"]
     assert b"KILL A" in protocol
     assert b"KILL B" in protocol
-    assert b"LATEST cannot promote" in protocol
+    assert b"hint cannot promote" in protocol
     assert b"not a power-cut claim" in protocol
 
     for name, body in outputs.items():

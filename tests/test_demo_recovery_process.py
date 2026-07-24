@@ -280,10 +280,68 @@ def test_config_rejects_internally_inconsistent_crash_claims(
         _config(tmp_path, **changes)
 
 
-def test_recovery_config_keeps_cache_and_checkpoint_roots_separate(tmp_path: Path) -> None:
-    shared = tmp_path / "shared"
-    with pytest.raises(DemoRecoveryProcessUsageError, match="must differ"):
-        _config(tmp_path, checkpoint_root=shared, cache_directory=shared)
+@pytest.mark.parametrize(
+    ("checkpoint_suffix", "cache_suffix"),
+    [
+        ("shared", "shared"),
+        ("shared", "shared/cache"),
+        ("shared/checkpoint", "shared"),
+    ],
+)
+def test_recovery_config_rejects_lexically_overlapping_roots(
+    tmp_path: Path,
+    checkpoint_suffix: str,
+    cache_suffix: str,
+) -> None:
+    with pytest.raises(DemoRecoveryProcessUsageError, match="contain one another"):
+        _config(
+            tmp_path,
+            checkpoint_root=tmp_path / checkpoint_suffix,
+            cache_directory=tmp_path / cache_suffix,
+        )
+
+
+def test_recovery_config_rejects_resolved_aliases_but_allows_siblings(
+    tmp_path: Path,
+) -> None:
+    physical = tmp_path / "physical"
+    physical.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(physical, target_is_directory=True)
+
+    overlapping_pairs = (
+        (alias / "authority", physical / "authority"),
+        (alias / "authority", physical / "authority" / "cache"),
+        (alias / "authority" / "checkpoint", physical / "authority"),
+    )
+    for checkpoint_root, cache_directory in overlapping_pairs:
+        with pytest.raises(DemoRecoveryProcessUsageError, match="contain one another"):
+            _config(
+                tmp_path,
+                checkpoint_root=checkpoint_root,
+                cache_directory=cache_directory,
+            )
+
+    config = _config(
+        tmp_path,
+        checkpoint_root=alias / "checkpoint",
+        cache_directory=physical / "cache",
+    )
+    assert config.checkpoint_root == alias / "checkpoint"
+    assert config.cache_directory == physical / "cache"
+
+
+def test_recovery_config_normalizes_path_resolution_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_resolution(self: Path, *, strict: bool = False) -> Path:
+        del self, strict
+        raise OSError("synthetic resolution failure")
+
+    monkeypatch.setattr(Path, "resolve", fail_resolution)
+    with pytest.raises(DemoRecoveryProcessUsageError, match="resolved safely"):
+        _config(tmp_path)
 
 
 def test_path_guards_reject_empty_oversized_and_unencodable_values(
@@ -390,6 +448,13 @@ def test_barrier_cannot_mislabel_an_otherwise_coherent_outcome(
         (
             lambda document: document.__setitem__("checkpoint_root", "relative"),
             "checkpoint_root",
+        ),
+        (
+            lambda document: document.__setitem__(
+                "cache_directory",
+                str(document["checkpoint_root"]) + "/cache",
+            ),
+            "contain one another",
         ),
     ],
 )

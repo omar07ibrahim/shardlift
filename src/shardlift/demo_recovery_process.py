@@ -155,6 +155,28 @@ def _path(value: object, *, name: str) -> Path:
     return path
 
 
+def _paths_overlap(first: Path, second: Path) -> bool:
+    return first == second or first.is_relative_to(second) or second.is_relative_to(first)
+
+
+def _require_separate_roots(checkpoint_root: Path, cache_directory: Path) -> None:
+    if _paths_overlap(checkpoint_root, cache_directory):
+        raise DemoRecoveryProcessUsageError(
+            "checkpoint_root and cache_directory must not contain one another"
+        )
+    try:
+        resolved_checkpoint = checkpoint_root.resolve(strict=False)
+        resolved_cache = cache_directory.resolve(strict=False)
+    except (OSError, RuntimeError) as error:
+        raise DemoRecoveryProcessUsageError(
+            "checkpoint_root and cache_directory cannot be resolved safely"
+        ) from error
+    if _paths_overlap(resolved_checkpoint, resolved_cache):
+        raise DemoRecoveryProcessUsageError(
+            "checkpoint_root and cache_directory must not contain one another"
+        )
+
+
 def _integer(value: object, *, name: str, minimum: int, maximum: int) -> int:
     if type(value) is not int or not minimum <= value <= maximum:
         raise DemoRecoveryProcessUsageError(f"{name} must be an integer in [{minimum}, {maximum}]")
@@ -223,8 +245,7 @@ class DemoRecoveryConfig:
         barrier = self.barrier
         checkpoint_root = _path(self.checkpoint_root, name="checkpoint_root")
         cache_directory = _path(self.cache_directory, name="cache_directory")
-        if checkpoint_root == cache_directory:
-            raise DemoRecoveryProcessUsageError("checkpoint_root and cache_directory must differ")
+        _require_separate_roots(checkpoint_root, cache_directory)
         subset_count = _integer(
             self.subset_count,
             name="subset_count",

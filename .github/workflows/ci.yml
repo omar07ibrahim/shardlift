@@ -72,6 +72,10 @@ jobs:
         run: python -m mypy src tests
       - name: Check canonical evidence verifier types
         run: python -m mypy --strict scripts/verify_canonical_evidence.py
+      - name: Check visual evidence tooling types
+        run: python -m mypy --strict tools/render_readme_visuals.py
+      - name: Verify committed visual evidence
+        run: python -B tools/render_readme_visuals.py check
       - name: Run core tests with coverage
         shell: bash
         run: |

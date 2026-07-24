@@ -1,0 +1,14 @@
+ShardLift local retained visual evidence
+runtime_revision=eb566e6cc593bebed84af13ca6e4dd03eef56aca
+runtime_tree_sha256=14134d54bd2df2ecca0b608ef7d167f17050372db70834e436ea683f628baef8
+python=3.12.3
+torch=2.13.0+cpu
+canonical_release_evidence=false
+verification_scope=structural
+authenticity=not-established
+freshness=not-established
+rollback_resistance=not-established
+package_provenance=not-established
+ml_provenance=not-recomputed
+file-fsync: events=342 workers=19 installed=false source=current replay=1 final=gen2/step2/W3 exact_logits=true
+rename: events=343 workers=19 installed=true source=stale replay=0 final=gen3/step3/W3 exact_logits=true

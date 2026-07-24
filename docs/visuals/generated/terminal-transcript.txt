@@ -1,0 +1,24 @@
+ShardLift verify-bundle · normalized exact-stdout fields
+scope=structural authenticity=not-established freshness=not-established
+
+[file-fsync]
+command=shardlift verify-bundle --bundle-directory <private-run>
+status=ok
+barrier=commit-after-file-fsync
+candidate_installed=false
+recovery_source=current
+replayed_steps=1
+final=generation:2,global_step:2,world_size:3
+exact_logits_match=true
+capture_sha256=e83adb010b23c2c04364182edeb668652fb149f8006f15f60356dcf3c298b720
+
+[rename]
+command=shardlift verify-bundle --bundle-directory <private-run>
+status=ok
+barrier=commit-after-rename
+candidate_installed=true
+recovery_source=stale
+replayed_steps=0
+final=generation:3,global_step:3,world_size:3
+exact_logits_match=true
+capture_sha256=bf513de6bce7db72419d4518532a1b2689c94c24177ed0a75a2d395798948bde

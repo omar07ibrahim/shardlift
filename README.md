@@ -1,184 +1,48 @@
 # ShardLift
 
-ShardLift is a Linux-only crash-consistency lab for sharded training state. Its public
-`killer-demo` exercises one narrow claim: a deterministic Fashion-MNIST checkpoint
-transaction can be interrupted with a real `SIGKILL`, recovered from immutable local
-checkpoint records, offline-resharded from four workers to three (`W4 -> W3`), continued,
-and compared with an uninterrupted reference through logical-state and exact fixed-probe
-logit evidence.
+ShardLift is a Linux-only crash-consistency lab for sharded training state. Its
+`killer-demo` interrupts a deterministic Fashion-MNIST checkpoint transaction with a real
+`SIGKILL`, recovers from immutable local records, offline-reshards the selected state from
+four workers to three (`W4 -> W3`), continues training, and records bounded state and
+evaluation evidence beside an uninterrupted reference.
 
-ShardLift is currently `0.1.0.dev0` and pre-alpha. It is a correctness experiment, not a
-production training framework, a benchmark, or evidence of model quality.
+## Evidence status
 
-## What the killer demo proves
+> **Local evidence, not release evidence.** The captured and mixed-evidence visuals use
+> fields from two retained runs recorded on Python 3.12.3 with PyTorch 2.13.0+cpu at clean
+> runtime source revision `eb566e6cc593bebed84af13ca6e4dd03eef56aca`. Both bundles pass
+> the public structural verifier. They are noncanonical local observations; the
+> revision-specific P0 release gate remains pending.
 
-One invocation builds an uninterrupted reference and a crash/recovery trajectory from the
-same pinned inputs. It:
+`shardlift verify-bundle` checks canonical bytes, stable local file identities, SHA-256
+digests, and cross-record bindings. It does **not** establish authenticity, freshness,
+rollback resistance, installed-package provenance, or independently recompute the ML
+results. The local capture preserves those nonclaims as data.
 
-1. verifies a clean physical Git checkout and a full 40-character expected revision;
-2. acquires and SHA-256-verifies the four pinned Fashion-MNIST resources;
-3. runs five sequential coordinator-supervised training sessions;
-4. publishes a committed genesis checkpoint to independent reference and crash stores;
-5. starts the next publication in an isolated process and kills that process at one named
-   checkpoint barrier;
-6. recovers in a fresh process by scanning immutable commit records rather than trusting
-   `refs/LATEST`;
-7. proves a recovered `W4` continuation against the matching reference state;
-8. offline-reshards the recovered checkpoint to `W3`, continues once more, and publishes a
-   final checkpoint; and
-9. writes a canonical, immutable evidence bundle with `audit.json` installed last as its
-   commit marker.
+The `killer-demo` options `--repository` and `--expected-revision` validate and record a
+clean physical checkout. They do not, by themselves, bind the bytes of the installed
+`shardlift` package to that checkout. The canonical CI procedure adds the wheel and runtime
+checks needed for that stronger boundary.
 
-The five training sessions account for 19 direct worker-process exits. They are sequential,
-not 19 concurrent workers:
+[![Five-stage workflow from retained ShardLift runs to deterministic checked-in visuals](docs/visuals/generated/setup-workflow.svg)](docs/visuals/generated/setup-workflow.svg)
 
-| Session | Purpose | Workers |
-| --- | --- | ---: |
-| `w4-cold` | cold deterministic step and genesis state | 4 |
-| `w4-step2` | uninterrupted reference continuation | 4 |
-| `w4-step3` | next uninterrupted reference state | 4 |
-| `w4-recovered` | independent continuation after crash recovery | 4 |
-| `w3-continuation` | post-reshard continuation | 3 |
-| **Total** | **five distinct sessions** | **19** |
+*Mixed workflow view: the renderer's source-derived capture/check sequence is populated
+with the retained revision and runtime fields, then checked byte-for-byte.
+[Open the full-size SVG](docs/visuals/generated/setup-workflow.svg).*
 
-The public CLI exposes exactly two publisher-crash barriers:
+Reader-facing evidence:
 
-| CLI value | Kill point | Expected recovery meaning |
-| --- | --- | --- |
-| `commit-after-file-fsync` | the staged commit record has been written and file-fsynced, but has not been installed in `commits/` | the candidate is not selectable; recovery keeps the prior committed generation |
-| `commit-after-rename` | the commit record is visible in `commits/`, before the commits-directory fsync and before `LATEST` advances | under the live-process fail-stop model, recovery finds the installed candidate even though `LATEST` is stale |
+- [normalized terminal transcript](docs/visuals/generated/terminal-transcript.txt);
+- [local evidence summary and explicit claim boundary](docs/visuals/generated/evidence-summary.txt);
+- [sanitized two-run capture](docs/visuals/evidence/local-capture.json);
+- [exact file-fsync `verify-bundle` JSON](docs/visuals/evidence/commit-after-file-fsync.verify.json);
+- [exact rename `verify-bundle` JSON](docs/visuals/evidence/commit-after-rename.verify.json); and
+- [generated inventory and SHA-256 manifest](docs/visuals/generated/manifest.sha256.json).
 
-These are process-crash observations. They do not simulate a power cut or establish storage
-durability after sudden power loss.
+## Run and inspect
 
-## Evidence, not a score
-
-ShardLift evaluates the reference `W4` head and the final `W3` head against the complete
-pinned 10,000-sample Fashion-MNIST test split. The durable evaluation records include normal
-metrics for audit context, but no accuracy or loss value is presented as a project result.
-
-The equality proof uses a frozen 128-sample prefix. For each checkpoint, ShardLift retains:
-
-- exact row-major IEEE-754 FP32 little-endian logit bytes;
-- their SHA-256 digest;
-- a canonical `float.hex` rendering of each cell; and
-- the fixed sample IDs, targets, and first-index argmax predictions.
-
-The audit requires exact fixed-probe logit equality and matching logical state roots between
-the reference and recovered trajectories. This is environment-scoped evidence, not a claim
-of cross-platform bitwise reproducibility.
-
-## Architecture flow
-
-```text
-Pinned Git revision + hashed Fashion-MNIST + canonical data ledger
-                              |
-                              v
-             W4 reference sessions and reference store
-                              |
-                 same logical candidate state
-                              |
-                              v
-     W4 crash store -> isolated checkpoint publisher -> real SIGKILL
-                              |
-                              v
-       fresh recovery process scans verified immutable commit records
-                              |
-                 +------------+------------+
-                 |                         |
-                 v                         v
-      recovered W4 continuation      offline W4 -> W3 reshard
-                                               |
-                                               v
-                                      W3 continuation + commit
-                 |                         |
-                 +------------+------------+
-                              v
-       logical-state comparison + exact fixed-probe logit comparison
-                              |
-                              v
-     reference-evaluation.json, recovered-evaluation.json,
-              recovery-evidence.json, audit.json
-```
-
-PyTorch supplies CPU tensor math and autograd. ShardLift owns the local process protocol,
-coordinator-mediated collective, stable logical chunk identities, sharded AdamW state,
-canonical data cursor, checkpoint format, commit protocol, recovery selection, and offline
-resharding logic. It does not use `torch.distributed` as the correctness boundary.
-
-See [the architecture and authority guide](docs/architecture.md) for the complete process
-topology, publication sequence, recovery authority, and threat boundary.
-
-## Prerequisites
-
-The core package supports Python 3.11 or newer. Running `killer-demo` additionally requires:
-
-- Linux facilities used by the supervisor: `/proc`, pidfds, Unix-domain sockets, and POSIX
-  descriptor and signal behavior;
-- a CPU build of PyTorch 2.13.0;
-- Git and a clean, physical checkout with a known full commit SHA;
-- an existing, owned cache directory and a short absolute path for a fresh run directory;
-- network access for the first dataset acquisition, unless the four exact compressed
-  Fashion-MNIST resources are already in the verified cache; and
-- enough time and memory to run the five sequential sessions and full test-set evaluations.
-
-The canonical CI evidence lane is narrower: CPython 3.14.4, Linux x86-64, PyTorch
-2.13.0+cpu, a hash-locked wheelhouse, and local ext4. Other Linux configurations can be
-useful during development, but they are not canonical evidence environments.
-
-Keep run directories and the dataset cache outside the source checkout. A run directory
-must not already exist; failed runs are retained for inspection and cannot be resumed in
-place. Long paths can also exceed the Unix-socket pathname limit.
-
-## Installation
-
-ShardLift is not documented as a published package yet. Install from a checked-out source
-tree or from a wheel built by this repository.
-
-### From source
-
-```bash
-python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e ".[dev]"
-python -m pip install \
-  --index-url https://download.pytorch.org/whl/cpu \
-  "torch==2.13.0+cpu"
-shardlift --version
-```
-
-The editable development install includes pytest, coverage, mypy, Ruff, and the build
-frontend. The PyTorch install is separate so the core wheel can retain a torch-free import
-surface.
-
-### From a locally built wheel
-
-```bash
-python3 -m venv .build-venv
-. .build-venv/bin/activate
-python -m pip install "build>=1.2"
-python -m build --sdist --wheel --outdir dist
-
-python3 -m venv .run-venv
-. .run-venv/bin/activate
-python -m pip install --no-deps dist/shardlift-0.1.0.dev0-py3-none-any.whl
-python -m pip install \
-  --index-url https://download.pytorch.org/whl/cpu \
-  "torch==2.13.0+cpu"
-shardlift --version
-```
-
-For provenance-sensitive runs, retain the wheel and its checksum. The canonical CI lane
-additionally proves that the installed wheel bytes match the expected source revision and
-the closed distribution inventory.
-
-## Quickstart
-
-Start from a clean checkout. The repository and expected revision options are intentionally
-explicit below: together they bind the audit to the source tree. Although the CLI parser
-allows the pair to be omitted for development, an unbound run is not the public evidence
-procedure.
+Start from a clean checkout, use short absolute paths outside the repository, and reserve a
+fresh run directory:
 
 ```bash
 REPOSITORY="$(git rev-parse --show-toplevel)"
@@ -204,102 +68,301 @@ shardlift killer-demo \
   --expected-revision "$EXPECTED_REVISION"
 ```
 
-The command prints one canonical JSON summary only after the evidence bundle has been
-published. To exercise the other recovery outcome, choose another fresh short run path and
-use `--barrier commit-after-rename`.
+The command prints one JSON record only after publishing the evidence bundle. Exercise the
+other authority outcome with another fresh short run path and
+`--barrier commit-after-rename`. Failed runs are intentionally retained for inspection and
+cannot be resumed in place.
 
-Do not delete a failed run before inspecting its stderr and partial directory. Retry with a
-new run path.
-
-## Verify a completed bundle
-
-`killer-demo` revalidates both evaluations against trusted checkpoints and dataset inputs
-before it publishes `audit.json`. You can later rerun the adjacent bundle's structural,
-canonical-byte, digest, and audit-binding checks without mutating it:
+Structurally verify either completed bundle without mutating it:
 
 ```bash
-export RUN_DIRECTORY=/tmp/shardlift-fsync-REPLACE_ME
-python - <<'PY'
-import os
-
-from shardlift.demo_artifacts import verify_bundle
-
-bundle = verify_bundle(os.environ["RUN_DIRECTORY"])
-body = bundle.audit.body
-assert len(body.processes.workers) == 19
-assert body.evaluation.exact_logits_match is True
-assert body.checkpoints.final.world_size == 3
-print(body.checkpoints.final.logical_state_sha256)
-PY
+shardlift verify-bundle --bundle-directory "$RUN_DIRECTORY"
 ```
 
-`verify_bundle` verifies the four adjacent artifact files and their internal bindings; by
-itself it does not reconstruct trusted ML provenance. The canonical CI lane performs the
-broader repository, revision, wheel, runtime, dataset, filesystem, two-barrier, and evidence
-inventory checks through
-[`scripts/verify_canonical_evidence.py`](scripts/verify_canonical_evidence.py).
+Check that the committed evidence and every generated visual still match the captured
+runtime source and renderer:
 
-## Test lanes
+```bash
+python -B tools/render_readme_visuals.py check
+```
 
-The repository keeps different costs and assumptions visible:
+[![Normalized ShardLift verify-bundle output for both retained crash barriers](docs/visuals/generated/terminal-evidence.svg)](docs/visuals/generated/terminal-evidence.svg)
 
-| Lane | Command or CI job | Purpose |
+*Captured CLI evidence: path-free fields from the exact public `verify-bundle` output,
+including the structural scope and final checkpoint for each run.
+[Open the full-size SVG](docs/visuals/generated/terminal-evidence.svg).*
+
+## Recorded local outcomes
+
+The two retained runs exercised opposite sides of immutable commit installation:
+
+| Barrier | Recorded transcript | Candidate installed | Fresh recovery selected | Replay | Final W3 checkpoint |
+| --- | ---: | --- | --- | ---: | --- |
+| `commit-after-file-fsync` | 342 events; event 341 unacknowledged | no | generation 0, step 1 (`current`) | 1 batch | generation 2, step 2 |
+| `commit-after-rename` | 343 events; event 342 unacknowledged | yes | generation 1, step 2 (`stale`) | 0 batches | generation 3, step 3 |
+
+In each retained audit, the publisher received signal 9, returned `-9`, and was reaped; the
+fresh recovery child returned `0` and was reaped. Five sequential worker groups accounted
+for 19 direct worker exits (`4 + 4 + 4 + 4 + 3`). Both records contain a complete
+10,000-sample evaluation and record exact equality for the frozen 128-by-10 FP32 logit
+probe. These are captured fields, not independently reproduced conclusions.
+
+[![Side-by-side recorded recovery selections and final checkpoints for both barriers](docs/visuals/generated/recovery-outcomes.svg)](docs/visuals/generated/recovery-outcomes.svg)
+
+*Captured outcomes: candidate installation, selected generation, replay count, and final
+W3 step are recorded alongside one another for each run; this view does not infer causality.
+[Open the full-size SVG](docs/visuals/generated/recovery-outcomes.svg).*
+
+[![Acknowledged fault-transcript prefixes ending at the two unacknowledged SIGKILL targets](docs/visuals/generated/fault-transcript.svg)](docs/visuals/generated/fault-transcript.svg)
+
+*Captured fault boundary: each exact acknowledged prefix ends at the unacknowledged target;
+the target callout is widened for legibility and followed by a recorded, reaped `SIGKILL`.
+[Open the full-size SVG](docs/visuals/generated/fault-transcript.svg).*
+
+## State continuity
+
+ShardLift gives model parameters, AdamW slots, optimizer step, and the next-unconsumed data
+cursor stable logical identities independent of rank ownership. Offline resharding changes
+placement, not the projected logical state. The retained audits record three complementary
+checks:
+
+- checkpoint lineage and the selected authority at each barrier;
+- equal projected logical-state roots across `W4 -> W3` resharding and continuation; and
+- equal topology-normalized data-ledger trace digests for baseline, recovery, and continued
+  paths.
+
+[![Recorded checkpoint generations from genesis through selection, reshard, and final publication](docs/visuals/generated/checkpoint-lineage.svg)](docs/visuals/generated/checkpoint-lineage.svg)
+
+*Captured lineage: the file-fsync run selects genesis around an uninstalled candidate; the
+rename run selects the installed candidate before reshard and continuation.
+[Open the full-size SVG](docs/visuals/generated/checkpoint-lineage.svg).*
+
+[![Recorded logical-state digest equality across W4 recovery and W3 resharding with fixed-probe logits](docs/visuals/generated/state-equivalence.svg)](docs/visuals/generated/state-equivalence.svg)
+
+*Captured bounded projection: logical-root and fixed-probe digest equality as stored in the
+audits. This does not recompute ML provenance.
+[Open the full-size SVG](docs/visuals/generated/state-equivalence.svg).*
+
+[![Matching baseline, recovered, and continued data-ledger trace digests for both retained runs](docs/visuals/generated/ledger-continuity.svg)](docs/visuals/generated/ledger-continuity.svg)
+
+*Captured ledger continuity: normalized trace digest prefixes match within each run, with
+the recorded committed and replayed batch counts.
+[Open the full-size SVG](docs/visuals/generated/ledger-continuity.svg).*
+
+## Implemented architecture
+
+The long-lived orchestrator owns lifecycle and evidence authority. It launches five
+coordinator sessions sequentially; each coordinator directly owns a fixed worker group.
+Checkpoint publication and fresh recovery run in isolated children, so the parent cannot
+mistake its own cached state for a recovery result.
+
+[![ShardLift process relationships with recorded worker, publisher, and recovery outcomes](docs/visuals/generated/process-topology.svg)](docs/visuals/generated/process-topology.svg)
+
+*Mixed topology view: recorded worker/process outcomes are mapped onto the source-derived
+parent, coordinator, publisher, and recovery relationships.
+[Open the full-size SVG](docs/visuals/generated/process-topology.svg).*
+
+The checkpoint store separates content from authority. Content-addressed objects and
+manifests may exist without making a generation selectable; only a valid immutable record
+installed under `commits/` does that. `refs/LATEST` is a rebuildable hint, never the source
+of truth. Recovery scans admissible commit records and their dependencies under the
+implemented local fail-stop model.
+
+[![Source-derived checkpoint publication order with file-fsync and rename crash barriers](docs/visuals/generated/commit-protocol.svg)](docs/visuals/generated/commit-protocol.svg)
+
+*Source-derived protocol: writer order and both implemented crash targets from
+[RFC 0001](docs/rfcs/0001-v0.1-contract.md). This diagram explains code paths; it is not a
+claim that every retained run reached every later step.
+[Open the full-size SVG](docs/visuals/generated/commit-protocol.svg).*
+
+PyTorch supplies CPU tensor math and autograd. ShardLift implements the local process
+protocol, coordinator-mediated collective, stable logical chunk identities, sharded AdamW
+state, topology-independent data cursor, canonical codecs, checkpoint transaction,
+recovery selection, offline resharding, and evidence publication. It does not use
+`torch.distributed` as its correctness boundary.
+
+See the [architecture and authority guide](docs/architecture.md) for process credentials,
+checkpoint authority, validation order, and threat boundaries.
+
+## Evidence bundle
+
+A completed run has four adjacent committed records:
+
+1. `reference-evaluation.json`;
+2. `recovered-evaluation.json`;
+3. `recovery-evidence.json`; and
+4. `audit.json`, the bundle commit marker.
+
+The publisher protocol installs `audit.json` last. The structural verifier decodes closed
+schemas, checks canonical re-encoding, revalidates local file identity, recomputes digests,
+and follows cross-record bindings; it does not reconstruct historical syscall order.
+Presence of a structurally valid `audit.json` means the bundle is internally complete under
+the stated trust model, not that it has an external signature or freshness oracle.
+
+[![Four-file evidence bundles with byte counts, digest prefixes, and the audit JSON commit marker](docs/visuals/generated/evidence-bundle.svg)](docs/visuals/generated/evidence-bundle.svg)
+
+*Mixed bundle view: recorded canonical artifact sizes and digests are mapped onto the
+source-derived publisher order; `audit.json` is the commit marker. The structural verifier
+does not reconstruct historical install ordering.
+[Open the full-size SVG](docs/visuals/generated/evidence-bundle.svg).*
+
+Maintainers can regenerate visuals only from two retained run directories at the same clean
+runtime revision:
+
+```bash
+python -B tools/render_readme_visuals.py capture \
+  --file-fsync-run /absolute/private/file-fsync-run \
+  --rename-run /absolute/private/rename-run \
+  --expected-runtime-revision eb566e6cc593bebed84af13ca6e4dd03eef56aca
+
+python -B tools/render_readme_visuals.py check
+```
+
+The capture command verifies both bundles first, stores exact path-free CLI output, binds
+the runtime source inventory to the named Git object, rejects unsafe or stale inventories,
+and publishes the manifest last. The expected revision must exactly match both retained
+audits. It may be an ancestor of the current documentation commit, but every tracked runtime
+file must still be byte-identical to that Git object. Private run paths, hostnames, PIDs,
+UIDs, GIDs, timestamps, and invocation identifiers are not copied into the checked-in reader
+evidence.
+
+## What a successful killer-demo run is configured to verify
+
+One invocation is configured to:
+
+1. validate a clean physical Git checkout and full 40-character revision when the public
+   source-binding options are supplied;
+2. acquire and SHA-256-check the four pinned Fashion-MNIST resources;
+3. run five sequential coordinator-supervised sessions and collect all 19 worker exits;
+4. publish matching committed genesis state to independent reference and crash stores;
+5. kill an isolated checkpoint publisher at one named barrier with a real `SIGKILL`;
+6. make a fresh process recover by scanning immutable commit records rather than trusting
+   `refs/LATEST`;
+7. continue the selected W4 state and compare it with the matching uninterrupted reference;
+8. independently reshard the selected checkpoint from W4 to W3, continue the same next
+   batch, and compare projected logical state and ledger history;
+9. evaluate the complete pinned 10,000-sample test split and retain exact FP32 bytes for the
+   frozen 128-sample logit probe; and
+10. install the four-file evidence bundle with `audit.json` last.
+
+The two barriers answer different local fail-stop questions:
+
+| CLI value | Kill point | Configured recovery result |
 | --- | --- | --- |
-| Local non-slow | `python -m pytest -q -m "not slow"` | deterministic unit, ML, and bounded process tests except long release gates |
-| Format and lint | `python -m ruff format --check .` and `python -m ruff check .` | mechanical style and static lint checks |
-| Strict typing | `python -m mypy src tests` | strict project typing; the verifier has a separate strict check |
-| Branch coverage | `python -m pytest -q --cov=shardlift --cov-report=term-missing` | full suite under the configured 95% branch-aware threshold |
-| Compatibility | CI on Python 3.11, 3.12, and 3.13 with `-m "not slow"` | supported interpreter surface |
-| Wheel | clean build, checksum, offline install, and torch-free import smoke test | distribution boundary |
-| Canonical evidence | both crash barriers on the exact CPython 3.14.4/x86-64/ext4 runtime | release-grade retained evidence inventory |
+| `commit-after-file-fsync` | staged commit record is written and file-fsynced but not installed in `commits/` | candidate is not selectable; recover the prior committed generation and replay the next batch |
+| `commit-after-rename` | immutable commit record is visible in `commits/`, before commits-directory fsync and before `LATEST` advances | fresh recovery selects the installed candidate; no batch replay |
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and test selection, and
-[the CI workflow](.github/workflows/ci.yml) for the exact hosted commands.
+The rename observation concerns a live local filesystem after process failure. It is not a
+power-cut durability result.
+
+## Prerequisites and setup
+
+The torch-free core package supports Python 3.11 or newer. The `killer-demo` additionally
+requires:
+
+- Linux `/proc`, pidfds, Unix-domain sockets, and POSIX descriptor and signal behavior;
+- the CPU build of PyTorch 2.13.0;
+- Git and a clean physical checkout with a known full commit SHA;
+- a short absolute fresh run path and an existing owned cache directory;
+- network access for first acquisition unless all four exact compressed Fashion-MNIST
+  resources are already in the verified cache; and
+- enough time and memory for five sequential sessions and two full test-split evaluations.
+
+Long paths can exceed the Unix-socket pathname limit. Keep the dataset cache and run
+directories outside the source tree.
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev]"
+python -m pip install \
+  --index-url https://download.pytorch.org/whl/cpu \
+  "torch==2.13.0+cpu"
+shardlift --version
+```
+
+ShardLift is not documented as a published package yet. For a wheel-oriented install:
+
+```bash
+python -m pip install "build>=1.2"
+python -m build --sdist --wheel --outdir dist
+
+python3 -m venv .run-venv
+. .run-venv/bin/activate
+python -m pip install --no-deps dist/shardlift-0.1.0.dev0-py3-none-any.whl
+python -m pip install \
+  --index-url https://download.pytorch.org/whl/cpu \
+  "torch==2.13.0+cpu"
+shardlift --version
+```
+
+Retain the wheel and its checksum for provenance-sensitive work. An editable install is not
+a substitute for the canonical wheel boundary.
+
+## Tests and reproducibility
+
+| Lane | Command | Scope |
+| --- | --- | --- |
+| Fast deterministic | `python -m pytest -q -m "not process and not ml and not slow"` | codecs, schemas, validation, placement, and pure checkpoint logic |
+| Local non-slow | `python -m pytest -q -m "not slow"` | normal unit, bounded process, and ML handoff lane |
+| Format and lint | `python -m ruff format --check .` and `python -m ruff check .` | mechanical style and static lint |
+| Strict typing | `python -m mypy src tests` | strict package and test typing |
+| Branch coverage | `python -m pytest -q --cov=shardlift --cov-report=term-missing` | full branch-aware suite with the configured 95% threshold |
+| Visual freshness | `python -B tools/render_readme_visuals.py check` | exact evidence inventory, runtime-source binding, deterministic render, and manifest |
+| Wheel | `python -m build --sdist --wheel --outdir dist` | distribution boundary |
+
+Also run:
+
+```bash
+python -m mypy --strict scripts/verify_canonical_evidence.py
+python -m mypy --strict tools/render_readme_visuals.py
+git diff --check
+```
+
+CI covers the non-slow surface on Python 3.11, 3.12, and 3.13 and its core quality lane on
+Python 3.14. The narrower canonical evidence job is configured for CPython 3.14.4, Linux
+x86-64, PyTorch 2.13.0+cpu, a hash-locked wheelhouse, and local ext4. A configured workflow
+is not a retained release result; see the [P0 evidence plan](docs/release/p0-evidence.md).
 
 ## Limitations and nonclaims
 
-ShardLift v0.1 is deliberately narrow:
-
+- ShardLift is `0.1.0.dev0`, pre-alpha, and not a production training framework.
 - `W4 -> W3` is offline checkpoint resharding, not live elasticity.
-- A real `SIGKILL` demonstrates fail-stop process recovery, not power-loss durability.
+- A real `SIGKILL` exercises fail-stop process recovery, not power-loss durability.
 - The evidence boundary is one trusted local Linux host and local-filesystem semantics; it
   does not cover multi-host training, NFS, object stores, Windows, or macOS.
-- CPU eager execution is covered. GPU, CUDA, NCCL, FSDP, and distributed checkpoint
+- CPU eager execution is covered. GPU, CUDA, NCCL, FSDP, and distributed-checkpoint
   interoperability are not.
-- SHA-256 binds bytes and detects accidental corruption. It is not a signature and does not
-  prevent malicious replacement or rollback without an external trust anchor.
-- Workers, the coordinator, the kernel, the source checkout, and the invoking user are
-  trusted. Byzantine workers and hostile same-UID or root actors are outside the model.
-- Reproducibility is scoped to the recorded software and platform fingerprint; no
-  cross-release or cross-platform bitwise promise is made.
-- The Fashion-MNIST workload is a controlled correctness fixture. ShardLift makes no claim
-  about model quality, convergence, generalization, throughput, latency, scalability, or
-  memory savings.
-- Recorded phase timings are audit metadata, not benchmark results.
-- Replay after the last committed cursor is deterministic training replay, not exactly-once
-  handling of external side effects.
+- SHA-256 binds bytes and detects corruption. It is not a signature, authenticity
+  mechanism, freshness oracle, or external anti-rollback anchor.
+- Workers, coordinator, kernel, source checkout, and invoking user are trusted. Byzantine
+  workers and hostile same-UID or root actors are outside the model.
+- Local visual verification does not bind installed package bytes and does not independently
+  reconstruct dataset, checkpoint, or ML provenance.
+- Bitwise observations are scoped to the recorded environment; no cross-release or
+  cross-platform bitwise reproducibility is claimed.
+- Fashion-MNIST is a controlled correctness fixture. No model-quality, convergence,
+  throughput, latency, scalability, or memory-saving result is claimed.
+- Accuracy, loss, and recorded phase timings are audit context, not benchmark results.
+- Replay is deterministic training replay, not exactly-once handling of external side
+  effects.
 
-The complete technical contract is in
-[`docs/rfcs/0001-v0.1-contract.md`](docs/rfcs/0001-v0.1-contract.md). Security assumptions and
-private reporting guidance are in [SECURITY.md](SECURITY.md).
+The normative technical boundary is [RFC 0001](docs/rfcs/0001-v0.1-contract.md). Security
+assumptions and private reporting guidance are in [SECURITY.md](SECURITY.md).
 
 ## Status and roadmap
 
-Current status: pre-alpha development at `0.1.0.dev0`. The implementation, test lanes, wheel
-checks, and canonical-evidence workflow are present in the repository, but this README does
-not claim that a stable release or externally validated result has been published.
+Current status is pre-alpha development at `0.1.0.dev0`. The implementation, test lanes,
+wheel checks, visual-evidence freshness checks, and canonical-evidence workflow are present;
+no stable release or independently validated result is claimed.
 
-The revision-specific acceptance procedure remains explicitly pending in the
-[P0 release-evidence plan](docs/release/p0-evidence.md).
+Near-term work:
 
-Near-term work is intentionally evidence-first:
-
-1. keep the v0.1 contract, CLI, audit schema, and canonical verifier synchronized;
-2. complete and retain clean two-barrier evidence from the pinned canonical environment;
-3. improve reproducible local setup and artifact inspection without weakening provenance;
-4. extend deterministic fault and corruption tests inside the existing local fail-stop
-   boundary; and
-5. consider broader platforms or backends only as separately specified evidence contracts.
+1. retain a clean, revision-specific two-barrier run from the pinned canonical environment;
+2. complete the pending P0 acceptance procedure and review its uploaded inventories;
+3. keep the CLI, audit schema, RFC, verifier, and reproducible visuals synchronized; and
+4. extend fault and corruption coverage before specifying broader platforms or backends.
 
 ## License
 

@@ -1848,7 +1848,7 @@ def _mixed_footer(width: int, height: int, revision: str) -> str:
         + _svg_text(
             40,
             height - 57,
-            f"Mixed view · runtime rev {revision[:7]} · recorded outcomes + source relationships",
+            f"Mixed view · runtime rev {revision[:7]} · recorded fields + source/tool structure",
             color=MUTED,
         )
         + _svg_text(
@@ -1897,7 +1897,7 @@ def render_setup_workflow(evidence: VisualEvidence) -> bytes:
     ) + _svg_text(
         40,
         82,
-        "Every displayed result starts from two structurally verified retained bundles.",
+        "Captured and mixed result views start from two structurally verified retained bundles.",
         color=MUTED,
     )
     cards = (
@@ -1922,7 +1922,7 @@ def render_setup_workflow(evidence: VisualEvidence) -> bytes:
         color=BLUE,
         weight=700,
     )
-    body += _footer(width, height, revision)
+    body += _mixed_footer(width, height, revision)
     return _svg_document(
         title="ShardLift local evidence reproduction workflow",
         description=(
@@ -2143,7 +2143,7 @@ def render_recovery_outcomes(evidence: VisualEvidence) -> bytes:
     ) + _svg_text(
         40,
         82,
-        "Visibility at the crash boundary determines selection and replay.",
+        "Candidate visibility, selected generation, and replay are recorded together.",
         color=MUTED,
     )
     for run, x, accent in zip(evidence.runs, (40, 620), (AMBER, GREEN), strict=True):
@@ -2227,15 +2227,18 @@ def render_fault_transcript(evidence: VisualEvidence) -> bytes:
     body += _svg_text(
         40,
         465,
-        "Shared exact prefix: staging 1 + object barriers 28x3x4 + manifest 3 + commit event 1",
+        (
+            "Recorded target delta: rename reaches one additional acknowledged event "
+            "after file-fsync"
+        ),
         color=CYAN,
     )
     body += _footer(width, height, evidence.runtime.recorded_git_revision)
     return _svg_document(
         title="ShardLift recorded fault transcripts",
         description=(
-            "Two proportional transcript bars show acknowledged event prefixes, the final "
-            "unacknowledged crash target, signal nine, and successful process reaping."
+            "Two transcript diagrams show exact acknowledged prefixes, legibility-widened "
+            "terminal targets, signal nine, and successful process reaping."
         ),
         width=width,
         height=height,
@@ -2248,7 +2251,10 @@ def render_checkpoint_lineage(evidence: VisualEvidence) -> bytes:
     body = _svg_text(40, 52, "Recorded checkpoint lineage", size=28, weight=700) + _svg_text(
         40,
         82,
-        "Candidate installation controls the selected alias; reshard then preserves W4 → W3 state.",
+        (
+            "Candidate installation status and selected alias are recorded for both runs; "
+            "W4 → W3 roots match."
+        ),
         color=MUTED,
     )
     node_x = (40, 275, 510, 745, 980)
@@ -2261,7 +2267,7 @@ def render_checkpoint_lineage(evidence: VisualEvidence) -> bytes:
             1160,
             y,
             (
-                f"candidate {'installed' if run.candidate_installed else 'rejected'} · "
+                f"candidate {'installed' if run.candidate_installed else 'uninstalled'} · "
                 f"selected aliases {alias_source}"
             ),
             color=GREEN if run.candidate_installed else AMBER,
@@ -2270,9 +2276,11 @@ def render_checkpoint_lineage(evidence: VisualEvidence) -> bytes:
         for index, (stage, x) in enumerate(zip(stages, node_x, strict=True)):
             checkpoint = _checkpoint(run, stage)
             selected = stage == "selected"
-            rejected = stage == "candidate" and not run.candidate_installed
+            uninstalled = stage == "candidate" and not run.candidate_installed
             stroke = (
-                RED if rejected else (AMBER if selected else (GREEN if stage == "final" else LINE))
+                RED
+                if uninstalled
+                else (AMBER if selected else (GREEN if stage == "final" else LINE))
             )
             body += _rect(
                 x,
@@ -2282,7 +2290,7 @@ def render_checkpoint_lineage(evidence: VisualEvidence) -> bytes:
                 fill=PANEL_ALT if selected else PANEL,
                 stroke=stroke,
             )
-            title_color = stroke if rejected or selected or stage == "final" else TEXT
+            title_color = stroke if uninstalled or selected or stage == "final" else TEXT
             body += _svg_text(x + 14, y + 59, stage, color=title_color, weight=700)
             body += _svg_text(
                 x + 14,
@@ -2341,7 +2349,7 @@ def render_checkpoint_lineage(evidence: VisualEvidence) -> bytes:
     return _svg_document(
         title="ShardLift recorded checkpoint lineage",
         description=(
-            "The file-fsync lineage branches around a rejected candidate so selected aliases "
+            "The file-fsync lineage branches around an uninstalled candidate so selected aliases "
             "genesis; the rename lineage installs the candidate before reshard and continuation."
         ),
         width=width,
@@ -2515,7 +2523,7 @@ def render_evidence_bundle(evidence: VisualEvidence) -> bytes:
             f"audit body sha256 prefix {_digest_prefix(run.audit_body_sha256)}",
             color=BLUE,
         )
-    body += _footer(width, height, evidence.runtime.recorded_git_revision)
+    body += _mixed_footer(width, height, evidence.runtime.recorded_git_revision)
     return _svg_document(
         title="ShardLift recorded evidence bundles",
         description=(

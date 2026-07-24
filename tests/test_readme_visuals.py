@@ -404,6 +404,7 @@ def test_visual_labels_preserve_protocol_and_claim_boundaries() -> None:
     setup = outputs["setup-workflow.svg"]
     assert b"Retained runs" in setup
     assert b"wheel" not in setup.lower()
+    assert b"Mixed view" in setup
 
     terminal = outputs["terminal-evidence.svg"]
     assert b"--bundle-directory" in terminal
@@ -414,7 +415,7 @@ def test_visual_labels_preserve_protocol_and_claim_boundaries() -> None:
     assert b"Mixed view" in topology
 
     lineage = outputs["checkpoint-lineage.svg"]
-    assert b"candidate rejected" in lineage
+    assert b"candidate uninstalled" in lineage
     assert b"selected aliases genesis" in lineage
     assert b"candidate installed" in lineage
     assert b"selected aliases candidate" in lineage
@@ -430,11 +431,16 @@ def test_visual_labels_preserve_protocol_and_claim_boundaries() -> None:
     assert b"hint cannot promote" in protocol
     assert b"not a power-cut claim" in protocol
 
+    mixed_views = {
+        "setup-workflow.svg",
+        "process-topology.svg",
+        "evidence-bundle.svg",
+    }
     for name, body in outputs.items():
         if not name.endswith(".svg") or name == "commit-protocol.svg":
             continue
         evidence_prefix = (
-            "Mixed view" if name == "process-topology.svg" else "Captured local structural evidence"
+            "Mixed view" if name in mixed_views else "Captured local structural evidence"
         )
         root = ElementTree.fromstring(body)
         footer_rows = {

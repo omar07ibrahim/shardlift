@@ -411,6 +411,7 @@ def test_visual_labels_preserve_protocol_and_claim_boundaries() -> None:
     topology = outputs["process-topology.svg"]
     assert b"Sequential coordinator children" in topology
     assert b"not concurrent" in topology
+    assert b"Mixed view" in topology
 
     lineage = outputs["checkpoint-lineage.svg"]
     assert b"candidate rejected" in lineage
@@ -432,6 +433,9 @@ def test_visual_labels_preserve_protocol_and_claim_boundaries() -> None:
     for name, body in outputs.items():
         if not name.endswith(".svg") or name == "commit-protocol.svg":
             continue
+        evidence_prefix = (
+            "Mixed view" if name == "process-topology.svg" else "Captured local structural evidence"
+        )
         root = ElementTree.fromstring(body)
         footer_rows = {
             element.text: element.attrib["y"]
@@ -439,7 +443,7 @@ def test_visual_labels_preserve_protocol_and_claim_boundaries() -> None:
             if element.tag.rsplit("}", 1)[-1] == "text"
             and element.text is not None
             and (
-                element.text.startswith("Captured local structural evidence")
+                element.text.startswith(evidence_prefix)
                 or element.text.startswith("Not established:")
             )
         }

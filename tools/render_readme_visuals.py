@@ -1842,6 +1842,24 @@ def _source_footer(width: int, height: int, revision: str) -> str:
     )
 
 
+def _mixed_footer(width: int, height: int, revision: str) -> str:
+    return (
+        _line(40, height - 90, width - 40, height - 90)
+        + _svg_text(
+            40,
+            height - 57,
+            f"Mixed view · runtime rev {revision[:7]} · recorded outcomes + source relationships",
+            color=MUTED,
+        )
+        + _svg_text(
+            40,
+            height - 24,
+            "Not established: authenticity · freshness · rollback · package binding · ML recomputation",
+            color=MUTED,
+        )
+    )
+
+
 def _svg_document(
     *,
     title: str,
@@ -2042,11 +2060,11 @@ def render_process_topology(evidence: VisualEvidence) -> bytes:
     width, height = 1200, 700
     run = evidence.runs[0]
     body = (
-        _svg_text(40, 52, "Recorded sequential process topology", size=28, weight=700)
+        _svg_text(40, 52, "Process topology + recorded exits", size=28, weight=700)
         + _svg_text(
             40,
             82,
-            "Five coordinator sessions · 4 + 4 + 4 + 4 + 3 = 19 recorded worker exits",
+            "Source-derived order · 19 recorded exits (4 + 4 + 4 + 4 + 3)",
             color=MUTED,
         )
         + _rect(350, 115, 500, 75, fill=PANEL_ALT, stroke=PURPLE)
@@ -2105,12 +2123,12 @@ def render_process_topology(evidence: VisualEvidence) -> bytes:
     )
     body += _svg_text(835, 540, "evidence complete", color=GREEN, anchor="middle")
     body += _arrow(550, 500, 650, 500)
-    body += _footer(width, height, evidence.runtime.recorded_git_revision)
+    body += _mixed_footer(width, height, evidence.runtime.recorded_git_revision)
     return _svg_document(
-        title="ShardLift recorded sequential process topology",
+        title="ShardLift process topology and recorded exits",
         description=(
-            "A parent orchestrator supervises five sequential coordinator children, each "
-            "owning direct workers, plus a killed publisher and a fresh recovery child."
+            "Source-derived relationships connect the parent, five sequential coordinator "
+            "children, publisher, and recovery child; counts and exits are recorded fields."
         ),
         width=width,
         height=height,

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import copy
+import pickle
+import threading
 from dataclasses import replace
 from typing import Final, cast
 
@@ -122,6 +125,87 @@ def test_epoch_permutation_is_owned_stable_and_seeded() -> None:
     assert set(epoch_zero) == set(range(first.sample_count))
     assert first.epoch_sample_ids(1) != epoch_zero
     assert make_ledger(run_seed=RUN_SEED + 1).epoch_sample_ids(0) != epoch_zero
+
+
+def test_epoch_cache_publication_cannot_mix_concurrent_epochs() -> None:
+    class FormerTwoFieldInterleavingLedger(DataLedger):
+        __slots__ = ("_epoch_one_written", "_epoch_two_order_written")
+
+        _epoch_one_written: threading.Event
+        _epoch_two_order_written: threading.Event
+
+        def __init__(self) -> None:
+            self._epoch_one_written = threading.Event()
+            self._epoch_two_order_written = threading.Event()
+            super().__init__(
+                tuple(range(GLOBAL_BATCH_SIZE * 3)),
+                run_seed=RUN_SEED,
+                dataset_sha256=DATASET_SHA256,
+                config_sha256=CONFIG_SHA256,
+            )
+
+        def __setattr__(self, name: str, value: object) -> None:
+            # Recreate the former two-field cache publication deterministically.
+            # The atomic cache entry never enters these compatibility hooks.
+            if name == "_cached_epoch" and value == 1:
+                object.__setattr__(self, name, value)
+                self._epoch_one_written.set()
+                assert self._epoch_two_order_written.wait(timeout=5)
+                return
+            if name == "_cached_epoch" and value == 2:
+                assert self._epoch_one_written.wait(timeout=5)
+                object.__setattr__(self, name, value)
+                return
+            if (
+                name == "_cached_sample_order"
+                and threading.current_thread().name == "ledger-epoch-two"
+            ):
+                object.__setattr__(self, name, value)
+                self._epoch_two_order_written.set()
+                return
+            object.__setattr__(self, name, value)
+
+    ledger = FormerTwoFieldInterleavingLedger()
+    results: dict[int, tuple[int, ...]] = {}
+    errors: list[BaseException] = []
+
+    def calculate(epoch: int) -> None:
+        try:
+            results[epoch] = ledger.epoch_sample_ids(epoch)
+        except BaseException as error:  # pragma: no cover - asserted below
+            errors.append(error)
+
+    threads = (
+        threading.Thread(target=calculate, args=(1,), name="ledger-epoch-one"),
+        threading.Thread(target=calculate, args=(2,), name="ledger-epoch-two"),
+    )
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert results[1] == make_ledger().epoch_sample_ids(1)
+    assert results[2] == make_ledger().epoch_sample_ids(2)
+    assert ledger.plan(LedgerCursor(epoch=2, batch=0), world_size=4).sample_ids == (
+        make_ledger().plan(LedgerCursor(epoch=2, batch=0), world_size=4).sample_ids
+    )
+
+
+def test_warm_epoch_cache_preserves_copy_and_pickle_compatibility() -> None:
+    ledger = make_ledger()
+    expected = ledger.epoch_sample_ids(2)
+
+    restored_ledgers = (
+        copy.copy(ledger),
+        copy.deepcopy(ledger),
+        pickle.loads(pickle.dumps(ledger)),
+    )
+
+    for restored in restored_ledgers:
+        assert restored.epoch_sample_ids(2) == expected
+        assert restored.ledger_sha256 == ledger.ledger_sha256
 
 
 def test_batch_slots_do_not_depend_on_world_size() -> None:

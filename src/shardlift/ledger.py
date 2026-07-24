@@ -223,8 +223,7 @@ class DataLedger:
     """Deterministically maps an immutable sample universe to global batches."""
 
     __slots__ = (
-        "_cached_epoch",
-        "_cached_sample_order",
+        "_cached_permutation",
         "_config_sha256",
         "_dataset_sha256",
         "_ledger_sha256",
@@ -272,8 +271,7 @@ class DataLedger:
             }
         )
         self._ledger_sha256 = canonical_sha256(self._identity_record())
-        self._cached_epoch: int | None = None
-        self._cached_sample_order: tuple[int, ...] | None = None
+        self._cached_permutation: tuple[int, tuple[int, ...]] | None = None
 
     @property
     def sample_count(self) -> int:
@@ -311,8 +309,9 @@ class DataLedger:
         """Return the owned SHA-256 Fisher-Yates permutation for ``epoch``."""
 
         validated_epoch = _plain_int(epoch, name="epoch")
-        if self._cached_epoch == validated_epoch and self._cached_sample_order is not None:
-            return self._cached_sample_order
+        cached = self._cached_permutation
+        if cached is not None and cached[0] == validated_epoch:
+            return cached[1]
 
         positions = list(range(self.sample_count))
         counter = 0
@@ -325,8 +324,10 @@ class DataLedger:
             positions[upper], positions[selected] = positions[selected], positions[upper]
 
         sample_order = tuple(self._sample_ids[position] for position in positions)
-        self._cached_epoch = validated_epoch
-        self._cached_sample_order = sample_order
+        # Publish the epoch and its order as one CPython reference assignment.
+        # A lock would make this otherwise immutable object unsafe across fork
+        # and would break its existing copy/pickle behaviour.
+        self._cached_permutation = (validated_epoch, sample_order)
         return sample_order
 
     def plan(self, cursor: LedgerCursor, *, world_size: int) -> BatchPlan:

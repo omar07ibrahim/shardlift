@@ -555,8 +555,7 @@ def test_deep_inexact_and_forged_plan_fields_are_rejected() -> None:
 def test_changed_sample_universe_cannot_reuse_declared_ledger_identity() -> None:
     ledger = _ledger()
     object.__setattr__(ledger, "_sample_ids", tuple(reversed(ledger._sample_ids)))
-    object.__setattr__(ledger, "_cached_epoch", None)
-    object.__setattr__(ledger, "_cached_sample_order", None)
+    object.__setattr__(ledger, "_cached_permutation", None)
     forged_plan = ledger.plan(DataLedger.initial_cursor(), world_size=4)
 
     with pytest.raises(DemoLedgerError, match="declared identity"):
@@ -597,7 +596,7 @@ def test_changed_run_seed_is_detected_even_with_a_warm_epoch_cache() -> None:
 def test_clean_ledger_rejects_a_plan_from_a_corrupted_epoch_cache() -> None:
     ledger = _ledger()
     cached = ledger.epoch_sample_ids(0)
-    object.__setattr__(ledger, "_cached_sample_order", tuple(reversed(cached)))
+    object.__setattr__(ledger, "_cached_permutation", (0, tuple(reversed(cached))))
     forged_plan = ledger.plan(DataLedger.initial_cursor(), world_size=4)
 
     with pytest.raises(DemoLedgerError, match="trusted ledger validation"):

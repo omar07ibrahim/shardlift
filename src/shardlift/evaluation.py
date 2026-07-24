@@ -18,10 +18,12 @@ import math
 import os
 import struct
 from dataclasses import dataclass, field
-from typing import Final, cast
+from typing import TYPE_CHECKING, Final, cast
 
-import torch
-from torch.nn import functional
+if TYPE_CHECKING:
+    import torch
+
+    from shardlift.workload import FashionMNISTWorkload
 
 from shardlift.canonical import (
     CanonicalJSONError,
@@ -51,15 +53,7 @@ from shardlift.fashion_mnist import (
 )
 from shardlift.ledger import DataLedger
 from shardlift.model_spec import INPUT_FEATURES, OUTPUT_FEATURES, ModelSpec
-from shardlift.tensor_runtime import (
-    FashionMLP,
-    TensorRegistry,
-    configure_deterministic_torch,
-    load_model_chunks,
-    model_state_root,
-    tensor_to_f32le,
-)
-from shardlift.workload import NORMALIZATION_RULE, FashionMNISTWorkload
+from shardlift.workload_contract import NORMALIZATION_RULE
 
 EVALUATION_SCHEMA: Final = "shardlift.fashion-mnist.evaluation.v1"
 EVALUATION_BATCH_SIZE: Final = 256
@@ -273,6 +267,8 @@ def _snapshot_split(value: object, *, name: str, expected_name: str) -> FashionM
 
 
 def _snapshot_workload(workload: FashionMNISTWorkload) -> FashionMNISTWorkload:
+    from shardlift.workload import FashionMNISTWorkload
+
     if type(workload) is not FashionMNISTWorkload:
         raise EvaluationError("workload must be an exact FashionMNISTWorkload")
     try:
@@ -367,6 +363,8 @@ def _validate_workload_binding(
 
 
 def _require_logits(value: object, *, batch_size: int) -> torch.Tensor:
+    import torch
+
     if not isinstance(value, torch.Tensor):
         raise EvaluationError("model logits must be a torch.Tensor")
     device = getattr(value, "device", None)
@@ -391,6 +389,8 @@ def _batch_tensors(
     start: int,
     end: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    import torch
+
     batch_size = end - start
     pixel_start = start * INPUT_FEATURES
     pixel_end = end * INPUT_FEATURES
@@ -1132,6 +1132,18 @@ def evaluate_verified_checkpoint(
     supervisor's responsibility.  This function validates all trusted state
     before touching the cache, then invokes the fail-closed pinned loader.
     """
+    import torch
+    from torch.nn import functional
+
+    from shardlift.tensor_runtime import (
+        FashionMLP,
+        TensorRegistry,
+        configure_deterministic_torch,
+        load_model_chunks,
+        model_state_root,
+        tensor_to_f32le,
+    )
+
     rebuilt_workload = _snapshot_workload(workload)
     try:
         trusted_expectations = validate_recovery_inputs(expectations).expectations

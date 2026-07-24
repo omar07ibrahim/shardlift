@@ -12,8 +12,54 @@ from typing import Any
 import pytest
 
 import shardlift.cli as cli
+import shardlift.demo_artifacts as demo_artifacts
 import shardlift.demo_orchestrator as demo_orchestrator
+from shardlift.canonical import JSONValue, encode_canonical_json
 from shardlift.cli import build_parser, main
+
+
+def _verified_bundle_stub() -> SimpleNamespace:
+    evaluation = SimpleNamespace(
+        reference_evidence_sha256="b" * 64,
+        recovered_evidence_sha256="c" * 64,
+        reference_logits_sha256="0" * 64,
+        sample_count=10_000,
+        loss=1.25,
+        accuracy=0.5,
+        macro_f1=0.25,
+        exact_logits_match=True,
+    )
+    final = SimpleNamespace(
+        commit_sha256="e" * 64,
+        generation=3,
+        global_step=3,
+        logical_state_sha256="f" * 64,
+        world_size=3,
+    )
+    body = SimpleNamespace(
+        checkpoints=SimpleNamespace(
+            candidate_installed=True,
+            recovery_source="stale",
+            replayed_steps=0,
+            final=final,
+        ),
+        environment=SimpleNamespace(git_dirty=False, git_revision="1" * 40),
+        evaluation=evaluation,
+        fault=SimpleNamespace(
+            event=SimpleNamespace(
+                barrier=SimpleNamespace(value="commit-after-rename"),
+            )
+        ),
+        processes=SimpleNamespace(
+            recovery=SimpleNamespace(evidence_sha256="d" * 64),
+        ),
+    )
+    return SimpleNamespace(
+        audit=SimpleNamespace(body_sha256="a" * 64, body=body),
+        recovery_evidence=SimpleNamespace(
+            barrier=SimpleNamespace(value="commit-after-rename"),
+        ),
+    )
 
 
 def test_parser_has_stable_program_name() -> None:
@@ -50,6 +96,16 @@ def test_killer_demo_parser_exposes_only_the_two_frozen_barriers() -> None:
     assert arguments.timeout_seconds == 60.0
     assert arguments.repository is None
     assert arguments.expected_revision is None
+
+
+def test_verify_bundle_parser_requires_one_normalized_absolute_directory() -> None:
+    arguments = build_parser().parse_args(["verify-bundle", "--bundle-directory", "/tmp/evidence"])
+
+    assert arguments.command == "verify-bundle"
+    assert arguments.bundle_directory == "/tmp/evidence"
+    with pytest.raises(SystemExit) as error:
+        main(["verify-bundle", "--bundle-directory", "relative"])
+    assert error.value.code == 2
 
 
 def test_argument_converters_fail_closed_and_return_exact_values(
@@ -170,6 +226,81 @@ def test_killer_demo_internal_dispatch_emits_one_canonical_success_record(
         "run_directory": "/tmp/run",
         "status": "ok",
     }
+
+
+def test_verify_bundle_emits_one_path_free_canonical_structural_summary(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bundle = _verified_bundle_stub()
+    observed: list[Path] = []
+
+    def verify(directory: Path) -> SimpleNamespace:
+        observed.append(directory)
+        return bundle
+
+    monkeypatch.setattr(demo_artifacts, "verify_bundle", verify)
+    arguments = build_parser().parse_args(
+        ["verify-bundle", "--bundle-directory", "/tmp/private-evidence"]
+    )
+
+    assert cli._run_verify_bundle(arguments) == 0
+
+    expected: dict[str, JSONValue] = {
+        "evidence": {
+            "audit_body_sha256": "a" * 64,
+            "recovered_evaluation_sha256": "c" * 64,
+            "recovery_evidence_sha256": "d" * 64,
+            "reference_evaluation_sha256": "b" * 64,
+        },
+        "recorded_fault": {
+            "barrier": "commit-after-rename",
+            "candidate_installed": True,
+            "recovery_source": "stale",
+            "replayed_steps": 0,
+        },
+        "recorded_final_checkpoint": {
+            "commit_sha256": "e" * 64,
+            "generation": 3,
+            "global_step": 3,
+            "logical_state_sha256": "f" * 64,
+            "world_size": 3,
+        },
+        "recorded_evaluation": {
+            "accuracy_binary64": (0.5).hex(),
+            "exact_logits_match": True,
+            "loss_binary64": (1.25).hex(),
+            "macro_f1_binary64": (0.25).hex(),
+            "probe_logits_sha256": "0" * 64,
+            "sample_count": 10_000,
+        },
+        "recorded_source": {
+            "git_dirty": False,
+            "git_revision": "1" * 40,
+        },
+        "schema": "shardlift.verify-bundle.summary.v1",
+        "status": "ok",
+        "verification": {
+            "authenticity": "not-established",
+            "canonical_bytes": True,
+            "cross_record_bindings": True,
+            "freshness": "not-established",
+            "local_file_identity_stable": True,
+            "ml_provenance": "not-recomputed",
+            "rollback_resistance": "not-established",
+            "scope": "structural",
+        },
+    }
+    captured = capsys.readouterr()
+    assert observed == [Path("/tmp/private-evidence")]
+    assert captured.out == encode_canonical_json(expected).decode("utf-8") + "\n"
+    assert captured.err == ""
+    assert "/tmp/private-evidence" not in captured.out
+
+
+def test_verify_bundle_internal_dispatch_rejects_incomplete_namespace() -> None:
+    with pytest.raises(RuntimeError, match="arguments are incomplete"):
+        cli._run_verify_bundle(argparse.Namespace())
 
 
 def test_killer_demo_dispatch_binds_an_explicit_source_checkout(
@@ -302,6 +433,42 @@ def test_runtime_failure_is_bounded_sanitized_and_keeps_stdout_empty(
     assert len(captured.err.encode()) < 600
 
 
+def test_verify_bundle_keyboard_interrupt_has_a_distinct_exit_status(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def interrupt(_arguments: object) -> int:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "_run_verify_bundle", interrupt)
+
+    result = main(("verify-bundle", "--bundle-directory", "/tmp/evidence"))
+
+    captured = capsys.readouterr()
+    assert result == 130
+    assert captured.out == ""
+    assert captured.err == "shardlift: verify-bundle interrupted\n"
+
+
+def test_verify_bundle_failure_is_bounded_sanitized_and_keeps_stdout_empty(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    def fail(_arguments: object) -> int:
+        raise ValueError("broken\nbundle\t" + "x" * 2_000)
+
+    monkeypatch.setattr(cli, "_run_verify_bundle", fail)
+
+    result = main(("verify-bundle", "--bundle-directory", "/tmp/evidence"))
+
+    captured = capsys.readouterr()
+    assert result == 1
+    assert captured.out == ""
+    assert captured.err.startswith("shardlift: verify-bundle failed: broken bundle ")
+    assert "\t" not in captured.err
+    assert len(captured.err.encode()) < 600
+
+
 def test_version_path_is_torch_free_in_an_isolated_interpreter() -> None:
     script = """
 import sys
@@ -321,4 +488,27 @@ print("torch" in sys.modules)
     )
 
     assert completed.stdout == "shardlift 0.1.0.dev0\nFalse\n"
+    assert completed.stderr == ""
+
+
+def test_verify_bundle_help_is_torch_free_in_an_isolated_interpreter() -> None:
+    script = """
+import sys
+from shardlift.cli import main
+try:
+    main(["verify-bundle", "--help"])
+except SystemExit as error:
+    assert error.code == 0
+print("torch" in sys.modules)
+"""
+
+    completed = subprocess.run(
+        (sys.executable, "-I", "-B", "-c", script),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert completed.stdout.endswith("False\n")
+    assert "Verify canonical bytes" in completed.stdout
     assert completed.stderr == ""

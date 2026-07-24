@@ -40,8 +40,8 @@ from shardlift.ledger import (
     SLOT_SIZE,
 )
 from shardlift.model_spec import INPUT_FEATURES, OUTPUT_FEATURES, ModelSpec
+from shardlift.workload_contract import NORMALIZATION_RULE
 
-NORMALIZATION_RULE: Final = "uint8-to-owning-cpu-float32-div-255-no-mean-no-std-v1"
 SUBSET_RULE: Final = "explicit-ordered-unique-sample-ids-v1"
 SLOT_ASSIGNMENT_RULE: Final = "slot-index-mod-world-size-v1"
 WORKLOAD_SCHEMA_VERSION: Final = 1

@@ -9,7 +9,12 @@ import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
+
+from shardlift.canonical import JSONValue, encode_canonical_json
+
+if TYPE_CHECKING:
+    from shardlift.demo_artifacts import DemoArtifactBundle
 
 _DEMO_BARRIERS: Final = (
     "commit-after-file-fsync",
@@ -18,6 +23,9 @@ _DEMO_BARRIERS: Final = (
 _DEFAULT_TIMEOUT_SECONDS: Final = 60.0
 _MAX_ERROR_BYTES: Final = 512
 _MAX_PATH_BYTES: Final = 4_096
+_VERIFY_BUNDLE_SUMMARY_MAX_BYTES: Final = 4 * 1_024
+_VERIFY_BUNDLE_SUMMARY_MAX_DEPTH: Final = 3
+_VERIFY_BUNDLE_SUMMARY_MAX_ITEMS: Final = 64
 _LOWER_HEX: Final = frozenset("0123456789abcdef")
 
 
@@ -101,6 +109,20 @@ def build_parser() -> argparse.ArgumentParser:
         type=_revision_argument,
         help="full lowercase Git commit expected at --repository",
     )
+    verifier = commands.add_parser(
+        "verify-bundle",
+        help="structurally verify one persisted killer-demo evidence bundle",
+        description=(
+            "Verify canonical bytes, local file identities, digests, and cross-record bindings "
+            "without recomputing ML results"
+        ),
+    )
+    verifier.add_argument(
+        "--bundle-directory",
+        required=True,
+        type=_absolute_path_argument,
+        help="normalized absolute path containing the four committed evidence files",
+    )
     return parser
 
 
@@ -169,19 +191,99 @@ def _run_killer_demo(arguments: argparse.Namespace, argv: tuple[str, ...]) -> in
     return 0
 
 
+def _verify_bundle_summary(bundle: DemoArtifactBundle) -> dict[str, JSONValue]:
+    body = bundle.audit.body
+    checkpoints = body.checkpoints
+    evaluation = body.evaluation
+    return {
+        "evidence": {
+            "audit_body_sha256": bundle.audit.body_sha256,
+            "recovered_evaluation_sha256": evaluation.recovered_evidence_sha256,
+            "recovery_evidence_sha256": body.processes.recovery.evidence_sha256,
+            "reference_evaluation_sha256": evaluation.reference_evidence_sha256,
+        },
+        "recorded_fault": {
+            "barrier": bundle.recovery_evidence.barrier.value,
+            "candidate_installed": checkpoints.candidate_installed,
+            "recovery_source": checkpoints.recovery_source,
+            "replayed_steps": checkpoints.replayed_steps,
+        },
+        "recorded_final_checkpoint": {
+            "commit_sha256": checkpoints.final.commit_sha256,
+            "generation": checkpoints.final.generation,
+            "global_step": checkpoints.final.global_step,
+            "logical_state_sha256": checkpoints.final.logical_state_sha256,
+            "world_size": checkpoints.final.world_size,
+        },
+        "recorded_evaluation": {
+            "accuracy_binary64": evaluation.accuracy.hex(),
+            "exact_logits_match": evaluation.exact_logits_match,
+            "loss_binary64": evaluation.loss.hex(),
+            "macro_f1_binary64": evaluation.macro_f1.hex(),
+            "probe_logits_sha256": evaluation.reference_logits_sha256,
+            "sample_count": evaluation.sample_count,
+        },
+        "recorded_source": {
+            "git_dirty": body.environment.git_dirty,
+            "git_revision": body.environment.git_revision,
+        },
+        "schema": "shardlift.verify-bundle.summary.v1",
+        "status": "ok",
+        "verification": {
+            "authenticity": "not-established",
+            "canonical_bytes": True,
+            "cross_record_bindings": True,
+            "freshness": "not-established",
+            "local_file_identity_stable": True,
+            "ml_provenance": "not-recomputed",
+            "rollback_resistance": "not-established",
+            "scope": "structural",
+        },
+    }
+
+
+def _run_verify_bundle(arguments: argparse.Namespace) -> int:
+    # Keep the bundle implementation behind successful argument parsing so
+    # core help/version remain minimal and optional-runtime independent.
+    from shardlift.demo_artifacts import verify_bundle
+
+    bundle_directory = getattr(arguments, "bundle_directory", None)
+    if type(bundle_directory) is not str:
+        raise RuntimeError("parsed verify-bundle arguments are incomplete")
+    bundle = verify_bundle(Path(bundle_directory))
+    encoded = encode_canonical_json(
+        _verify_bundle_summary(bundle),
+        max_bytes=_VERIFY_BUNDLE_SUMMARY_MAX_BYTES,
+        max_depth=_VERIFY_BUNDLE_SUMMARY_MAX_DEPTH,
+        max_items=_VERIFY_BUNDLE_SUMMARY_MAX_ITEMS,
+    )
+    sys.stdout.write(encoded.decode("utf-8"))
+    sys.stdout.write("\n")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command-line interface."""
     selected_argv = tuple(sys.argv[1:] if argv is None else argv)
     arguments = build_parser().parse_args(selected_argv)
     if arguments.command is None:
         return 0
-    if arguments.command != "killer-demo":  # pragma: no cover - argparse owns this set
-        raise RuntimeError("parsed an unsupported command")
-    try:
-        return _run_killer_demo(arguments, selected_argv)
-    except KeyboardInterrupt:
-        sys.stderr.write("shardlift: killer-demo interrupted; partial run directory retained\n")
-        return 130
-    except Exception as error:
-        sys.stderr.write(f"shardlift: killer-demo failed: {_error_text(error)}\n")
-        return 1
+    if arguments.command == "killer-demo":
+        try:
+            return _run_killer_demo(arguments, selected_argv)
+        except KeyboardInterrupt:
+            sys.stderr.write("shardlift: killer-demo interrupted; partial run directory retained\n")
+            return 130
+        except Exception as error:
+            sys.stderr.write(f"shardlift: killer-demo failed: {_error_text(error)}\n")
+            return 1
+    if arguments.command == "verify-bundle":
+        try:
+            return _run_verify_bundle(arguments)
+        except KeyboardInterrupt:
+            sys.stderr.write("shardlift: verify-bundle interrupted\n")
+            return 130
+        except Exception as error:
+            sys.stderr.write(f"shardlift: verify-bundle failed: {_error_text(error)}\n")
+            return 1
+    raise RuntimeError("parsed an unsupported command")  # pragma: no cover - argparse owns this set

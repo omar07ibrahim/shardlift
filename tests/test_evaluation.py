@@ -15,6 +15,7 @@ from helpers.checkpoint_fixture import make_candidate, make_latest
 from torch.nn import functional as torch_functional
 
 import shardlift.evaluation as evaluation_module
+import shardlift.tensor_runtime as tensor_runtime_module
 from shardlift.canonical import JSONValue, decode_canonical_json, encode_canonical_json
 from shardlift.checkpoint_authority import (
     CheckpointCandidate,
@@ -396,8 +397,12 @@ def _install_tiny_evaluation_boundary(
             else pytest.fail("unexpected dataset snapshot")
         ),
     )
-    monkeypatch.setattr(evaluation_module, "configure_deterministic_torch", lambda seed: None)
-    monkeypatch.setattr(evaluation_module, "FashionMLP", lambda *, seed: selected_model)
+    monkeypatch.setattr(
+        tensor_runtime_module,
+        "configure_deterministic_torch",
+        lambda seed: None,
+    )
+    monkeypatch.setattr(tensor_runtime_module, "FashionMLP", lambda *, seed: selected_model)
 
     class RegistryFactory:
         @staticmethod
@@ -405,14 +410,14 @@ def _install_tiny_evaluation_boundary(
             assert actual_model is selected_model
             return registry
 
-    monkeypatch.setattr(evaluation_module, "TensorRegistry", RegistryFactory)
+    monkeypatch.setattr(tensor_runtime_module, "TensorRegistry", RegistryFactory)
     monkeypatch.setattr(
-        evaluation_module,
+        tensor_runtime_module,
         "load_model_chunks",
         lambda actual_model, actual_registry, chunks: None,
     )
     monkeypatch.setattr(
-        evaluation_module,
+        tensor_runtime_module,
         "model_state_root",
         lambda actual_model, actual_registry: (
             expected_model_root if loaded_model_root is None else loaded_model_root
@@ -1176,7 +1181,7 @@ def test_evaluation_normalizes_runtime_state_loading_failure(
         del args
         raise failure
 
-    monkeypatch.setattr(evaluation_module, "load_model_chunks", fail_load_model)
+    monkeypatch.setattr(tensor_runtime_module, "load_model_chunks", fail_load_model)
 
     with pytest.raises(EvaluationError, match="could not be loaded") as caught:
         evaluate_verified_checkpoint(head, expectations, workload, _CACHE_PATH)

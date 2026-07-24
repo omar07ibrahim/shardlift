@@ -7,6 +7,8 @@ import os
 import secrets
 import stat
 import struct
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -44,7 +46,7 @@ from shardlift.audit import (
     killer_demo_fault_transcript,
     killer_demo_session_id,
 )
-from shardlift.canonical import JSONValue, encode_canonical_json
+from shardlift.canonical import JSONValue, decode_canonical_json, encode_canonical_json
 from shardlift.checkpoint_faults import CheckpointBarrier
 from shardlift.checkpoint_fs import CheckpointOperationError, PinnedCheckpointRoot
 from shardlift.checkpoint_write_io import (
@@ -59,6 +61,7 @@ from shardlift.checkpoint_write_io import (
 from shardlift.checkpoint_write_io import (
     install_immutable as production_install_immutable,
 )
+from shardlift.cli import _verify_bundle_summary
 from shardlift.demo_artifacts import (
     AUDIT_FILENAME,
     RECOVERED_EVALUATION_FILENAME,
@@ -621,6 +624,71 @@ def test_round_trip_uses_exact_names_private_modes_and_immutable_marker(
     assert verify_bundle(directory) == bundle
     with pytest.raises(DemoArtifactCollisionError, match="already contains an audit marker"):
         publish_bundle(directory, bundle)
+
+
+def test_verified_bundle_summary_is_structural_path_free_and_user_facing(
+    tmp_path: Path,
+    bundle: DemoArtifactBundle,
+) -> None:
+    directory = _private_directory(tmp_path)
+    publish_bundle(directory, bundle)
+
+    summary = _verify_bundle_summary(verify_bundle(directory))
+    fault = cast(dict[str, JSONValue], summary["recorded_fault"])
+    verification = cast(dict[str, JSONValue], summary["verification"])
+    encoded = encode_canonical_json(summary)
+
+    assert fault == {
+        "barrier": "commit-after-file-fsync",
+        "candidate_installed": False,
+        "recovery_source": "current",
+        "replayed_steps": 1,
+    }
+    assert verification["scope"] == "structural"
+    assert verification["ml_provenance"] == "not-recomputed"
+    assert verification["authenticity"] == "not-established"
+    assert verification["freshness"] == "not-established"
+    assert verification["rollback_resistance"] == "not-established"
+    assert verification["local_file_identity_stable"] is True
+    assert os.fsencode(directory) not in encoded
+
+
+def test_verify_bundle_command_runs_with_torch_import_blocked(
+    tmp_path: Path,
+    bundle: DemoArtifactBundle,
+) -> None:
+    directory = _private_directory(tmp_path)
+    publish_bundle(directory, bundle)
+    script = """
+import importlib.abc
+import sys
+
+class BlockTorch(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        del path, target
+        if fullname == "torch" or fullname.startswith("torch."):
+            raise ModuleNotFoundError("torch imports are blocked in this core-only check")
+        return None
+
+assert "torch" not in sys.modules
+sys.meta_path.insert(0, BlockTorch())
+from shardlift.cli import main
+result = main(["verify-bundle", "--bundle-directory", sys.argv[1]])
+assert "torch" not in sys.modules
+raise SystemExit(result)
+"""
+
+    completed = subprocess.run(
+        (sys.executable, "-I", "-B", "-c", script, os.fspath(directory)),
+        check=True,
+        capture_output=True,
+    )
+
+    assert completed.stderr == b""
+    assert completed.stdout.endswith(b"\n")
+    assert completed.stdout.count(b"\n") == 1
+    summary = decode_canonical_json(completed.stdout[:-1])
+    assert cast(dict[str, JSONValue], summary)["status"] == "ok"
 
 
 def test_audit_is_installed_last(

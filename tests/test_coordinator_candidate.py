@@ -388,8 +388,7 @@ def test_context_rejects_mutated_ledger_semantics_and_registry_digest() -> None:
     encoded = encode_prepared_candidate(candidate, expectations)
 
     object.__setattr__(expectations.ledger, "_sample_ids", tuple(range(96, 192)))
-    object.__setattr__(expectations.ledger, "_cached_epoch", None)
-    object.__setattr__(expectations.ledger, "_cached_sample_order", None)
+    object.__setattr__(expectations.ledger, "_cached_permutation", None)
     with pytest.raises(CoordinatorCandidateError, match="ledger cached identity"):
         decode_prepared_candidate(encoded, expectations)
 

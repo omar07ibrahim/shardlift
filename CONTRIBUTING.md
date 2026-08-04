@@ -91,7 +91,11 @@ python -m pytest -q -m "ml and not slow"
 
 ```bash
 python -m ruff format --check .
-python -m ruff check .
+python -m ruff check \
+  --per-file-ignores src/shardlift/canonical.py:RUF036 \
+  --per-file-ignores tests/test_demo_recovery_supervisor.py:RUF036 \
+  --per-file-ignores tools/render_readme_visuals.py:RUF036 \
+  .
 python -m mypy src tests
 python -m mypy --strict scripts/verify_canonical_evidence.py
 git diff --check

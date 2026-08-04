@@ -306,7 +306,7 @@ a substitute for the canonical wheel boundary.
 | --- | --- | --- |
 | Fast deterministic | `python -m pytest -q -m "not process and not ml and not slow"` | codecs, schemas, validation, placement, and pure checkpoint logic |
 | Local non-slow | `python -m pytest -q -m "not slow"` | normal unit, bounded process, and ML handoff lane |
-| Format and lint | `python -m ruff format --check .` and `python -m ruff check .` | mechanical style and static lint |
+| Format and lint | `python -m ruff format --check .` and the scoped command in [`CONTRIBUTING.md`](CONTRIBUTING.md#static-checks) | mechanical style and static lint; `RUF036` is waived only for three evidence-bound files |
 | Strict typing | `python -m mypy src tests` | strict package and test typing |
 | Branch coverage | `python -m pytest -q --cov=shardlift --cov-report=term-missing` | full branch-aware suite with the configured 95% threshold |
 | Visual freshness | `python -B tools/render_readme_visuals.py check` | exact evidence inventory, runtime-source binding, deterministic render, and manifest |

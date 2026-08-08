@@ -1,16 +1,17 @@
-name: README media candidate
+name: README media
 
 on:
+  pull_request:
   push:
     branches:
-      - feat/verified-recovery-evidence
+      - main
 
 permissions:
   actions: read
   contents: read
 
 concurrency:
-  group: readme-media-candidate-${{ github.ref }}
+  group: readme-media-${{ github.ref }}
   cancel-in-progress: false
 
 env:
@@ -20,15 +21,15 @@ env:
 
 jobs:
   render:
-    name: Render exact-head README media candidate
-    runs-on: ubuntu-latest
+    name: Render and verify exact-event README media
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
       artifact-name: ${{ steps.identity.outputs.name }}
     steps:
-      - name: Check out the immutable pushed revision
+      - name: Check out the immutable event revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
@@ -38,12 +39,17 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.14.4"
-      - name: Assert exact-head clean checkout
+      - name: Assert exact-event clean checkout
         shell: bash
         run: |
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = "omar07ibrahim/shardlift"
-          test "$GITHUB_REF" = "refs/heads/feat/verified-recovery-evidence"
+          if test "$GITHUB_EVENT_NAME" = "push"; then
+            test "$GITHUB_REF" = "refs/heads/main"
+          else
+            test "$GITHUB_EVENT_NAME" = "pull_request"
+            [[ "$GITHUB_REF" =~ ^refs/pull/[1-9][0-9]*/merge$ ]]
+          fi
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-parse --show-toplevel)" = "$GITHUB_WORKSPACE"
@@ -74,36 +80,32 @@ jobs:
           python -I -B scripts/verify_readme_media.py \
             --repository "$GITHUB_WORKSPACE" \
             --directory "$first"
-      - name: Compare committed media when present
+      - name: Require exact committed media
         shell: bash
         run: |
           set -euo pipefail
           committed="$GITHUB_WORKSPACE/docs/visuals/media"
           candidate="$RUNNER_TEMP/shardlift-readme-media-first"
-          if test -e "$committed"; then
-            test ! -L "$committed"
-            test -d "$committed"
-            python -I -B tools/render_readme_media.py check \
-              --repository "$GITHUB_WORKSPACE" \
-              --media-directory "$committed"
-            python -I -B scripts/verify_readme_media.py \
-              --repository "$GITHUB_WORKSPACE" \
-              --directory "$committed"
-            for name in crash-recovery-workflow.gif manifest.sha256.json terminal-transcript.png; do
-              cmp --silent "$candidate/$name" "$committed/$name"
-            done
-          else
-            test ! -L "$committed"
-          fi
+          test ! -L "$committed"
+          test -d "$committed"
+          python -I -B tools/render_readme_media.py check \
+            --repository "$GITHUB_WORKSPACE" \
+            --media-directory "$committed"
+          python -I -B scripts/verify_readme_media.py \
+            --repository "$GITHUB_WORKSPACE" \
+            --directory "$committed"
+          for name in crash-recovery-workflow.gif manifest.sha256.json terminal-transcript.png; do
+            cmp --silent "$candidate/$name" "$committed/$name"
+          done
           test "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" = ""
       - name: Define the immutable artifact identity
         id: identity
         shell: bash
         run: |
           set -euo pipefail
-          name="shardlift-readme-media-candidate-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
+          name="shardlift-readme-media-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
           printf 'name=%s\n' "$name" >> "$GITHUB_OUTPUT"
-      - name: Upload the exact candidate
+      - name: Upload the exact render
         id: upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -127,10 +129,10 @@ jobs:
     name: Independently audit uploaded README media
     needs:
       - render
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - name: Check out the immutable pushed revision
+      - name: Check out the immutable event revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
@@ -149,13 +151,18 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = "omar07ibrahim/shardlift"
-          test "$GITHUB_REF" = "refs/heads/feat/verified-recovery-evidence"
+          if test "$GITHUB_EVENT_NAME" = "push"; then
+            test "$GITHUB_REF" = "refs/heads/main"
+          else
+            test "$GITHUB_EVENT_NAME" = "pull_request"
+            [[ "$GITHUB_REF" =~ ^refs/pull/[1-9][0-9]*/merge$ ]]
+          fi
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" = ""
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
           [[ "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           test "$ARTIFACT_NAME" = \
-            "shardlift-readme-media-candidate-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
+            "shardlift-readme-media-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
       - name: Download the uploaded artifact by immutable ID
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -181,13 +188,9 @@ jobs:
             cmp --silent "$downloaded/$name" "$reproduced/$name"
           done
           committed="$GITHUB_WORKSPACE/docs/visuals/media"
-          if test -e "$committed"; then
-            test ! -L "$committed"
-            test -d "$committed"
-            for name in crash-recovery-workflow.gif manifest.sha256.json terminal-transcript.png; do
-              cmp --silent "$downloaded/$name" "$committed/$name"
-            done
-          else
-            test ! -L "$committed"
-          fi
+          test ! -L "$committed"
+          test -d "$committed"
+          for name in crash-recovery-workflow.gif manifest.sha256.json terminal-transcript.png; do
+            cmp --silent "$downloaded/$name" "$committed/$name"
+          done
           test "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" = ""

@@ -1,0 +1,193 @@
+name: README media candidate
+
+on:
+  push:
+    branches:
+      - feat/verified-recovery-evidence
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: readme-media-candidate-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONNOUSERSITE: "1"
+  PYTHONSAFEPATH: "1"
+
+jobs:
+  render:
+    name: Render exact-head README media candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
+      artifact-name: ${{ steps.identity.outputs.name }}
+    steps:
+      - name: Check out the immutable pushed revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Set up CPython 3.14
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14.4"
+      - name: Assert exact-head clean checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "omar07ibrahim/shardlift"
+          test "$GITHUB_REF" = "refs/heads/feat/verified-recovery-evidence"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse --show-toplevel)" = "$GITHUB_WORKSPACE"
+          test "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" = ""
+          test "$(python -c 'import platform; print(platform.python_version())')" = "3.14.4"
+      - name: Render the candidate twice
+        shell: bash
+        run: |
+          set -euo pipefail
+          first="$RUNNER_TEMP/shardlift-readme-media-first"
+          second="$RUNNER_TEMP/shardlift-readme-media-second"
+          test ! -e "$first"
+          test ! -e "$second"
+          python -I -B tools/render_readme_media.py candidate \
+            --repository "$GITHUB_WORKSPACE" \
+            --expected-revision "$GITHUB_SHA" \
+            --output-directory "$first"
+          python -I -B tools/render_readme_media.py candidate \
+            --repository "$GITHUB_WORKSPACE" \
+            --expected-revision "$GITHUB_SHA" \
+            --output-directory "$second"
+          expected=$'crash-recovery-workflow.gif\nmanifest.sha256.json\nterminal-transcript.png'
+          test "$(find "$first" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort)" = "$expected"
+          test "$(find "$second" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort)" = "$expected"
+          for name in crash-recovery-workflow.gif manifest.sha256.json terminal-transcript.png; do
+            cmp --silent "$first/$name" "$second/$name"
+          done
+          python -I -B scripts/verify_readme_media.py \
+            --repository "$GITHUB_WORKSPACE" \
+            --directory "$first"
+      - name: Compare committed media when present
+        shell: bash
+        run: |
+          set -euo pipefail
+          committed="$GITHUB_WORKSPACE/docs/visuals/media"
+          candidate="$RUNNER_TEMP/shardlift-readme-media-first"
+          if test -e "$committed"; then
+            test ! -L "$committed"
+            test -d "$committed"
+            python -I -B tools/render_readme_media.py check \
+              --repository "$GITHUB_WORKSPACE" \
+              --media-directory "$committed"
+            python -I -B scripts/verify_readme_media.py \
+              --repository "$GITHUB_WORKSPACE" \
+              --directory "$committed"
+            for name in crash-recovery-workflow.gif manifest.sha256.json terminal-transcript.png; do
+              cmp --silent "$candidate/$name" "$committed/$name"
+            done
+          else
+            test ! -L "$committed"
+          fi
+          test "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" = ""
+      - name: Define the immutable artifact identity
+        id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="shardlift-readme-media-candidate-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
+          printf 'name=%s\n' "$name" >> "$GITHUB_OUTPUT"
+      - name: Upload the exact candidate
+        id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ steps.identity.outputs.name }}
+          path: ${{ runner.temp }}/shardlift-readme-media-first/
+          if-no-files-found: error
+          include-hidden-files: false
+          compression-level: 0
+          retention-days: 14
+      - name: Validate upload identity
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.upload.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$ARTIFACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+
+  audit:
+    name: Independently audit uploaded README media
+    needs:
+      - render
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the immutable pushed revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Set up CPython 3.14
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.14.4"
+      - name: Assert audit identity
+        shell: bash
+        env:
+          ARTIFACT_ID: ${{ needs.render.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ needs.render.outputs.artifact-digest }}
+          ARTIFACT_NAME: ${{ needs.render.outputs.artifact-name }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "omar07ibrahim/shardlift"
+          test "$GITHUB_REF" = "refs/heads/feat/verified-recovery-evidence"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" = ""
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$ARTIFACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$ARTIFACT_NAME" = \
+            "shardlift-readme-media-candidate-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
+      - name: Download the uploaded artifact by immutable ID
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.render.outputs.artifact-id }}
+          path: ${{ runner.temp }}/shardlift-readme-media-audit
+      - name: Independently audit and reproduce the uploaded bytes
+        shell: bash
+        run: |
+          set -euo pipefail
+          downloaded="$RUNNER_TEMP/shardlift-readme-media-audit"
+          reproduced="$RUNNER_TEMP/shardlift-readme-media-reproduced"
+          expected=$'crash-recovery-workflow.gif\nmanifest.sha256.json\nterminal-transcript.png'
+          test "$(find "$downloaded" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | sort)" = "$expected"
+          python -I -B scripts/verify_readme_media.py \
+            --repository "$GITHUB_WORKSPACE" \
+            --directory "$downloaded"
+          test ! -e "$reproduced"
+          python -I -B tools/render_readme_media.py candidate \
+            --repository "$GITHUB_WORKSPACE" \
+            --expected-revision "$GITHUB_SHA" \
+            --output-directory "$reproduced"
+          for name in crash-recovery-workflow.gif manifest.sha256.json terminal-transcript.png; do
+            cmp --silent "$downloaded/$name" "$reproduced/$name"
+          done
+          committed="$GITHUB_WORKSPACE/docs/visuals/media"
+          if test -e "$committed"; then
+            test ! -L "$committed"
+            test -d "$committed"
+            for name in crash-recovery-workflow.gif manifest.sha256.json terminal-transcript.png; do
+              cmp --silent "$downloaded/$name" "$committed/$name"
+            done
+          else
+            test ! -L "$committed"
+          fi
+          test "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" = ""

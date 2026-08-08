@@ -6,6 +6,25 @@ ShardLift is a Linux-only crash-consistency lab for sharded training state. Its
 four workers to three (`W4 -> W3`), continues training, and records bounded state and
 evaluation evidence beside an uninterrupted reference.
 
+[![Six-frame evidence-derived ShardLift workflow across both retained crash barriers](docs/visuals/media/crash-recovery-workflow.gif)](docs/visuals/media/crash-recovery-workflow.gif)
+
+*Evidence-derived six-frame workflow from the two retained local run records: the recorded
+real `SIGKILL`, commit-record installation boundary, fresh recovery choice, batch replay or
+no replay, offline `W4 -> W3` resharding, and final checkpoint. It plays once. It is not an
+OS capture, a fresh run, canonical release evidence, or a benchmark.*
+
+## Reader map
+
+| Reader need | Where to look |
+| --- | --- |
+| **Setup** | [Prerequisites and setup](#prerequisites-and-setup) and [Run and inspect](#run-and-inspect) |
+| **Core workflow** | [What a successful killer-demo run is configured to verify](#what-a-successful-killer-demo-run-is-configured-to-verify) |
+| **Key capabilities** | [State continuity](#state-continuity) and the [evidence bundle](#evidence-bundle) |
+| **Hard technical decisions** | [Implemented architecture](#implemented-architecture) |
+| **Results** | [Recorded local outcomes](#recorded-local-outcomes) |
+| **Reproducibility** | [Tests and reproducibility](#tests-and-reproducibility) |
+| **Explicit claim boundaries** | [Evidence status](#evidence-status) and [Limitations and nonclaims](#limitations-and-nonclaims) |
+
 ## Evidence status
 
 > **Local evidence, not release evidence.** The captured and mixed-evidence visuals use
@@ -37,7 +56,9 @@ Reader-facing evidence:
 - [sanitized two-run capture](docs/visuals/evidence/local-capture.json);
 - [exact file-fsync `verify-bundle` JSON](docs/visuals/evidence/commit-after-file-fsync.verify.json);
 - [exact rename `verify-bundle` JSON](docs/visuals/evidence/commit-after-rename.verify.json); and
-- [generated inventory and SHA-256 manifest](docs/visuals/generated/manifest.sha256.json).
+- [generated inventory and SHA-256 manifest](docs/visuals/generated/manifest.sha256.json); and
+- [adopted PNG/GIF manifest](docs/visuals/media/manifest.sha256.json), which binds all seven
+  source inputs, both binary outputs, raster-pixel digests, and all six GIF fact records.
 
 ## Run and inspect
 
@@ -79,11 +100,25 @@ Structurally verify either completed bundle without mutating it:
 shardlift verify-bundle --bundle-directory "$RUN_DIRECTORY"
 ```
 
-Check that the committed evidence and every generated visual still match the captured
-runtime source and renderer:
+[![Evidence-derived raster of normalized ShardLift verify-bundle output for both retained crash barriers](docs/visuals/media/terminal-transcript.png)](docs/visuals/media/terminal-transcript.png)
+
+*Evidence-derived raster of the committed path-free `verify-bundle` transcript. It shows
+structural status, installation and recovery choice, replay count, final W3 checkpoint, and
+recorded exact-logit equality for each retained run. It is not a terminal screenshot and
+does not independently recompute ML or installed-package provenance.*
+
+Check that the committed evidence, generated SVGs, and adopted PNG/GIF still match their
+source bytes and production renderers, then run the separate standard-library raster
+auditor:
 
 ```bash
 python -B tools/render_readme_visuals.py check
+python -I -B tools/render_readme_media.py check \
+  --repository "$REPOSITORY" \
+  --media-directory "$REPOSITORY/docs/visuals/media"
+python -I -B scripts/verify_readme_media.py \
+  --repository "$REPOSITORY" \
+  --directory "$REPOSITORY/docs/visuals/media"
 ```
 
 [![Normalized ShardLift verify-bundle output for both retained crash barriers](docs/visuals/generated/terminal-evidence.svg)](docs/visuals/generated/terminal-evidence.svg)
@@ -310,6 +345,7 @@ a substitute for the canonical wheel boundary.
 | Strict typing | `python -m mypy src tests` | strict package and test typing |
 | Branch coverage | `python -m pytest -q --cov=shardlift --cov-report=term-missing` | full branch-aware suite with the configured 95% threshold |
 | Visual freshness | `python -B tools/render_readme_visuals.py check` | exact evidence inventory, runtime-source binding, deterministic render, and manifest |
+| Adopted PNG/GIF | `python -I -B tools/render_readme_media.py check --repository . --media-directory docs/visuals/media` plus `python -I -B scripts/verify_readme_media.py --repository . --directory docs/visuals/media` | production byte replay plus independent PNG/GIF, pixel, manifest, and frame-fact verification |
 | Wheel | `python -m build --sdist --wheel --outdir dist` | distribution boundary |
 
 Also run:

@@ -121,7 +121,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
-          [[ "$ARTIFACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
 
   audit:
     name: Independently audit uploaded README media
@@ -153,7 +153,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git status --porcelain=v1 --untracked-files=normal --ignore-submodules=none)" = ""
           [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
-          [[ "$ARTIFACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           test "$ARTIFACT_NAME" = \
             "shardlift-readme-media-candidate-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT"
       - name: Download the uploaded artifact by immutable ID

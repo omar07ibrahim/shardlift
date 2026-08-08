@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+
 from scripts import verify_readme_media as auditor
 from tools import render_readme_media as media
 

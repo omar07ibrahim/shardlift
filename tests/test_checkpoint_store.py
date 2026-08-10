@@ -804,7 +804,7 @@ def test_record_and_variable_directory_opens_are_fd_relative_and_nofollow(
     def recording_open(
         path: PathLike,
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -862,7 +862,7 @@ def test_regular_metadata_preflight_rejects_a_same_size_inode_swap(
     def swap_after_path_open(
         path: PathLike,
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:

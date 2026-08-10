@@ -64,7 +64,7 @@ def test_regular_open_classifies_missing_paths_separately_from_io_failures(
         def injected_open(
             path: PathLike,
             flags: int,
-            mode: int = 0o777,
+            mode: int = 0o600,
             *,
             dir_fd: int | None = None,
         ) -> int:

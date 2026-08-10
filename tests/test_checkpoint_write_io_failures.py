@@ -399,7 +399,7 @@ def test_exact_regular_rejects_missing_unsafe_and_unreadable_paths(
         def fail_selected_open(
             path: str,
             flags: int,
-            mode: int = 0o777,
+            mode: int = 0o600,
             *,
             dir_fd: int | None = None,
             selected_flags: int,
@@ -418,7 +418,7 @@ def test_exact_regular_rejects_missing_unsafe_and_unreadable_paths(
                 def fail_path_open(
                     path: str,
                     flags: int,
-                    mode: int = 0o777,
+                    mode: int = 0o600,
                     *,
                     dir_fd: int | None = None,
                     injected_error: int = error_number,
@@ -457,7 +457,7 @@ def test_exact_regular_rejects_missing_unsafe_and_unreadable_paths(
                 def fail_read_open(
                     path: str,
                     flags: int,
-                    mode: int = 0o777,
+                    mode: int = 0o600,
                     *,
                     dir_fd: int | None = None,
                     injected_error: int = error_number,

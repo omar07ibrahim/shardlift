@@ -411,7 +411,7 @@ def test_directory_creation_normalizes_open_failure(
     def fail_child_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -444,7 +444,7 @@ def test_directory_creation_closes_fd_when_validation_fails(
     def record_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -764,7 +764,7 @@ def test_created_directory_pin_open_failure_is_normalized_without_guessing_clean
     def fail_path_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -802,7 +802,7 @@ def test_created_directory_non_eacces_permission_error_is_not_treated_as_umask(
     def deny_normal_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -844,7 +844,7 @@ def test_created_directory_cleanup_close_error_never_masks_primary_failure(
     def record_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -965,7 +965,7 @@ def test_created_directory_path_fd_close_failure_closes_return_fd_and_propagates
     def record_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -1026,7 +1026,7 @@ def test_lock_creation_closes_fd_when_exact_metadata_validation_fails(
     def record_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -1313,7 +1313,7 @@ def test_failed_root_constructor_closes_local_fd_and_is_gc_safe(
     def record_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -1666,7 +1666,7 @@ def test_preflight_multi_close_continues_and_preserves_primary_error(
     def record_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -1714,7 +1714,7 @@ def test_initialization_multi_close_continues_and_preserves_primary_error(
     def record_main_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -1774,7 +1774,7 @@ def test_validation_multi_close_continues_and_preserves_primary_error(
     def record_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -1942,7 +1942,7 @@ def test_acquire_lock_locks_directory_close_failure_closes_lock_fd(
     def record_lock_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -1994,7 +1994,7 @@ def test_acquire_lock_open_primary_error_survives_locks_directory_close_failure(
     def record_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -2762,7 +2762,7 @@ def test_one_shot_runtime_guard_failure_closes_preopened_locks_directory(
     def record_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -2878,7 +2878,7 @@ def test_one_shot_open_guard_interrupt_closes_preopened_directory_and_wins(
     def record_open(
         name: str | bytes | os.PathLike[str] | os.PathLike[bytes],
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:

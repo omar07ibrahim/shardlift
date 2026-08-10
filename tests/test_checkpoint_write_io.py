@@ -260,7 +260,7 @@ def test_exact_regular_comparison_rejects_bytes_size_metadata_and_type(
                 label="exact manifest",
             )
 
-        os.chmod(tmp_path / "checkpoint" / "manifests" / "exact", 0o640)
+        os.chmod(tmp_path / "checkpoint" / "manifests" / "exact", 0o400)
         with pytest.raises(CheckpointImmutableCollisionError, match="metadata differs"):
             exact_regular_exists(
                 layout["manifests"],
@@ -543,7 +543,7 @@ def test_create_regular_rejects_wrong_metadata_without_leaving_name(
 
         def wrong_mode(file_fd: int, mode: int) -> None:
             del mode
-            real_fchmod(file_fd, 0o640)
+            real_fchmod(file_fd, 0o400)
 
         monkeypatch.setattr(os, "fchmod", wrong_mode)
         with pytest.raises(CheckpointMetadataError, match="mode"):

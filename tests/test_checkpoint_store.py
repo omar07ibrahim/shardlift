@@ -289,7 +289,7 @@ def test_staged_entries_require_strict_names_and_regular_metadata(
     else:
         _write_exact(target)
         if damage == "wrong_mode":
-            target.chmod(0o640)
+            target.chmod(0o400)
         else:
             os.link(target, outside)
 

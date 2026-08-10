@@ -341,7 +341,7 @@ def test_directory_metadata_contract_rejects_each_mismatch(
     ("replacement", "message"),
     [
         ({"mode": stat.S_IFDIR | REGULAR_FILE_MODE}, "regular file"),
-        ({"mode": stat.S_IFREG | 0o640}, "0600"),
+        ({"mode": stat.S_IFREG | 0o400}, "0600"),
         ({"uid": os.geteuid() + 1}, "effective user"),
         ({"nlink": 2}, "exactly one"),
         ({"device": 999_999_999}, "root device"),
@@ -1589,7 +1589,7 @@ def test_preflight_rejects_a_malformed_existing_lock_without_mutation(
         lock_path.symlink_to(target)
     else:
         lock_path.write_bytes(b"")
-        lock_path.chmod(REGULAR_FILE_MODE if kind == "hard_link" else 0o640)
+        lock_path.chmod(REGULAR_FILE_MODE if kind == "hard_link" else 0o400)
         if kind == "hard_link":
             os.link(lock_path, tmp_path / "second-link")
     before = _tree_signature(path)
